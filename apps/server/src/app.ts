@@ -7,7 +7,7 @@ import { canDo, permissionsOf, PERMISSION_OPTIONS, loadRolePermissions, rolePerm
 import type { CatalogStore, ChangeResult, PgCatalogStore } from "./catalog.js";
 import type { Db } from "./db/pool.js";
 import { adjustTo, sweepLapsed, balanceOf, cleanCreditRules, creditBlockedFor, creditExemptIds, creditFrozen, creditSpendable, creditState, loadCreditRules, refund, saveCreditRules, setCreditExempt, setCreditFrozen, spend, topUp, writeOffLapsed } from "./ledger.js";
-import { authenticateDevice, createEnrollmentCode, enroll, markPrintPoll, setSmsNumber, issueStreamTicket, listDevices, redeemStreamTicket, revokeDevice, type Device, approveDevice, activeDevices, deviceLimit, resetPending, CLEAR_SITE, DeviceLimitReached } from "./devices.js";
+import { authenticateDevice, createEnrollmentCode, enroll, markPrintPoll, setSmsNumber, issueStreamTicket, listDevices, redeemStreamTicket, revokeDevice, type Device, approveDevice, activeDevices, deviceLimit, resetPending, CLEAR_SITE, DeviceLimitReached, reportedVersion } from "./devices.js";
 import { BrandStore } from "./brand.js";
 import { PrintStore, validatePrinter, type Printer } from "./print.js";
 import { registerShop } from "./shop.js";
@@ -122,7 +122,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
    */
   const needsDevice = async (req: FastifyRequest, reply: FastifyReply) => {
     if (!db) return;
-    const device = await authenticateDevice(db, deviceToken(req));
+    const device = await authenticateDevice(db, deviceToken(req), reportedVersion(req.headers["x-app-version"]));
     if (!device || device.merchantId !== merchantId) {
       // A device an owner disconnected and reset: its browser clears this app's copy and data, and opens fresh on the latest version.
       if (await resetPending(db, deviceToken(req)).catch(() => false)) reply.header("Clear-Site-Data", CLEAR_SITE);

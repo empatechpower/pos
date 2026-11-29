@@ -5,10 +5,11 @@ import { refreshReference } from "../sync";
 import { ProtoModal } from "../proto/ProtoDialog";
 
 /**
- * Manage item (long-press an item on the till, managers only): its description, a sold-out switch, its photo, and its price in each price list
- * (a price list can serve several dining options, and says so). Changes go to the shop's menu at once.
+ * Manage item (long-press an item on the till): its description, a sold-out switch, its photo, and its price in each price list
+ * (a price list can serve several dining options, and says so). Changes go to the shop's menu at once. Someone who may not change the
+ * menu sees the same facts with nothing to change (readOnly).
  */
-export function ManageItem({ item, catalog, outletId, channels, onClose }: { item: MenuEntry; catalog: Catalog; outletId: string; channels: Array<{ id: string; name: string }>; onClose: () => void }) {
+export function ManageItem({ item, catalog, outletId, channels, onClose, readOnly }: { item: MenuEntry; catalog: Catalog; outletId: string; channels: Array<{ id: string; name: string }>; onClose: () => void; readOnly?: boolean }) {
   const product = catalog.products.find((p) => p.id === item.id) ?? item;
   const [desc, setDesc] = useState(product.description ?? "");
   const [code, setCode] = useState(product.barcode ?? "");
@@ -39,6 +40,19 @@ export function ManageItem({ item, catalog, outletId, channels, onClose }: { ite
     await refreshReference();
   }
   const save = (body: object) => run("Item", async () => { const r = await staffFetch("/api/catalog/products", { method: "POST", body: { id: item.id, name: product.name, category: product.category, pointsExempt: product.pointsExempt, ...body } }); return "res" in r ? r.res : r; });
+
+  if (readOnly) return (
+    <ProtoModal title={`Manage · ${item.name}`} wide onClose={onClose}>
+      <p className="muted">{product.description || "No description for this item."}</p>
+      {product.barcode && <div className="row"><span>Barcode or SKU</span><span>{product.barcode}</span></div>}
+      <div className="row"><span>Availability</span><strong>{product.soldOut ? "Sold out" : "On sale"}</strong></div>
+      <h3>Price</h3>
+      {[...lists.values()].map((l) => <div className="row" key={l.id}><span>{l.channels.join(", ")}<small className="muted"> · {l.name}</small></span><strong>{formatMoney(l.cents)}</strong></div>)}
+      {lists.size === 0 && <p className="muted">This item is not priced in any dining option here.</p>}
+      <p className="connectionnote">Only a manager or the owner can change an item, its price, or mark it sold out.</p>
+      <div className="actions"><button className="primary" onClick={onClose}>Done</button></div>
+    </ProtoModal>
+  );
 
   return (
     <ProtoModal title={`Manage · ${item.name}`} wide onClose={onClose}>

@@ -1073,7 +1073,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
           />
         ) : (
           <TillMenu
-            editing={staff ? { layout: prefs.layout ?? till.layout, hasOwn: !!prefs.layout, canEditShop: maySetUp, startRequest: editLayoutAt, onSaveMine: (l) => setLayout(l), onResetMine: () => setLayout(null), onSaveShop: (l) => saveTill({ layout: l }), ...(hasPerm(staff, "catalog.manage") ? { onManageItem: (m: MenuEntry) => setManaging(m) } : {}) } : undefined}
+            editing={staff ? { layout: prefs.layout ?? till.layout, hasOwn: !!prefs.layout, canEditShop: maySetUp, startRequest: editLayoutAt, onSaveMine: (l) => setLayout(l), onResetMine: () => setLayout(null), onSaveShop: (l) => saveTill({ layout: l }), onManageItem: (m: MenuEntry) => setManaging(m) } : undefined}
             onFn={(id) => { if (!bag.length) return notify("The order is empty."); if (id === "cancel") cancelOrder(); else if (id === "hold") holdCurrent(); else if (prepay) notify("This shop is paid up front: use Pay."); else void sendOrder(); }}
             menu={menu} qtyOf={qtyOf} onAdd={(m) => (m.soldOut ? undefined : add(m))} onDiscount={() => (staff && bag.length ? setSheet({ scope: "bill" }) : notify(staff ? "Add an item first." : "Sign in to give a discount."))} />
         )}
@@ -1096,7 +1096,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
           setBag((cur) => [...cur, { key: `${id}#`, item, qty, selection: [], options: [], unitCents: cents, extra: true }]);
         }} />
       )}
-      {managing && <ManageItem item={managing} catalog={catalog} outletId={config.outletName} channels={channels.map((c) => ({ id: c.id, name: c.name }))} onClose={() => setManaging(null)} />}
+      {managing && <ManageItem readOnly={!hasPerm(staff, "catalog.manage")} item={managing} catalog={catalog} outletId={config.outletName} channels={channels.map((c) => ({ id: c.id, name: c.name }))} onClose={() => setManaging(null)} />}
       {dialog === "coupon" && <CouponDialog current={coupon} subtotalCents={priced.subtotal} memberId={isMember ? memberInfo!.member.id : null} onSet={setCoupon} onClose={() => setDialog(null)} />}
       {dialog === "barcode" && <BarcodeDialog find={addByBarcode} onClose={() => setDialog(null)} />}
       {dialog === "invoice" && <InvoiceDialog title={`Invoice · ${linked?.queueNumber ? `Order ${linked.queueNumber}` : spot && channel.kind === "dine_in" ? spot : "New order"}`} lines={invoiceLines()} onClose={() => setDialog(null)} />}

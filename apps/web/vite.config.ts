@@ -6,10 +6,15 @@ import { readFileSync } from "node:fs";
 
 const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")) as { version: string };
 
+// This build's name. Printed on the sign-in screen and in Settings > About, so support can ask which version a till is running; also
+// published as /version.json, which a running copy of the app reads to find out whether it is behind (src/pwaUpdate.ts).
+const BUILD = `${pkg.version} · ${new Date().toISOString().slice(0, 16).replace("T", " ")} UTC`;
+
 export default defineConfig({
-  // Printed on the sign-in screen and in Settings > About, so support can ask which version a till is running.
-  define: { __APP_VERSION__: JSON.stringify(`${pkg.version} · ${new Date().toISOString().slice(0, 16).replace("T", " ")} UTC`) },
+  define: { __APP_VERSION__: JSON.stringify(BUILD) },
   plugins: [
+    // Not in the offline cache (only js, css, html, svg, png, woff2 are), so reading it always asks the server.
+    { name: "rezein-version-file", generateBundle() { this.emitFile({ type: "asset", fileName: "version.json", source: JSON.stringify({ version: BUILD }) }); } },
     react(),
     // Precaches the app shell so the POS opens with no network at all.
     VitePWA({

@@ -8,6 +8,7 @@ import { DiscountPolicyPanel } from "./DiscountPolicyPanel";
 import { TrainingPanel } from "./TrainingPanel";
 import { useEffect, useState } from "react";
 import { hasPerm, authHeader, useStaff } from "../auth";
+import { serverVersion } from "../pwaUpdate";
 
 interface Row {
   id: string;
@@ -17,6 +18,7 @@ interface Row {
   last_seen_at: string | null;
   outlet_id?: string;
   wipe_requested?: boolean;
+  app_version?: string | null;
 }
 interface OutletRow { id: string; name: string }
 
@@ -31,6 +33,7 @@ export function Devices() {
   const staff = useStaff();
   const [rows, setRows] = useState<Row[]>([]);
   const [licence, setLicence] = useState<{ limit: number | null; active: number } | null>(null);
+  const [latest, setLatest] = useState<string | null>(null);
   const [code, setCode] = useState<{ code: string; reissueFor?: string; testing?: boolean; outlet?: string } | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [outlets, setOutlets] = useState<OutletRow[]>([]);
@@ -43,6 +46,7 @@ export function Devices() {
   useEffect(() => {
     if (!staff) return;
     void load();
+    void serverVersion().then(setLatest);
     void (async () => {
       const res = await fetch("/api/outlets", { headers: authHeader() }).catch(() => null);
       if (res?.ok) {
@@ -105,7 +109,10 @@ export function Devices() {
         <div className="tab" key={r.id}>
           <div>
             <b>{r.name}</b> {!r.active && <span className="muted">· {r.wipe_requested ? "disconnected, resets when next opened" : "disconnected"}</span>}
-            <div className="muted">{outlets.length > 1 && r.outlet_id ? `${outletName(r.outlet_id)} · ` : ""}last seen {ago(r.last_seen_at)}</div>
+            <div className="muted">{outlets.length > 1 && r.outlet_id ? `${outletName(r.outlet_id)} · ` : ""}last seen {ago(r.last_seen_at)}{r.app_version ? ` · version ${r.app_version}` : ""}</div>
+            {r.active && latest && r.app_version && r.app_version !== latest && (
+              <div className="error" role="status">Behind: the latest is {latest}. It updates by itself the next time it is opened with nothing on the order; if it stays behind, use Disconnect and reset.</div>
+            )}
           </div>
           <div className="tabr">
             {!r.active && <button className="secondary sm" onClick={() => void makeCode(r.id, false, r.outlet_id)}>Re-enrol</button>}

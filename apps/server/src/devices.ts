@@ -138,18 +138,27 @@ export async function createLinkedDevice(db: Db, merchantId: string, outletId: s
   return { token, device: toDevice(r.rows[0]) };
 }
 
-export async function authenticateDevice(db: Db, token: string | undefined): Promise<Device | null> {
+/** The version a device reports in its x-app-version header (the app sends it URL-encoded), tidied; null when there is none. */
+export function reportedVersion(raw: unknown): string | null {
+  if (typeof raw !== "string" || !raw) return null;
+  let v = raw;
+  try { v = decodeURIComponent(raw); } catch { /* keep as sent */ }
+  v = v.replace(/[^\w .·:+-]/g, "").slice(0, 60).trim();
+  return v || null;
+}
+
+export async function authenticateDevice(db: Db, token: string | undefined, appVersion: string | null = null): Promise<Device | null> {
   if (!token) return null;
   const r = await db.query(
-    "UPDATE devices SET last_seen_at = now() WHERE token_hash=$1 AND active RETURNING *",
-    [sha256(token)],
+    "UPDATE devices SET last_seen_at = now(), app_version = COALESCE($2, app_version) WHERE token_hash=$1 AND active RETURNING *",
+    [sha256(token), appVersion],
   );
   return r.rows[0] ? toDevice(r.rows[0]) : null;
 }
 
 export async function listDevices(db: Db, merchantId: string) {
   const r = await db.query(
-    "SELECT id, name, outlet_id, active, wipe_requested, created_at, last_seen_at, last_print_poll_at FROM devices WHERE merchant_id=$1 ORDER BY created_at",
+    "SELECT id, name, outlet_id, active, wipe_requested, app_version, created_at, last_seen_at, last_print_poll_at FROM devices WHERE merchant_id=$1 ORDER BY created_at",
     [merchantId],
   );
   return r.rows;

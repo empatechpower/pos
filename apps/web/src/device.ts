@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { adoptDeviceId } from "./db";
+import { appVersion } from "./pwaUpdate";
 
 /**
  * This device's identity with the server. Enrolling trades a one-time code (made by a manager) for a
@@ -46,7 +47,8 @@ export const useDevice = (): DeviceState =>
 /** True when this device must enrol before it can do anything that talks to the server. */
 export const needsEnrollment = (s: DeviceState = state) => s.required && (!s.token || s.rejected);
 
-export const deviceHeader = (): Record<string, string> => (state.token ? { "x-device-token": state.token } : {});
+// The version goes with it, so the Devices screen can show which devices are behind.
+export const deviceHeader = (): Record<string, string> => (state.token ? { "x-device-token": state.token, "x-app-version": encodeURIComponent(appVersion()) } : {});
 
 /** The server answered 401 device_not_enrolled: keep local data, but stop and ask to re-enrol. */
 export function markDeviceRejected() {

@@ -14,7 +14,7 @@ export interface LayoutEditing {
   onSaveMine: (l: MenuLayout) => Promise<string | null>;
   onSaveShop: (l: MenuLayout) => Promise<string | null>;
   onResetMine: () => Promise<string | null>;
-  /** Managers can manage an item (description, sold out, photo, price) from the till: when set, a long press on an item offers it. */
+  /** Opens Manage item (description, sold out, photo, price). A long press on an item offers it and Edit layout to everyone, as the prototype does (holdChoice); what they may change there is the caller's to decide. */
   onManageItem?: (m: MenuEntry) => void;
   /** Set true from outside (the till's settings) to start editing. */
   startRequest: number;
@@ -154,12 +154,14 @@ export function TillMenu({ menu, qtyOf, onAdd, onDiscount, onFn, editing }: { me
           const tile = (e.target as HTMLElement).closest(".tile") as HTMLElement | null;
           if (editing && !editMode && tile) {
             const cell = tiles[Number(tile.dataset.i)];
-            if (cell?.kind === "item" && editing.onManageItem) press.current = window.setTimeout(() => { press.current = null; swipe.current = null; held.current = Date.now() + 900; setChoice(cell.item); }, 700);
-            else if (!category && !query) press.current = window.setTimeout(() => { press.current = null; swipe.current = null; held.current = Date.now() + 900; startEdit(); }, 700);
+            // The prototype's rule (bindLayoutHold, 600 ms): a held product asks what to do; any other tile goes straight to layout editing.
+            if (cell?.kind === "item" && editing.onManageItem) press.current = window.setTimeout(() => { press.current = null; swipe.current = null; held.current = Date.now() + 900; setChoice(cell.item); }, 600);
+            else press.current = window.setTimeout(() => { press.current = null; swipe.current = null; held.current = Date.now() + 900; startEdit(); }, 600);
           }
         }}
         onContextMenu={(e) => { if (editing && (e.target as HTMLElement).closest(".tile")) e.preventDefault(); }}
         onPointerMove={(e) => { if (press.current && Math.abs(e.clientX - (swipe.current ?? e.clientX)) > 12) { window.clearTimeout(press.current); press.current = null; } }}
+        onPointerCancel={() => { if (press.current) { window.clearTimeout(press.current); press.current = null; } swipe.current = null; }}
         onPointerUp={(e) => { if (press.current) { window.clearTimeout(press.current); press.current = null; } const s = swipe.current; swipe.current = null; if (s !== null && Math.abs(e.clientX - s) > 70) goto(at + (e.clientX < s ? 1 : -1)); }}
       >
         {tiles.map((c, i) => {

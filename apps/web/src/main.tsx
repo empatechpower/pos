@@ -4,7 +4,7 @@ import { registerSW } from "virtual:pwa-register";
 import { App } from "./App";
 import { TrainingBanner } from "./views/TrainingBanner";
 import { adoptLegacyHash, installLinkHandler } from "./nav";
-import { checkForUpdate, markUpdateReady, setRegistration, setUpdater } from "./pwaUpdate";
+import { checkForUpdate, isBehind, markBehind, markUpdateReady, reinstall, serverVersion, setRegistration, setUpdater } from "./pwaUpdate";
 import { UpdateBar } from "./views/UpdateBar";
 import "./styles.css";
 
@@ -29,11 +29,12 @@ const staffScreen = !/^\/(shop|pair|display|queue|kiosk)(\/|$)/.test(location.pa
  * showing the old version looked to everyone like a caching fault.
  */
 const loadedAt = Date.now();
-function safeToUpdateNow(): boolean {
-  let items = 0;
-  try { items = ["pos.bag", "pos.bag.practice"].reduce((n, k) => n + ((JSON.parse(localStorage.getItem(k) ?? "null") as { bag?: unknown[] } | null)?.bag?.length ?? 0), 0); } catch { items = 0; }
-  if (items > 0) return false;
-  const justOpened = Date.now() - loadedAt < 20_000;
+function itemsOnScreen(): number {
+  try { return ["pos.bag", "pos.bag.practice"].reduce((n, k) => n + ((JSON.parse(localStorage.getItem(k) ?? "null") as { bag?: unknown[] } | null)?.bag?.length ?? 0), 0); } catch { return 0; }
+}
+function safeToUpdateNow(openedWithinMs = 20_000): boolean {
+  if (itemsOnScreen() > 0) return false;
+  const justOpened = Date.now() - loadedAt < openedWithinMs;
   const nobodySignedIn = !localStorage.getItem("pos.token");
   return justOpened || nobodySignedIn;
 }
@@ -50,11 +51,35 @@ const updateSW = registerSW({
     if (!reg) return;
     setRegistration(reg);
     // A kiosk checks every ten minutes; a till every fifteen, and whenever it comes back to the foreground.
-    window.setInterval(() => void checkForUpdate(), (onKiosk ? 10 : 15) * 60_000);
-    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") void checkForUpdate(); });
+    window.setInterval(() => { void checkForUpdate(); void selfCheck(); }, (onKiosk ? 10 : 15) * 60_000);
+    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") { void checkForUpdate(); void selfCheck(); } });
   },
 });
 setUpdater(updateSW);
+
+/**
+ * The app's own check, alongside the browser's: is the server on a newer version than this copy (/version.json)? The browser's updater
+ * gets the first go (onNeedRefresh above). A copy it still has not reached after 20 seconds, which happened on phones that kept an old
+ * copy for days, reinstalls itself from the server when that interrupts no one (nothing on the order, and nobody signed in or the app only
+ * just opened); a till in use shows Update now instead, which then reinstalls. Customer pages reinstall at once.
+ */
+let selfChecking = false;
+async function selfCheck(): Promise<void> {
+  if (selfChecking || !navigator.onLine) return;
+  selfChecking = true;
+  try {
+    const v = await serverVersion();
+    if (!isBehind(v)) return;
+    const quietAtStart = safeToUpdateNow(60_000);
+    await checkForUpdate();
+    await new Promise((r) => setTimeout(r, 20_000));
+    if ((await navigator.serviceWorker?.getRegistration())?.waiting) return; // the browser's updater has it: onNeedRefresh decides
+    if (!staffScreen && !onKiosk) { void reinstall(v); return; }
+    if (!onKiosk && quietAtStart && itemsOnScreen() === 0) { void reinstall(v); return; }
+    markBehind(v);
+  } finally { selfChecking = false; }
+}
+window.setTimeout(() => void selfCheck(), 3_000);
 // To see the update notice on a device without waiting for a real update: open any staff page with ?preview=update on its address.
 if (staffScreen && new URLSearchParams(location.search).get("preview") === "update") markUpdateReady();
 createRoot(document.getElementById("root")!).render(
