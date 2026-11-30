@@ -213,3 +213,27 @@
   .proto .updbar { flex-wrap: wrap; justify-content: center; border-radius: calc(1.25 * var(--u)); padding: calc(0.5 * var(--u)) calc(0.75 * var(--u)); width: max-content; }
   .proto .updbar span { flex: 1 1 100%; text-align: center; }
 }
+
+/*
+ * The payment panel always shows its payment types, Done, Back and Split Bill. The prototype's panel is drawn for its original text size on a
+ * 1024x768 screen; at our larger text sizes (and on shorter windows) those rows fell below the edge and had to be scrolled to. So the bottom rows
+ * are fixed in place and the part above them (.payscroll, ours) takes what is left: the number pad gives up height first (its keys shrink to a
+ * finger-sized minimum), and only when even that does not fit does the part above scroll.
+ */
+.proto .paypanel { overflow: hidden; }
+.proto .paypanel .payscroll { flex: 1 1 auto; min-height: 0; overflow: hidden auto; display: flex; flex-direction: column; gap: calc(0.5 * var(--u)); }
+.proto .paypanel .payscroll > * { flex: 0 0 auto; }
+.proto .paypanel .payscroll > .cashpad { flex: 1 1 0; min-height: calc(4 * 2.25 * var(--u) + 3 * 0.5625 * var(--u)); max-height: calc(4 * 4.25 * var(--u) + 3 * 0.5625 * var(--u)); grid-template-rows: repeat(4, minmax(0, 1fr)); }
+.proto .paypanel .cashpad button { height: auto; min-height: 0; }
+.proto .paypanel .payscroll > .tender-card { flex: 0 1 auto; padding-block: clamp(calc(1 * var(--u)), 6vh, calc(4.375 * var(--u))); }
+.proto .paypanel .cash-entry { margin-block: calc(0.375 * var(--u)); }
+.proto .paypanel .error, .proto .paypanel .connectionnote { margin-block: 0; }
+.proto .paypanel .payment-bottom { margin-top: calc(0.25 * var(--u)); flex: 0 0 auto; }
+.proto .paypanel .actions { margin-top: calc(0.25 * var(--u)); flex: 0 0 auto; }
+.proto .paypanel .paypanel-head { flex: 0 0 auto; }
+@media (max-height: 820px) {
+  .proto .paypanel { padding-block: calc(0.5 * var(--u)); gap: calc(0.3125 * var(--u)); }
+  .proto .paypanel .payscroll { gap: calc(0.3125 * var(--u)); }
+  .proto .paypanel .payfigures strong { margin-top: calc(0.125 * var(--u)); font-size: calc(1.375 * var(--u)); }
+  .proto .paypanel .donepay { width: calc(4 * var(--u)); height: calc(4 * var(--u)); min-width: calc(4 * var(--u)) !important; }
+}

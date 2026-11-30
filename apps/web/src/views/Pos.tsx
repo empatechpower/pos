@@ -1071,7 +1071,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
             tenders={tenders} busy={paying || qrBusy} partial={!!payCheckId} rounding={config.pricing.tenderRounding}
             onBack={() => { setPayView(false); if (payCheckId) { setPayCheckId(null); setView("checks"); } }}
             onDone={(t, r, ref) => void payDone(t, r, ref)}
-            onSplit={!payCheckId && floor.splitBill && config.modules.splitBill && dineIn && !linked?.split ? () => setSplitOpen(true) : undefined}
+            onSplit={!payCheckId && floor.splitBill && bag.length > 0 && !linked?.split ? () => setSplitOpen(true) : undefined}
           />
         ) : (
           <TillMenu

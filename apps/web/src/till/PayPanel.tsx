@@ -36,6 +36,8 @@ export function PayPanel({ totalCents, title, venue, tenders, busy, onBack, onDo
     <section className="catalog" id="catalog" aria-label="Payment">
       <div className="paypanel">
         <div className="paypanel-head"><strong>Payment · {title}</strong>{venue && <span className="muted">{venue}</span>}</div>
+        {/* Ours: everything above the payment types scrolls on its own, so the payment types, Done, Back and Split Bill are always on screen. */}
+        <div className="payscroll">
         <div className="payfigures">
           <div>Balance Due<strong>{formatMoney(totalCents)}</strong></div>
           <div>Amount Tendered<strong className="amount">{tender === "cash" ? formatMoney(valid ? received : 0) : formatMoney(totalCents)}</strong></div>
@@ -57,6 +59,7 @@ export function PayPanel({ totalCents, title, venue, tenders, busy, onBack, onDo
           </>
         )}
         {totalCents !== exactCents && <p className="connectionnote" role="status">Rounded to the nearest {step} cents: {formatMoney(exactCents)} becomes {formatMoney(totalCents)}.</p>}
+        </div>
         <div className="payment-bottom">
           <div className="choices">{tenders.map((t) => <button key={t.id} className={t.id === tender ? "selected" : ""} disabled={t.disabled} title={t.why} onClick={() => setTender(t.id)}>{t.label}</button>)}</div>
           <button className="primary donepay" disabled={busy || (tender === "cash" ? !cashOk : !!cur?.disabled) || (tender === "giftcard" && !reference.trim())} onClick={() => onDone(tender, tender === "cash" ? received : totalCents, recorded && reference.trim() ? reference.trim() : undefined)} aria-label="Complete payment">Done</button>
