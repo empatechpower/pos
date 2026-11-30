@@ -71,6 +71,7 @@ import { TableMap } from "../till/TableMap";
 import { ChecksBoard, SplitDialog } from "../till/Split";
 import { askForBill, courseProgress, fireNextCourse, isSeatedOrder, mergeTables, tableInfo, transferTable } from "../till/tableOps";
 import { RefundPanel } from "./RefundPanel";
+import { simulatePayment, usePaySound } from "../paySound";
 
 const startOfDay = () => new Date().setHours(0, 0, 0, 0);
 
@@ -152,6 +153,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   const [qrReady, setQrReady] = useState(false);
   const [qrPay, setQrPay] = useState<null | { orderId: string; keep?: boolean; paymentId: string; img: string; expiresAt: number; amountCents: number; name: string; paid: boolean }>(null);
   const [qrBusy, setQrBusy] = useState(false);
+  const paySound = usePaySound();
   const [clock, setClock] = useState(Date.now());
   useEffect(() => {
     if (!staff || !online || training) { setQrReady(false); return; }
@@ -1313,6 +1315,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
                     {left === 0 && <button className="primary sm" onClick={() => void askQr(qrPay.orderId)}>New QR</button>}
                     <button className="primary sm" onClick={() => void closeQr("paynow")}>Confirm PayNow received</button>
                     <button className="secondary sm" onClick={() => void closeQr("cash")}>Paid in cash</button>
+                    {paySound.simulator && left > 0 && <button className="secondary sm" onClick={() => void simulatePayment({ paymentId: qrPay.paymentId }).then((e) => { if (e) notify(e); })}>Simulate UOB payment</button>}
                     <button className="secondary sm" onClick={() => void closeQr("cancel")}>Cancel order</button>
                   </div>
                 </>

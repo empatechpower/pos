@@ -163,6 +163,41 @@ describe("matching alerts to QRs", () => {
     expect(st.paidAt).toBeGreaterThan(0);
   });
 
+  it("the simulated UOB email is refused unless the server is a demonstration", async () => {
+    const tok = await ownerToken();
+    delete process.env.PAYNOW_SIMULATOR;
+    expect((await call("/api/payments/paynow/simulate", { bearer: tok, body: { amountCents: 500 } })).status).toBe(404);
+    expect((await call("/api/payments/paynow/heard", { bearer: tok })).json.simulator).toBe(false);
+  });
+
+  it("a simulated UOB email pays the QR on screen, and a listening device is told the amount once", async () => {
+    process.env.PAYNOW_SIMULATOR = "1";
+    try {
+      const tok = await ownerToken();
+      // Opening the app: a cursor and nothing to say, whatever arrived before.
+      const first = (await call("/api/payments/paynow/heard", { bearer: tok })).json;
+      expect(first.payments).toEqual([]);
+      expect(first.simulator).toBe(true);
+      const o = await place(9); const q = await qr(o.json.orderId);
+      const sim = await call("/api/payments/paynow/simulate", { bearer: tok, body: { paymentId: q.json.paymentId } });
+      expect(sim.json).toMatchObject({ outcome: "claimed", amountCents: o.json.totalCents });
+      expect(sim.json.email.body).toContain(`received SGD ${(o.json.totalCents / 100).toFixed(2)}`);
+      expect(await status(q.json.paymentId)).toBe("PAID");
+      expect(await orderPaid(o.json.orderId)).toBe(true);
+      const heard = (await call(`/api/payments/paynow/heard?after=${encodeURIComponent(first.cursor)}`, { bearer: tok })).json;
+      expect(heard.payments).toHaveLength(1);
+      expect(heard.payments[0]).toMatchObject({ amountCents: o.json.totalCents, matched: true, simulated: true });
+      // Asked again with the new cursor: nothing is said twice.
+      expect((await call(`/api/payments/paynow/heard?after=${encodeURIComponent(heard.cursor)}`, { bearer: tok })).json.payments).toEqual([]);
+      // A payment with no QR waiting is still announced, and waits for staff.
+      const loose = await call("/api/payments/paynow/simulate", { bearer: tok, body: { amountCents: 1250 } });
+      expect(loose.json.outcome).toBe("unassigned");
+      const again = (await call(`/api/payments/paynow/heard?after=${encodeURIComponent(heard.cursor)}`, { bearer: tok })).json;
+      expect(again.payments.map((p: any) => [p.amountCents, p.matched])).toEqual([[1250, false]]);
+      expect((await call("/api/payments/paynow/simulate", { bearer: tok, body: { amountCents: 0 } })).status).toBe(400);
+    } finally { delete process.env.PAYNOW_SIMULATOR; }
+  });
+
   it("staff list the pool and assign a payment to an order that is owed exactly that", async () => {
     const lost = await place(8); const q = await qr(lost.json.orderId);
     await db.query("UPDATE payment_expectations SET expires_at = now() - interval '5 minutes' WHERE payment_id=$1", [q.json.paymentId]);

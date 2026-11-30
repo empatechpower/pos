@@ -11,11 +11,11 @@ import { itemNames, onHandAt, stockVersion } from "./stock.js";
 import { TabError, type TabService } from "./tabs.js";
 import { PROMO_BASIS, claimPromo, judgePromo, promoStacksWithCoupons, releasePromo, type PromoVerdict } from "./promo.js";
 import { normaliseEmail, type MemberStore } from "./members.js";
-import { assignUnassigned, dismissUnassigned, GmailMailbox, listUnassigned, startAlertWatchMulti, type AlertMailbox, type ApplyPayment } from "./paynowMatcher.js";
+import { assignUnassigned, dismissUnassigned, GmailMailbox, listUnassigned, processAlertFor, startAlertWatchMulti, type AlertMailbox, type ApplyPayment } from "./paynowMatcher.js";
 import { watchTargets } from "./paynowWatch.js";
 import type { ImapFactory } from "./imapMailbox.js";
-import { AmountNotAllowed, loadPaynow, issueQr, expectationStatus } from "./paynow.js";
-import { referenceLooksRight } from "./paynowQr.js";
+import { AmountNotAllowed, allPaynowConfigs, loadPaynow, issueQr, expectationStatus } from "./paynow.js";
+import { referenceLooksRight, type PaynowConfig } from "./paynowQr.js";
 import { authorizeUrl, createStripeCheckout, createStripeRefund, createYeahpayPayment, refundYeahpay, verifyYeahpayCallback, orderIdFromRef, fetchProfile, sendMail, newState, newVerifier, sameSecret, verifyStripeSignature, type Integrations, type OAuthProvider } from "./integrations.js";
 import type { EventStore } from "./store.js";
 import { loadOutletMenu, loadOutletScheduling, loadOutletWindows } from "./outletMenu.js";
@@ -1263,6 +1263,57 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
   app.post<{ Params: { ref: string }; Body: { note?: string } }>("/api/payments/paynow/unassigned/:ref/dismiss", { preHandler: d.needs("wallet.refund") }, async (req, reply) => {
     if (!(await dismissUnassigned(d.db, merchantId, req.params.ref, String(req.body?.note ?? "")))) return reply.code(404).send({ error: "not_found" });
     return { ok: true };
+  });
+
+  /**
+   * Bank payments that have just arrived, for a device that says them aloud ("PayNow received, twelve dollars fifty"). The device hands back the
+   * cursor it was given; a first call (no cursor) returns only a cursor, so opening the app never reads out old payments. Anything older than
+   * two minutes is left unsaid, and a payment into another account is not ours to announce.
+   */
+  const simulatorOn = () => process.env.PAYNOW_SIMULATOR === "1";
+  app.get<{ Querystring: { after?: string } }>("/api/payments/paynow/heard", { preHandler: d.needs("wallet.spend") }, async (req, reply) => {
+    if (!d.db) return reply.code(404).send({ error: "not_found" });
+    const after = String(req.query.after ?? "");
+    const nowText = async () => String((await d.db.query("SELECT now()::text AS n")).rows[0].n);
+    if (!/^\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d[0-9.:+\-Z]{0,16}$/.test(after)) return { cursor: await nowText(), payments: [], simulator: simulatorOn() };
+    const rows = (await d.db.query(
+      `SELECT bank_ref, amount_cents, status, received_at::text AS at FROM payment_alerts
+        WHERE merchant_id=$1 AND received_at > $2::timestamptz AND received_at > now() - interval '2 minutes' AND COALESCE(resolution,'') <> 'another account'
+        ORDER BY received_at LIMIT 5`, [merchantId, after])).rows as Array<{ bank_ref: string; amount_cents: number; status: string; at: string }>;
+    return { cursor: rows.length ? rows[rows.length - 1]!.at : after, payments: rows.map((r) => ({ id: r.bank_ref, amountCents: r.amount_cents, matched: r.status === "CLAIMED", simulated: r.bank_ref.startsWith("UOB:sim-") })), simulator: simulatorOn() };
+  });
+  /**
+   * A stand-in for the bank, for demonstrations only (PAYNOW_SIMULATOR=1 in the server's environment; a real shop never has it, because it
+   * marks orders paid with no money behind them). It writes the email UOB would send and puts it through the same rules as a real one:
+   * for a QR on screen it carries that QR's reference and amount, otherwise it is a payment of the amount given with no order to match.
+   */
+  app.post<{ Body: { paymentId?: string; amountCents?: number } }>("/api/payments/paynow/simulate", { preHandler: d.needs("wallet.spend") }, async (req, reply) => {
+    if (!simulatorOn() || !d.db) return reply.code(404).send({ error: "not_found" });
+    const real = (await allPaynowConfigs(d.db, merchantId)).map((c) => c.config);
+    let cents = Number(req.body?.amountCents);
+    let remarks = "-";
+    let ending = real[0]?.receivingAccountEnding ?? "0915";
+    if (req.body?.paymentId) {
+      const e = (await d.db.query("SELECT reference, amount_cents, receiving_account_ending FROM payment_expectations WHERE merchant_id=$1 AND payment_id=$2", [merchantId, String(req.body.paymentId)])).rows[0];
+      if (!e) return reply.code(404).send({ error: "qr_not_found" });
+      cents = e.amount_cents; remarks = e.reference; ending = e.receiving_account_ending ?? ending;
+    }
+    if (!Number.isInteger(cents) || cents <= 0 || cents > 1_000_000) return reply.code(400).send({ error: "amountCents must be between 1 and 1000000" });
+    const at = new Date((d.now ?? Date.now)());
+    const sg = new Date(at.getTime() + 8 * 3600_000);
+    const stamp = `${String(sg.getUTCDate()).padStart(2, "0")} ${["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"][sg.getUTCMonth()]} ${sg.getUTCFullYear()}, ${String(sg.getUTCHours()).padStart(2, "0")}:${String(sg.getUTCMinutes()).padStart(2, "0")}`;
+    const raw = {
+      id: `sim-${randomBytes(8).toString("hex")}`,
+      from: "UOB (simulated) <simulated@demo.invalid>",
+      subject: "Incoming Funds Received",
+      date: at.toUTCString(),
+      authResults: "simulated; dkim=pass; spf=pass; dmarc=pass",
+      body: `Your SGD account ending ${ending} received SGD ${(cents / 100).toFixed(2)} on ${stamp}. Ref1: - Ref2: - Remarks: ${remarks}. Do not reply to this email.`,
+    };
+    // The same setups as the real mailbox, minus the sender rule (this did not come from the bank's address); with none saved, one that takes any account.
+    const cfgs: PaynowConfig[] = real.length ? real.map((c) => ({ ...c, alertSender: undefined })) : [{ proxyType: "uen", proxyValue: "", displayName: "", outletCode: "00", ttlMinutes: 3 }];
+    const outcome = await processAlertFor(d.db, merchantId, cfgs, raw, applyPaynow);
+    return { outcome, amountCents: cents, email: { from: raw.from, subject: raw.subject, body: raw.body } };
   });
 
   /** Where a PayNow QR stands: WAITING, PAID, NOT_FOUND (the minutes are up) or EXPIRED (a newer QR replaced it). The screen asks this; it never reads email. */

@@ -18,6 +18,7 @@ import { setLayout } from "../prefs";
 import { READY_LOOKS, lookOf } from "../looks";
 import { loadFloor, saveFloor, useFloor, type FloorSettings } from "../floor";
 import { loadShiftRequired, useShiftSettings, type ShiftSettings } from "../shift";
+import { paySentence, sayPayment, setPaySound, simulatePayment, usePaySound } from "../paySound";
 
 type Section = "station" | "selling" | "menu" | "training" | "about";
 
@@ -72,6 +73,38 @@ function Arrange({ title, help, pool, pref, onChange }: { title: string; help: s
         </div>
       ))}
     </section>
+  );
+}
+
+/**
+ * Station: this device says a PayNow payment aloud when the bank's email arrives. On a demonstration server there is also a stand-in for the bank.
+ */
+function PaymentSound({ onMsg }: { onMsg: (m: string) => void }) {
+  const ps = usePaySound();
+  const [amount, setAmount] = useState("12.50");
+  const cents = Math.round(Number(amount) * 100);
+  const test = () => { if (!sayPayment(1250)) onMsg("Tap the screen once more, then press Test again: the browser allows sound only after a touch."); };
+  return (
+    <>
+      <h3>Payment sound</h3>
+      <p className="muted">When the bank's PayNow email arrives, this device plays a chime and says the amount, for example "{paySentence(1250)}" It works while the app is open on this screen. {ps.canSpeak ? "" : "This browser has no voice, so only the chime plays."}</p>
+      <div className="choices" role="group" aria-label="Payment sound" style={{ marginTop: "0.625em" }}>
+        <button className={ps.on ? "selected" : ""} aria-pressed={ps.on} onClick={() => setPaySound(true)}>On</button>
+        <button className={!ps.on ? "selected" : ""} aria-pressed={!ps.on} onClick={() => setPaySound(false)}>Off</button>
+      </div>
+      <div className="settingsgroup">
+        <button onClick={test}>Test the sound</button>
+      </div>
+      {ps.simulator && (
+        <>
+          <p className="muted">Demonstration only: send the email UOB would send for a payment of this amount. It goes through the same matching as a real one.</p>
+          <div className="settingsgroup">
+            <input aria-label="Simulated amount" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} style={{ width: 110 }} />
+            <button className="primary" disabled={!Number.isInteger(cents) || cents <= 0} onClick={() => void simulatePayment({ amountCents: cents }).then((e) => onMsg(e ?? "Simulated UOB email sent."))}>Send a simulated UOB payment</button>
+          </div>
+        </>
+      )}
+    </>
   );
 }
 
@@ -425,6 +458,7 @@ export function Settings({ catalog }: { catalog?: Catalog | null } = {}) {
             <h3>This device</h3>
             <p className="muted">A kitchen display is this same app on a screen in the kitchen: it opens on the kitchen's orders after sign-in.</p>
             {pick([["till", "Till"], ["kitchen", "Kitchen display"]] as const, role, (r) => { setDeviceRole(r); setRole(r); setMsg(r === "kitchen" ? "This device is now a kitchen display." : "This device is now a till."); })}
+            <PaymentSound onMsg={setMsg} />
             <h3>This till's letter</h3>
             <p className="muted">Each till has its own letter so queue numbers never clash when tills are offline.</p>
             {pick([["A", "A"], ["B", "B"], ["C", "C"], ["D", "D"]] as const, letter as "A" | "B" | "C" | "D", (c) => { setDeviceCode(c); setLetter(c); })}

@@ -85,3 +85,19 @@ describe("queue board announcements", () => {
     expect(spokenNumber("W001")).toBe("W 0 0 1");
   });
 });
+
+describe("a money amount said aloud", () => {
+  it("writes dollars and cents out in words", async () => {
+    const { spokenAmount } = await import("../src/index.js");
+    expect(spokenAmount(1250)).toBe("twelve dollars and fifty cents");
+    expect(spokenAmount(500)).toBe("five dollars");
+    expect(spokenAmount(100)).toBe("one dollar");
+    expect(spokenAmount(101)).toBe("one dollar and one cent");
+    expect(spokenAmount(5)).toBe("five cents");
+    expect(spokenAmount(2199)).toBe("twenty-one dollars and ninety-nine cents");
+    expect(spokenAmount(11000)).toBe("one hundred and ten dollars");
+    expect(spokenAmount(100100)).toBe("one thousand and one dollars");
+    expect(spokenAmount(123456)).toBe("one thousand two hundred and thirty-four dollars and fifty-six cents");
+    expect(spokenAmount(50000000)).toBe("five hundred thousand dollars");
+  });
+});

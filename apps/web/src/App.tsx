@@ -36,6 +36,7 @@ import { Kitchen } from "./views/Kitchen";
 import { Clock } from "./views/Clock";
 import { Pair } from "./views/Pair";
 import { Pos } from "./views/Pos";
+import { payLine, paySoundOnThisScreen, startPaySound, usePaySound } from "./paySound";
 import { Queue } from "./views/Queue";
 import { CustomerDisplay } from "./views/CustomerDisplay";
 
@@ -50,6 +51,20 @@ const softOf = (hex: string) => "#" + [1, 3, 5].map((i) => Math.round(parseInt(h
  * The staff screens follow the merchant's theme (Q&A F-2); a person can pick their own colour instead, which is theirs alone and follows them to any
  * device. A colour too pale to read under service is never applied.
  */
+/** The payment just announced, on screen for a few seconds, with a way to switch the sound on when the browser has not allowed it yet. */
+function PayHeard() {
+  const ps = usePaySound();
+  const [, tick] = useState(0);
+  useEffect(() => { if (!ps.last) return; const t = window.setTimeout(() => tick((n) => n + 1), 6100); return () => window.clearTimeout(t); }, [ps.last?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (!ps.last || Date.now() - ps.last.at > 6000) return null;
+  return (
+    <div className="payheard" role="status" aria-live="polite">
+      <b>{payLine(ps.last.amountCents)}</b>
+      {ps.on && !ps.unlocked && <span> · tap anywhere to switch sound on</span>}
+    </div>
+  );
+}
+
 function useStaffTheme(signedIn: boolean) {
   const [own, setOwn] = useState<string | null>(null);
   const [shop, setShop] = useState<string | null>(null);
@@ -89,6 +104,9 @@ export function App() {
   useEffect(() => { if (staff && !isTraining()) { void syncShift(); void loadShiftRequired(); } }, [staff?.code]); // eslint-disable-line react-hooks/exhaustive-deps
   // The till and the staff screens need someone signed in. A device just set up (or one whose sign-in ended) that opens /pos goes to the sign-in
   // page; before, it showed the till with nobody signed in, so the header had no Orders, Drawer, Log out or Lock.
+  // A bank payment is said aloud on staff screens only (see paySound.ts).
+  const staffScreen = !["shop", "kiosk", "queue", "display"].includes(route);
+  useEffect(() => { paySoundOnThisScreen(staffScreen); }, [staffScreen]);
   const signInFirst = device.required && !staff && !needsEnrollment(device) && SIGNED_IN_ONLY.has(route);
   // (The route is set here as well: on the first load this runs before the app starts listening for page changes.)
   useEffect(() => { if (signInFirst) { go("/login", { replace: true }); setRoute("login"); } }, [signInFirst]);
@@ -97,6 +115,7 @@ export function App() {
     const onHash = () => setRoute(routeFromHash());
     const off = onRouteChange(onHash);
     const stop = startSync();
+    startPaySound();
     return () => {
       off();
       stop();
@@ -137,6 +156,7 @@ export function App() {
   return (
     <div className={`shell ${route === "pos" ? "till-route" : ""} ${tillStyle ? "tillshell" : ""} ${backOffice ? "backoffice" : ""}`} style={shellStyle}>
       <ConfirmHost />
+      {staff && staffScreen && <PayHeard />}
       {tillStyle && route !== "pos" && !(route === "login" && !staff) && <TillHeader route={route} config={config ?? null} connected={connected} pending={pending} newOnline={newOnline} hasTables={hasTables} onSync={() => void syncNow()} syncError={status.error} />}
       {!tillStyle && <header className="top">
         <div className="brand">
