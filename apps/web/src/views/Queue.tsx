@@ -1,3 +1,4 @@
+import { keepAwake, setDisplayOnly } from "../health";
 import { useEffect, useRef, useState } from "react";
 import { newlyReady, spokenNumber, visibleToKitchen, type BusinessConfig } from "@pos/core";
 import { useOrders } from "../hooks";
@@ -15,6 +16,8 @@ export function Queue({ config }: { config: BusinessConfig | null }) {
   const preparing = shown.filter((o) => o.stage === "open" || o.stage === "preparing").sort((a, b) => a.openedAt - b.openedAt);
   const ready = shown.filter((o) => o.stage === "ready").sort((a, b) => b.openedAt - a.openedAt);
 
+  // A board on the wall: it stays awake, and reloads itself if it stops receiving (health.ts).
+  useEffect(() => { setDisplayOnly(true); const sleep = keepAwake(); return () => { sleep(); setDisplayOnly(false); }; }, []);
   const [sound, setSound] = useState(() => { try { return localStorage.getItem(LS_SOUND) !== "0"; } catch { return true; } });
   const [unlocked, setUnlocked] = useState(false);
   const audio = useRef<AudioContext | null>(null);

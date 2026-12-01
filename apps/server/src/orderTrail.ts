@@ -59,7 +59,7 @@ export function eventTrail(events: readonly OrderEvent[], deviceName: (id: strin
  * Who opened which order, and when. Every opening is written, even when nothing was changed (a shop cannot quietly look at an order).
  * A till that was offline reports its openings later with the time they really happened.
  */
-export function registerOrderTrail(app: FastifyInstance, d: { db: Db; merchantId: string; store: EventStore; needs: (p: Permission) => (req: FastifyRequest, reply: FastifyReply) => Promise<unknown> }) {
+export function registerOrderTrail(app: FastifyInstance, d: { db: Db; merchantId: string; store: EventStore; needs: (p: Permission) => (req: FastifyRequest, reply: FastifyReply) => Promise<unknown>; kds?: { receipts: (orderId: string) => Promise<Array<{ at: number; deviceName: string; delayMs: number | null }>> } | null }) {
   const { db, merchantId, store, needs } = d;
 
   app.post<{ Params: { id: string }; Body: { seenIn?: string; at?: number } }>("/api/orders/:id/viewed", { preHandler: needs("wallet.spend") }, async (req, reply) => {
@@ -87,6 +87,11 @@ export function registerOrderTrail(app: FastifyInstance, d: { db: Db; merchantId
     const views = (await db.query("SELECT staff_name, staff_role, seen_in, extract(epoch from viewed_at)*1000 AS at FROM order_views WHERE merchant_id=$1 AND order_id=$2 ORDER BY viewed_at", [merchantId, req.params.id])).rows
       .map((v): TrailEntry => ({ at: Number(v.at), kind: "viewed", text: `Opened${v.seen_in ? ` in ${v.seen_in}` : ""}`, who: `${v.staff_name} (${v.staff_role})` }));
     await audit(db, merchantId, req.staff!.id, "order.trail_read", { orderId: req.params.id });
-    return { entries: [...trail, ...views].sort((a, b) => a.at - b.at) };
+    // When the order reached each kitchen screen, and how long after the server had it.
+    const shown = ((await d.kds?.receipts(req.params.id)) ?? []).map((r): TrailEntry => ({
+      at: r.at, kind: "kitchen", who: r.deviceName,
+      text: `Shown on the kitchen screen${r.delayMs === null ? "" : r.delayMs < 1500 ? " · within a second" : ` · ${r.delayMs < 90_000 ? `${Math.round(r.delayMs / 1000)} seconds` : `${Math.round(r.delayMs / 60_000)} minutes`} after it was sent`}`,
+    }));
+    return { entries: [...trail, ...views, ...shown].sort((a, b) => a.at - b.at) };
   });
 }

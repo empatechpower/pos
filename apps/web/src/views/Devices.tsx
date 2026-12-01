@@ -19,7 +19,18 @@ interface Row {
   outlet_id?: string;
   wipe_requested?: boolean;
   app_version?: string | null;
+  kds_beat_at?: string | null;
+  command?: string | null;
+  command_at?: string | null;
+  command_by?: string | null;
+  command_seen_at?: string | null;
+  command_done_at?: string | null;
+  command_last?: string | null;
 }
+interface Incident { id: string; deviceName: string; silentSince: number; openedAt: number; waiting: number; retries: number; status: string; resolvedAt: number | null; resolvedBy: string | null; targetName: string | null; permanent: boolean | null }
+interface Divert { deviceId: string; deviceName: string; targetKind: string; targetName: string; until: number | null; by: string; screenBack: boolean }
+const at = (t: number | string) => new Date(t).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const lasted = (i: Incident) => { const s = Math.max(0, Math.round(((i.resolvedAt ?? Date.now()) - i.silentSince) / 1000)); return s < 90 ? `${s} s` : `${Math.round(s / 60)} min`; };
 interface OutletRow { id: string; name: string }
 
 const ago = (iso: string | null) => {
@@ -38,10 +49,40 @@ export function Devices() {
   const [msg, setMsg] = useState<string | null>(null);
   const [outlets, setOutlets] = useState<OutletRow[]>([]);
   const [outletId, setOutletId] = useState("");
+  const [kds, setKds] = useState<{ incidents: Incident[]; diverts: Divert[]; silentSeconds: number }>({ incidents: [], diverts: [], silentSeconds: 45 });
 
   const load = async () => {
     const res = await fetch("/api/devices", { headers: authHeader() }).catch(() => null);
     if (res?.ok) { const j = (await res.json()) as { devices: Row[]; limit?: number | null; active?: number }; setRows(j.devices); setLicence({ limit: j.limit ?? null, active: j.active ?? j.devices.filter((d) => d.active).length }); }
+    const k = await fetch("/api/kds/incidents", { headers: authHeader() }).catch(() => null);
+    if (k?.ok) setKds((await k.json()) as { incidents: Incident[]; diverts: Divert[]; silentSeconds: number });
+  };
+  /** Leave an instruction for a device: it reloads, or reinstalls the app from the server, the next time it checks in with nothing to interrupt. */
+  async function tell(r: Row, command: "reload" | "reinstall") {
+    const ask = command === "reload"
+      ? { title: "Reload this device?", message: `"${r.name}" reloads the app within about 10 seconds if it is on and connected. A till with items on the order waits until that order is finished. Nothing stored on it is lost.`, ok: "Reload", cancel: "Cancel" }
+      : { title: "Reinstall the app on this device?", message: `"${r.name}" throws away its saved copy of the app and takes a fresh one from the server, within about 10 seconds if it is on and connected. Its orders, sign-in and settings are kept. A till with items on the order waits until that order is finished.`, ok: "Reinstall", cancel: "Cancel" };
+    if (!(await askConfirm(ask))) return;
+    const res = await fetch(`/api/devices/${r.id}/command`, { method: "POST", headers: { "content-type": "application/json", ...authHeader() }, body: JSON.stringify({ command }) }).catch(() => null);
+    setMsg(res?.ok ? `${r.name} has been asked to ${command}. This screen shows when it has done it.` : "Could not send that to the device.");
+    void load();
+  }
+  async function stopDivert(d: Divert) {
+    if (!(await askConfirm({ title: "Stop sending elsewhere?", message: `Orders of kitchen screen "${d.deviceName}" stop going to "${d.targetName}". Make sure the kitchen screen is working, and tell the kitchen.`, ok: "Stop", cancel: "Keep" }))) return;
+    const res = await fetch(`/api/kds/diverts/${d.deviceId}/stop`, { method: "POST", headers: { "content-type": "application/json", ...authHeader() }, body: "{}" }).catch(() => null);
+    setMsg(res?.ok ? `Orders go to "${d.deviceName}" again.` : "Could not stop that.");
+    void load();
+  }
+  const kdsLine = (r: Row) => {
+    if (!r.active || !r.kds_beat_at) return null;
+    const secs = Math.round((Date.now() - new Date(r.kds_beat_at).getTime()) / 1000);
+    if (secs > 86_400) return null;
+    return secs <= kds.silentSeconds ? <div className="muted">Kitchen screen · responding</div> : <div className="error" role="status">Kitchen screen · not responding since {at(r.kds_beat_at)}</div>;
+  };
+  const commandLine = (r: Row) => {
+    if (r.command) return <div className="muted" role="status">Asked to {r.command} by {r.command_by ?? "a manager"} at {r.command_at ? at(r.command_at) : ""} · {r.command_seen_at ? "received, waiting for the order on it to finish" : "not received yet (the device is off or not connected)"}</div>;
+    if (r.command_last && r.command_done_at && Date.now() - new Date(r.command_done_at).getTime() < 3_600_000) return <div className="muted">Did the {r.command_last} at {at(r.command_done_at)}</div>;
+    return null;
   };
   useEffect(() => {
     if (!staff) return;
@@ -113,14 +154,45 @@ export function Devices() {
             {r.active && latest && r.app_version && r.app_version !== latest && (
               <div className="error" role="status">Behind: the latest is {latest}. It updates by itself the next time it is opened with nothing on the order; if it stays behind, use Disconnect and reset.</div>
             )}
+            {kdsLine(r)}
+            {commandLine(r)}
           </div>
           <div className="tabr">
+            {r.active && <button className="secondary sm" onClick={() => void tell(r, "reload")}>Reload</button>}
+            {r.active && <button className="secondary sm" onClick={() => void tell(r, "reinstall")}>Reinstall</button>}
             {!r.active && <button className="secondary sm" onClick={() => void makeCode(r.id, false, r.outlet_id)}>Re-enrol</button>}
             {r.active && <button className="secondary sm" onClick={() => void revoke(r)}>Disconnect</button>}
             {!r.wipe_requested && <button className="secondary sm" onClick={() => void revoke(r, true)}>Disconnect and reset</button>}
           </div>
         </div>
       ))}
+      {(kds.diverts.length > 0 || kds.incidents.length > 0) && (
+        <>
+          <h3>Kitchen screens</h3>
+          {kds.diverts.map((d) => (
+            <div className="tab" key={d.deviceId}>
+              <div>
+                <b>Orders of "{d.deviceName}" are going to {d.targetKind === "printer" ? "printer" : "kitchen screen"} "{d.targetName}"</b>
+                <div className="muted">{d.until ? `Today only, until ${at(d.until)}` : "Permanent, until someone stops it"} · set by {d.by}{d.screenBack ? " · the screen is responding again" : ""}</div>
+              </div>
+              <div className="tabr"><button className="secondary sm" onClick={() => void stopDivert(d)}>Stop</button></div>
+            </div>
+          ))}
+          <p className="muted">Every time a kitchen screen stopped responding with orders waiting. The cashier is asked what to do; nothing is sent elsewhere by itself.</p>
+          {kds.incidents.map((i) => (
+            <div className="tab" key={i.id}>
+              <div>
+                <b>{i.deviceName}</b> <span className="muted">· silent from {at(i.silentSince)} · {i.waiting} order{i.waiting === 1 ? "" : "s"} waiting</span>
+                <div className={i.status === "open" ? "error" : "muted"}>
+                  {i.status === "open" ? `Still not responding (${lasted(i)}). The till is asking the cashier. Retries: ${i.retries}.`
+                    : i.status === "recovered" ? `Came back by itself after ${lasted(i)}. Retries: ${i.retries}.`
+                    : `${i.resolvedBy ?? "A cashier"} sent its orders to "${i.targetName}" (${i.permanent ? "permanent" : "today only"}) after ${lasted(i)} and ${i.retries} retr${i.retries === 1 ? "y" : "ies"}.`}
+                </div>
+              </div>
+            </div>
+          ))}
+        </>
+      )}
       <PaynowPanel />
       <ShiftsPanel />
       <FloorPanel />

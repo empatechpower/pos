@@ -2,7 +2,8 @@ import { useEffect, useMemo, useState } from "react";
 import { COURSE_NAMES, kitchenLines, lineChoiceLines, visibleToKitchen, type BusinessConfig, type Catalog, type OrderLine, type OrderState } from "@pos/core";
 import { currentStaff, staffFetch } from "../auth";
 import { record } from "../db";
-import { useOrders } from "../hooks";
+import { keepAwake, setKitchenScreen, useHealth } from "../health";
+import { useOrders, useSyncStatus } from "../hooks";
 import { loadTillSettings, useTillSettings } from "../till/tillSettings";
 
 const ago = (ts: number, now: number) => {
@@ -24,11 +25,12 @@ export function Kitchen({ config, catalog }: { config: BusinessConfig; catalog?:
   const till = useTillSettings();
   const stations = till.stations ?? [];
   const [now, setNow] = useState(Date.now());
+  const [opened] = useState(Date.now());
   const [stationId, setStationId] = useState(() => localStorage.getItem(LS_STATION) ?? "");
   const [msg, setMsg] = useState("");
   useEffect(() => { void loadTillSettings(); }, []);
   useEffect(() => {
-    const t = window.setInterval(() => setNow(Date.now()), 15000);
+    const t = window.setInterval(() => setNow(Date.now()), 5000);
     return () => window.clearInterval(t);
   }, []);
   const station = stations.find((s) => s.id === stationId) ?? null;
@@ -36,12 +38,25 @@ export function Kitchen({ config, catalog }: { config: BusinessConfig; catalog?:
   const categoryOf = useMemo(() => new Map((catalog?.products ?? []).map((p) => [p.id, p.category])), [catalog]);
   /** Does this station make this line? With no station chosen, every line is shown. An item whose category no station has still shows everywhere, so it is never lost. */
   const claimed = useMemo(() => new Set(stations.flatMap((s) => s.categories)), [stations]);
-  const mine = (l: OrderLine) => { if (!station) return true; const c = categoryOf.get(l.productId) ?? ""; return station.categories.includes(c) || !claimed.has(c); };
+  // A silent screen's orders the cashier sent here (see health.ts): this screen shows that station's items as well as its own.
+  const { covering } = useHealth();
+  const coverAll = covering.some((c) => !c.station || !stations.some((s) => s.id === c.station));
+  const covered = useMemo(() => new Set(stations.filter((s) => covering.some((c) => c.station === s.id)).flatMap((s) => s.categories)), [stations, covering]);
+  const mine = (l: OrderLine) => { if (!station || coverAll) return true; const c = categoryOf.get(l.productId) ?? ""; return station.categories.includes(c) || covered.has(c) || !claimed.has(c); };
   const who = () => { const s = currentStaff(); return s ? { byName: s.name } : {}; };
 
   const live = orders.filter((o) => visibleToKitchen(o, config)).map((o) => ({ o, k: kitchenLines(o) }));
   const making = live.filter((x) => x.k.toMake.some(mine)).sort((a, b) => (a.o.lastSentAt ?? a.o.openedAt) - (b.o.lastSentAt ?? b.o.openedAt));
   const waiting = live.filter((x) => x.k.ready.length > 0 && x.k.toMake.length === 0);
+
+  // The server is told which orders this screen has, so there is a record of when each one arrived, and it keeps the tablet awake.
+  const showing = making.map(({ o }) => `${o.orderId}|${o.lastSentAt ?? o.openedAt}`).join(",");
+  useEffect(() => { setKitchenScreen({ station: stationId, seen: making.map(({ o }) => ({ orderId: o.orderId, sentAt: o.lastSentAt ?? o.openedAt })) }); }, [showing, stationId]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { const sleep = keepAwake(); return () => { sleep(); setKitchenScreen(null); }; }, []);
+  // A kitchen that cannot see new orders must know it at a glance.
+  const sync = useSyncStatus();
+  const lastOk = sync.lastSyncAt ?? opened;
+  const cutOff = now - lastOk > 25_000 || !sync.online;
 
   /** A station finishes its items. When that was the last of the order, the order is ready (the queue screen and the customer are told). */
   async function done(o: OrderState, lines: OrderLine[], all: OrderLine[]) {
@@ -67,6 +82,8 @@ export function Kitchen({ config, catalog }: { config: BusinessConfig; catalog?:
           {stations.map((s) => <button key={s.id} role="tab" aria-selected={station?.id === s.id} className={station?.id === s.id ? "on" : ""} onClick={() => pick(s.id)}>{s.name}</button>)}
         </div>
       )}
+      {cutOff && <p className="kds-cutoff" role="alert">Not connected to the server since {new Date(lastOk).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}. New orders will not appear here. Check the Wi-Fi; this screen reconnects by itself.</p>}
+      {covering.length > 0 && <p className="kds-covering" role="status">Also showing the orders of {covering.map((c) => `"${c.deviceName}"`).join(" and ")}, sent here from the till.</p>}
       {config.paymentTiming === "prepay" && <p className="muted note">Fast serve: orders appear here once they are paid.</p>}
       {msg && <p className="flash" role="status">{msg}</p>}
       <h3>To make{station ? ` · ${station.name}` : ""} ({making.length})</h3>

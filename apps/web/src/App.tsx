@@ -37,6 +37,8 @@ import { Clock } from "./views/Clock";
 import { Pair } from "./views/Pair";
 import { Pos } from "./views/Pos";
 import { payLine, paySoundOnThisScreen, startPaySound, usePaySound } from "./paySound";
+import { startHealth, useHealth } from "./health";
+import { KdsWatch } from "./till/KdsWatch";
 import { Queue } from "./views/Queue";
 import { CustomerDisplay } from "./views/CustomerDisplay";
 
@@ -52,6 +54,12 @@ const softOf = (hex: string) => "#" + [1, 3, 5].map((i) => Math.round(parseInt(h
  * device. A colour too pale to read under service is never applied.
  */
 /** The payment just announced, on screen for a few seconds, with a way to switch the sound on when the browser has not allowed it yet. */
+/** Head office asked this till to reload or reinstall: it waits for the order on screen, and says so. */
+function HealthWait() {
+  const { waiting } = useHealth();
+  if (!waiting) return null;
+  return <div className="healthwait" role="status">This till was asked to {waiting === "reinstall" ? "reinstall the app" : "reload"}. It will do so by itself once the order on screen is finished.</div>;
+}
 function PayHeard() {
   const ps = usePaySound();
   const [, tick] = useState(0);
@@ -116,6 +124,7 @@ export function App() {
     const off = onRouteChange(onHash);
     const stop = startSync();
     startPaySound();
+    startHealth();
     return () => {
       off();
       stop();
@@ -157,6 +166,8 @@ export function App() {
     <div className={`shell ${route === "pos" ? "till-route" : ""} ${tillStyle ? "tillshell" : ""} ${backOffice ? "backoffice" : ""}`} style={shellStyle}>
       <ConfirmHost />
       {staff && staffScreen && <PayHeard />}
+      {staff && route !== "kitchen" && route !== "login" && <KdsWatch />}
+      <HealthWait />
       {tillStyle && route !== "pos" && !(route === "login" && !staff) && <TillHeader route={route} config={config ?? null} connected={connected} pending={pending} newOnline={newOnline} hasTables={hasTables} onSync={() => void syncNow()} syncError={status.error} />}
       {!tillStyle && <header className="top">
         <div className="brand">

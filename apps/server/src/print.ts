@@ -285,6 +285,40 @@ export class PrintStore {
     return made;
   }
 
+  /**
+   * A kitchen screen has gone silent and a person chose this printer to take its orders. Prints what the kitchen still has to make for
+   * this order and has not had from this divert before, so it is safe to call after every change to the order. `covers` says which
+   * lines the silent screen showed (its station's); lines this printer prints anyway as a kitchen printer are left out.
+   */
+  async divertKitchen(order: OrderState, printerId: string, ctx: EnqueueCtx, covers: (category: string) => boolean): Promise<number> {
+    const p = (await this.listPrinters()).find((x) => x.id === printerId && x.active);
+    if (!p || !visibleToKitchen(order, ctx.config) || order.stage === "completed" || order.stage === "cancelled") return 0;
+    const category = new Map(ctx.catalog.products.map((x) => [x.id, x.category]));
+    const mark = `divert:${p.id}`;
+    const client = await this.db.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`print/${this.merchantId}/${order.orderId}`]);
+      const sent = new Set((await client.query("SELECT line_id FROM printed_lines WHERE merchant_id=$1 AND order_id=$2 AND doc_type=$3", [this.merchantId, order.orderId, mark])).rows.map((r) => r.line_id as string));
+      const printsAnyway = (c: string) => p.roles.includes("kitchen") && (!p.categories.length || p.categories.includes(c));
+      const fresh = order.lines.filter((l) => l.qty > 0 && !l.readyAt && !sent.has(l.lineId) && lineFired(order, l)).flatMap(splitComboLine)
+        .filter((l) => { const c = category.get(l.productId) ?? ""; return covers(c) && !printsAnyway(c); });
+      let made = 0;
+      if (fresh.length) {
+        const key = `${mark}:${order.orderId}:${createHash("sha1").update(fresh.map((l) => l.lineId).sort().join(",")).digest("hex").slice(0, 12)}`;
+        if (await this.insertJob(client, p, "kitchen", order.orderId, key, enc(p, kitchenTicket(order, ctx.print, { lines: fresh, addOn: sent.size > 0, showQueue: p.showQueue })), title(order))) made++;
+        for (const l of fresh) await client.query("INSERT INTO printed_lines (merchant_id,order_id,line_id,doc_type) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING", [this.merchantId, order.orderId, l.lineId.split("#")[0], mark]);
+      }
+      await client.query("COMMIT");
+      return made;
+    } catch (e) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw e;
+    } finally {
+      client.release();
+    }
+  }
+
   /** Open the till with no sale: only the kick command, no paper. Goes to every active receipt printer that has the drawer ticked. */
   async openDrawer(): Promise<number> {
     const printers = (await this.listPrinters()).filter((p) => p.active && p.drawer && p.roles.includes("receipt"));

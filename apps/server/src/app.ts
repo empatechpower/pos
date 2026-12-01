@@ -27,6 +27,8 @@ import { registerMailboxes } from "./mailboxes.js";
 import type { ImapFactory } from "./imapMailbox.js";
 import { registerDiscountPolicy } from "./discountPolicy.js";
 import { registerOrderTrail } from "./orderTrail.js";
+import { Kds, registerKds } from "./kds.js";
+import { loadTill } from "./tillSettings.js";
 import { refundYeahpay, sendMail, type Integrations } from "./integrations.js";
 import { registerTelegram } from "./telegram.js";
 import { MemberStore } from "./members.js";
@@ -207,6 +209,33 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     return ctx;
   }
 
+  // Kitchen screens: who is alive, when each order reached each screen, and what a person decided when one went silent (kds.ts).
+  const kds = db ? new Kds({
+    db, merchantId, now: () => now?.() ?? Date.now(),
+    stations: async () => (await loadTill(db, merchantId)).stations ?? [],
+    printers: async (outletId) => (print ? (await print.listPrinters()).filter((p) => p.active && (!outletId || p.outletId === outletId) && (p.roles.includes("kitchen") || p.roles.includes("receipt"))).map((p) => ({ id: p.id, name: p.name })) : []),
+    printDivert: async (orderId, printerId, covers) => {
+      if (!print) return 0;
+      const order = reduceOrder(orderId, await store.eventsForOrder(orderId));
+      if (!order) return 0;
+      const outletId = (await store.outletOfOrder?.(orderId)) ?? undefined;
+      return print.divertKitchen(order, printerId, { catalog: await catalog.load(), config, print: await printCtxFor(order, outletId), outletId }, covers);
+    },
+    notify: async (text) => { await (app as unknown as { notifyManagers?: (t: string) => Promise<void> }).notifyManagers?.(`Kitchen screen alert: ${text}`); },
+  }) : null;
+  (app as unknown as { kds?: Kds | null }).kds = kds;
+  async function kdsAfter(orderIds: string[]) {
+    try {
+      const category = new Map((await catalog.load()).products.map((p) => [p.id, p.category]));
+      for (const id of orderIds) {
+        const order = reduceOrder(id, await store.eventsForOrder(id));
+        if (order) await kds!.afterOrder(order, (await store.outletOfOrder?.(id)) ?? null, config, (pid) => category.get(pid) ?? "");
+      }
+    } catch (err) {
+      app.log.error({ err }, "could not note kitchen orders");
+    }
+  }
+
   async function queuePrints(orderIds: string[]) {
     try {
       const cat = await catalog.load();
@@ -297,6 +326,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     }
     if (db) for (const a of added) if (a.event.type === "TaxRemovalSet") await audit(db, merchantId, null, a.event.removed ? "order.tax_removed" : "order.tax_restored", { orderId: a.event.orderId, reason: a.event.reason, by: a.event.byName, approvedBy: a.event.approvedByName }).catch(() => undefined);
     if (added.length && print) await queuePrints(touched);
+    if (added.length && kds) await kdsAfter(touched);
     if (added.length && db) await reconcileStock(touched);
     if (added.length && members) await settleMemberOrders(touched);
     return added;
@@ -1030,7 +1060,20 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   registerTill(app, { db, merchantId, needs });
   registerMailboxes(app, { db, merchantId, needs, imapFactory, now });
   registerDiscountPolicy(app, { db, merchantId, needs });
-  registerOrderTrail(app, { db, merchantId, store, needs });
+  registerOrderTrail(app, { db, merchantId, store, needs, kds });
+  if (kds) {
+    registerKds(app, {
+      kds, needs, needsDevice,
+      outletAllowed: async (req, outletId) => outletId === null || outletAllowed(await visibleOutletIds(db, merchantId, req.staff!), outletId),
+      deviceOutlet: async (id) => (await listDevices(db, merchantId)).find((x) => x.id === id)?.outlet_id as string | undefined,
+    });
+    // A screen that stops checking in is noticed within a few seconds, whether or not a till is open.
+    if (process.env.NODE_ENV !== "test") {
+      const timer = setInterval(() => { void kds.sweep().catch(() => undefined); }, 15_000);
+      timer.unref();
+      app.addHook("onClose", async () => clearInterval(timer));
+    }
+  }
   registerShop(app, { db, config, configFor, store, catalog, catalogAdmin, brand: new BrandStore(db, merchantId), ingest, members, needs, integrations, now, tabs, alertMailbox, alertWatchMs, imapFactory });
 
   // ---- the Telegram bot for managing prices ---------------------------------------------------

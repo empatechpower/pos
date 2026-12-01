@@ -158,7 +158,7 @@ export async function authenticateDevice(db: Db, token: string | undefined, appV
 
 export async function listDevices(db: Db, merchantId: string) {
   const r = await db.query(
-    "SELECT id, name, outlet_id, active, wipe_requested, app_version, created_at, last_seen_at, last_print_poll_at FROM devices WHERE merchant_id=$1 ORDER BY created_at",
+    "SELECT id, name, outlet_id, active, wipe_requested, app_version, created_at, last_seen_at, last_print_poll_at, kds_beat_at, kds_station, command, command_at, command_by, command_seen_at, command_done_at, command_last FROM devices WHERE merchant_id=$1 ORDER BY created_at",
     [merchantId],
   );
   return r.rows;
