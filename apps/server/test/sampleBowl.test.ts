@@ -55,3 +55,22 @@ describe("the sample build-your-own bowl", () => {
     expect(await removeSampleBowl(db, "bp")).toBe(false);
   });
 });
+
+describe("a fault already in the menu", () => {
+  let db: Db; let stop: () => Promise<void>;
+  beforeAll(async () => { ({ db, stop } = await startTestDb()); await new PgCatalogStore(db, "bp").ensureSeeded(seedCatalog()); }, 120_000);
+  afterAll(async () => { await stop?.(); });
+
+  it("does not stop other items being added, and is still refused when it is the thing being saved", async () => {
+    // An item with three variant groups, as one saved before the two-variant rule (the demo's p129, 1 Dec 2026).
+    const axis = (id: string) => ({ id, name: id, kind: "single", required: true, variant: true, choices: [{ id: `${id}1`, name: "One", priceCents: 0, default: true }, { id: `${id}2`, name: "Two", priceCents: 0 }] });
+    await db.query("UPDATE products SET options=$2::jsonb WHERE merchant_id='bp' AND id=$1", ["kopi", JSON.stringify([axis("a"), axis("b"), axis("c")])]);
+    const cat = new PgCatalogStore(db, "bp");
+    expect(validateOptions("kopi", (await cat.load()).products.find((p) => p.id === "kopi")?.options)).toEqual(["kopi: a product has at most 2 variant axes"]);
+    expect(await addSampleBowl(db, "bp")).toEqual([]);
+    expect(await addSampleSplit(db, "bp")).toEqual([]);
+    // A new fault is still refused.
+    const bad = await cat.upsertProduct({ ...SAMPLE_SPLIT[0]!, id: "sample-bad", options: [axis("a"), axis("b"), axis("c")] as never });
+    expect(bad).toMatchObject({ ok: false, problems: ["sample-bad: a product has at most 2 variant axes"] });
+  });
+});

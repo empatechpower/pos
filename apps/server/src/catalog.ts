@@ -163,8 +163,11 @@ export class PgCatalogStore implements CatalogStore {
     try {
       await client.query("BEGIN");
       await client.query("SELECT 1 FROM catalog_meta WHERE merchant_id=$1 FOR UPDATE", [this.merchantId]);
+      // A fault already in the menu (an item saved before a rule existed) must not stop every other change: only a problem this
+      // change brings is refused. The old fault still shows when that item itself is next saved, since saving it re-states it.
+      const already = new Set(validateCatalog(await this.read(client)));
       const detail = await edit(client);
-      const problems = validateCatalog(await this.read(client));
+      const problems = validateCatalog(await this.read(client)).filter((x) => !already.has(x));
       if (problems.length) {
         await client.query("ROLLBACK");
         return { ok: false, problems };
