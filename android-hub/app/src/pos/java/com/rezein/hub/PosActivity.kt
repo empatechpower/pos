@@ -1,5 +1,6 @@
 package com.rezein.hub
 
+import org.json.JSONObject
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.BroadcastReceiver
@@ -36,6 +37,16 @@ class PosActivity : Activity() {
     private inner class Native {
         @JavascriptInterface fun display(json: String) { display?.push(json) }
         @JavascriptInterface fun hasSecondScreen(): Boolean = display?.hasSecondScreen ?: false
+        /**
+         * The POS page reaches the shop's relay through the app (a secure page may not call an address on the shop's network itself).
+         * Only relay addresses on the shop's own network are allowed. The answer goes back to the page as __rezeinRelay(id, status, text).
+         */
+        @JavascriptInterface fun relay(id: String, method: String, url: String, key: String, body: String) {
+            Thread {
+                val (status, text) = relayCall(method, url, key, body)
+                runOnUiThread { web.evaluateJavascript("window.__rezeinRelay && window.__rezeinRelay(${JSONObject.quote(id)}, $status, ${JSONObject.quote(text)});", null) }
+            }.start()
+        }
         @JavascriptInterface fun openHubSettings() { runOnUiThread { startActivity(Intent(this@PosActivity, MainActivity::class.java)) } }
     }
 

@@ -24,13 +24,35 @@ class AmbiguousDelivery(message: String) : Exception(message)
 /** The server no longer knows this device (it was removed, or never linked). */
 class NotLinked : Exception("this hub is not linked (or was removed). Link it again.")
 
-class Job(val id: String, val docType: String, val printerId: String, val printerName: String, val host: String, val port: Int, val payload: ByteArray)
+/** The printer answered, and cannot print until a person does something (cover open, no paper). Nothing was sent to it. */
+class PrinterNotReady(message: String) : Exception(message)
+
+class Job(val id: String, val docType: String, val printerId: String, val printerName: String, val host: String, val port: Int, val payload: ByteArray, val handshake: Boolean = false)
 
 data class RunResult(val delivered: Int, val failed: Int)
 
 fun interface Sender {
     fun send(host: String, port: Int, bytes: ByteArray)
+
+    /**
+     * Send and wait for the printer itself to confirm the ticket (the handshake). True: the printer confirmed. False: it took the
+     * ticket but never confirmed. Null: this sender cannot tell (its word is taken, as before handshakes).
+     */
+    fun sendConfirmed(host: String, port: Int, bytes: ByteArray, ackMs: Int = ackWait(bytes.size)): Boolean? { send(host, port, bytes); return null }
 }
+
+/** "Are you ready?": DLE EOT 2 (cover, stopped for paper) and DLE EOT 4 (paper sensor). Answered at once by a printer that can. */
+val ASK_READY = byteArrayOf(0x10, 0x04, 0x02, 0x10, 0x04, 0x04)
+/** "Tell me when you get here": GS r 1 after the ticket; its answer means the printer has worked through the ticket. */
+val ASK_DONE = byteArrayOf(0x1d, 0x72, 0x01)
+/** What a ready-check answer means, or null when the printer is ready. */
+fun notReady(offline: Int, paper: Int): String? = when {
+    offline and 0x04 != 0 -> "the printer's cover is open"
+    offline and 0x20 != 0 || (paper and 0x60) == 0x60 -> "the printer is out of paper"
+    else -> null
+}
+/** Long tickets take longer to print: 15 seconds, and one more for every 2,000 bytes, up to a minute. */
+fun ackWait(size: Int): Int = minOf(60_000, 15_000 + (size / 2000) * 1000)
 
 /** Writes bytes to a printer's raw port. A failure before the connection is made is safe to retry; after it, it is ambiguous. */
 class SocketSender : Sender {
@@ -50,6 +72,46 @@ class SocketSender : Sender {
             socket.shutdownOutput()
         } catch (e: Exception) {
             throw AmbiguousDelivery("connection to $host:$port broke while printing (${e.message ?: e.javaClass.simpleName})")
+        } finally {
+            socket.close()
+        }
+    }
+
+    /**
+     * A ticket is printed only when the printer says so (TengSern, 1 Dec 2026). The printer is asked whether it is ready; a printer
+     * with its cover open or no paper is reported with nothing sent. Then the ticket goes, followed by a status request the printer
+     * answers once it has worked through the ticket: that answer is the handshake. A printer that answers nothing cannot confirm.
+     */
+    override fun sendConfirmed(host: String, port: Int, bytes: ByteArray, ackMs: Int): Boolean? {
+        val socket = Socket()
+        try {
+            socket.connect(InetSocketAddress(host, port), 5000)
+        } catch (e: Exception) {
+            socket.close()
+            throw Exception("could not reach $host:$port (${e.message ?: e.javaClass.simpleName})")
+        }
+        try {
+            val out = socket.getOutputStream()
+            val input = socket.getInputStream()
+            var talks = false
+            try {
+                socket.soTimeout = 800
+                out.write(ASK_READY); out.flush()
+                val a = input.read()
+                val b = if (a >= 0) input.read() else -1
+                if (a < 0 || b < 0) throw Exception("$host:$port closed the connection")
+                notReady(a, b)?.let { throw PrinterNotReady(it) }
+                talks = true
+            } catch (_: java.net.SocketTimeoutException) { /* an old printer: it answers nothing */ }
+            try {
+                out.write(if (talks) bytes + ASK_DONE else bytes)
+                out.flush()
+                if (!talks) { socket.shutdownOutput(); return false }
+                socket.soTimeout = ackMs
+                return try { input.read() >= 0 } catch (_: java.net.SocketTimeoutException) { false }
+            } catch (e: Exception) {
+                throw AmbiguousDelivery("connection to $host:$port broke while printing (${e.message ?: e.javaClass.simpleName})")
+            }
         } finally {
             socket.close()
         }
@@ -102,6 +164,13 @@ class HubClient(
 ) {
     private val http = Http(baseUrl.trimEnd('/'))
 
+    /** Tell the shop's server where this hub's relay is on the shop's network; the answer is the outlet's relay key. */
+    fun announceRelay(lanUrl: String): String {
+        val r = http.post("/api/hub/relay", token, JSONObject().put("lanUrl", lanUrl))
+        if (r.status !in 200..299) throw Exception("the server answered ${r.status}")
+        return JSONObject(r.body).getString("key")
+    }
+
     fun claim(): List<Job> {
         val r = http.post("/api/print/claim", token, JSONObject().put("limit", 25))
         if (r.status == 401) throw NotLinked()
@@ -110,7 +179,7 @@ class HubClient(
         return (0 until arr.length()).map {
             val j = arr.getJSONObject(it)
             val p = j.getJSONObject("printer")
-            Job(j.getString("id"), j.optString("docType", "ticket"), p.getString("id"), p.optString("name", p.getString("id")), p.getString("host"), p.getInt("port"), Base64.getDecoder().decode(j.getString("payloadBase64")))
+            Job(j.getString("id"), j.optString("docType", "ticket"), p.getString("id"), p.optString("name", p.getString("id")), p.getString("host"), p.getInt("port"), Base64.getDecoder().decode(j.getString("payloadBase64")), j.optBoolean("handshake", false))
         }
     }
 
@@ -129,8 +198,9 @@ class HubClient(
     }
 
     /** Tell the server how a job went. A lost report leaves the job leased; the server then parks it as unconfirmed. */
-    fun report(jobId: String, outcome: String, error: String? = null, ambiguous: Boolean = false): Boolean {
-        val body = if (outcome == "failed") JSONObject().put("error", error ?: "unknown error").also { if (ambiguous) it.put("ambiguous", true) } else null
+    fun report(jobId: String, outcome: String, error: String? = null, ambiguous: Boolean = false, acknowledged: Boolean? = null, needsPerson: Boolean = false): Boolean {
+        val body = if (outcome == "failed") JSONObject().put("error", error ?: "unknown error").also { if (ambiguous) it.put("ambiguous", true); if (needsPerson) it.put("needsPerson", true) }
+            else if (acknowledged != null) JSONObject().put("acknowledged", acknowledged) else null
         var last = ""
         for (attempt in 1..4) {
             try {
@@ -159,14 +229,14 @@ class HubClient(
                 continue
             }
             try {
-                sender.send(job.host, job.port, job.payload)
-                report(job.id, "done")
+                val ack: Boolean? = if (job.handshake) sender.sendConfirmed(job.host, job.port, job.payload) else { sender.send(job.host, job.port, job.payload); null }
+                report(job.id, "done", acknowledged = ack)
                 delivered++
-                log("printed ${job.docType} on ${job.printerName}")
+                log(if (ack == false) "!! ${job.docType} sent to ${job.printerName}, but the printer did not confirm it. The till is asking the cashier." else "printed ${job.docType} on ${job.printerName}" + (if (ack == true) " (confirmed by the printer)" else ""))
             } catch (e: Exception) {
                 broken = true
                 val msg = e.message ?: e.javaClass.simpleName
-                report(job.id, "failed", msg, e is AmbiguousDelivery)
+                report(job.id, "failed", msg, e is AmbiguousDelivery, needsPerson = e is PrinterNotReady)
                 failed++
                 log("!! ${job.docType} for ${job.printerName} (${job.host}) failed: $msg")
             }

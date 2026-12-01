@@ -22,6 +22,11 @@ class Config(context: Context) {
         get() = prefs.getString("smsNumber", "") ?: ""
         set(v) = prefs.edit().putString("smsNumber", v).apply()
 
+    /** The outlet's relay key, from the shop's server. Kept so the relay also starts when the tablet is switched on with no internet. */
+    var relayKey: String
+        get() = prefs.getString("relayKey", "") ?: ""
+        set(v) = prefs.edit().putString("relayKey", v).apply()
+
     fun link(baseUrl: String, token: String, name: String) {
         prefs.edit().putString("baseUrl", baseUrl).putString("token", token).putString("name", name).putBoolean("wantRunning", true).apply()
     }

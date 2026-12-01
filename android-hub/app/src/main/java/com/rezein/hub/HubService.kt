@@ -19,6 +19,30 @@ class HubService : Service() {
     private var wake: PowerManager.WakeLock? = null
     private var wifi: WifiManager.WifiLock? = null
     private val refresh: () -> Unit = { updateNotification() }
+    private var relay: Relay? = null
+    private var announcedAt = 0L
+
+    /**
+     * The relay for the shop's own devices (Relay.kt). While the internet works, the hub tells the server where the relay is, once a
+     * minute, and keeps the outlet's key it is given; with no internet the relay runs on the key kept from last time.
+     */
+    private fun relayUp(client: HubClient) {
+        val config = Config(this)
+        val ip = lanAddress()
+        if (ip != null && System.currentTimeMillis() - announcedAt > 60_000) {
+            try {
+                val key = client.announceRelay("http://$ip:$RELAY_PORT")
+                announcedAt = System.currentTimeMillis()
+                if (key != config.relayKey) { config.relayKey = key; relay?.stop(); relay = null }
+            } catch (_: Exception) { /* no internet: the key kept from last time is used */ }
+        }
+        if (relay == null && config.relayKey.isNotEmpty()) {
+            try {
+                relay = Relay(config.relayKey, java.io.File(filesDir, "relay.log"), config.name)
+                HubState.log("Relay for the shop's devices on port $RELAY_PORT")
+            } catch (e: Exception) { HubState.log("!! The relay could not start: ${e.message ?: e.javaClass.simpleName}") }
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -48,6 +72,7 @@ class HubService : Service() {
         val client = HubClient(baseUrl, token, log = { HubState.log(it) })
         var wait = 0L
         while (!stopping) {
+            relayUp(client)
             try {
                 val r = client.runOnce()
                 if (HubState.online != true) HubState.log("Connected to the shop")
@@ -82,6 +107,7 @@ class HubService : Service() {
         HubState.running = false
         HubState.removeListener(refresh)
         HubState.log("Hub stopped")
+        relay?.stop(); relay = null
         releaseLocks()
         super.onDestroy()
     }

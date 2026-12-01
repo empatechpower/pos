@@ -40,7 +40,6 @@ Customers see them under Help & support, from the outlet's own setup. `OUTLET_HO
 
 ## Not built yet
 
-- **Several brands on one server** (a request still resolves to the one configured merchant).
 - **Per-outlet** tax and service rate, table list, queue numbers and Telegram reports, and which parts of the menu or prices an outlet overrides.
 - **Members and credit** are brand-level; whether they work across franchises is a rule for the handover.
 - Fine-grained permissions (to be discussed).
@@ -59,3 +58,22 @@ Customers see them under Help & support, from the outlet's own setup. `OUTLET_HO
 5. **Customer QR codes** carry the outlet: `https://YOUR-SHOP-ADDRESS/shop?table=5&outlet=AMK-01`. A link without `outlet` is the original outlet. The page then shows that store's name, address and hours, prices it with that outlet's pricebook, records the order at that store, and counts only that store's orders in the queue.
 
 Still shared by every store: the table list (`SHOP_TABLES`), the menu, members and credit.
+
+## Several merchants on one server (1 Dec 2026)
+
+Each merchant is a complete shop of its own (menu, staff, devices, outlets, members, money, settings). The web address decides the merchant, and nothing the client sends can choose another (`apps/server/src/tenants.ts`; tested in `apps/server/test/multiTenant.test.ts`, as Production Contract Addendum 8.7 requires).
+
+- The server's **first merchant** (the one in its configuration) answers every address that belongs to no other merchant, so an existing shop is unchanged.
+- Other merchants are rows in `merchants`, each with its own address. Each runs as its own instance of the application inside the one server.
+- Server-wide fallback settings in the environment (GST number, address, tables, the PayNow simulator, sign-in and payment providers, the Telegram bot) are the **first merchant's only**. Another merchant sets its details in its own back office; its sign-in and payment providers and its Telegram are not set up yet.
+
+Adding a merchant (in the server's shell, from `apps/server`):
+
+```
+npx tsx src/cli.ts add-merchant soi19 "Soi19" MBER soi19.rezein.com        # id, name, first outlet's code, address, [mode]
+MERCHANT=soi19 npx tsx src/cli.ts create-staff OWN "Owner Name" owner <pin>
+MERCHANT=soi19 npx tsx src/cli.ts enrollment-code                          # for its first device
+npx tsx src/cli.ts list-merchants
+```
+
+Then point the address at the server (a custom domain on the host, and its DNS record). The first merchant ever added needs one restart of the server; later ones are picked up within a minute. A new merchant starts with the usual dining options and **no items**.
