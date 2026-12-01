@@ -42,12 +42,18 @@ export async function processAlertFor(db: Db, merchantId: string, cfgs: PaynowCo
   }
   // 1. The order's reference in the bank's remarks: certain. A reference we know is never guessed past: if it cannot be applied, staff decide.
   if (a.reference) {
-    const e = (await db.query("SELECT payment_id, order_id, amount_cents, state, receiving_account_ending FROM payment_expectations WHERE merchant_id=$1 AND reference=$2", [merchantId, a.reference])).rows[0];
+    const e = (await db.query(
+      "SELECT payment_id, order_id, amount_cents, state, receiving_account_ending, source, (state='WAITING' AND expires_at + ($4 * interval '1 millisecond') >= to_timestamp($3/1000.0)) AS live FROM payment_expectations WHERE merchant_id=$1 AND reference=$2",
+      [merchantId, a.reference, a.emailDate, PAY_GRACE_MS],
+    )).rows[0];
     const note = async (text: string) => void (await db.query("UPDATE payment_alerts SET resolution=$2 WHERE bank_ref=$1", [a.bankRef, text]));
     if (!e) { await note(`reference ${a.reference} is not one of ours`); return "unassigned"; }
     if (e.receiving_account_ending && e.receiving_account_ending !== a.accountEnding) { await note(`reference ${a.reference} was paid into another account`); return "unassigned"; }
     if (e.state === "PAID") { await note(`reference ${a.reference} was already paid`); return "unassigned"; }
     if (e.amount_cents !== a.amountCents) { await note(`reference ${a.reference} asked for a different amount`); return "unassigned"; }
+    // A Soundbox's own keypad payment has no order behind it: once its QR has run out or been cancelled there is nothing the money
+    // can safely be put on, so it goes to the pool for staff (Virtual Soundbox handbook 6.4). It is never claimed late by itself.
+    if (e.source === "STANDALONE" && !e.live) { await note(`reference ${a.reference} was a Soundbox payment whose QR had already ended`); return "unassigned"; }
     // A QR that has expired, or was replaced by a newer one, can still be paid by reference: the reference names the order.
     const got = (await db.query("UPDATE payment_expectations SET state='PAID', claimed_by_bank_ref=$2, payer_name=$3, alert_email_id=$4, matched_by='reference', updated_at=now() WHERE payment_id=$1 AND state<>'PAID' RETURNING payment_id", [e.payment_id, a.bankRef, a.payerName, a.emailId])).rows[0];
     if (got && (await apply({ orderId: e.order_id, amountCents: a.amountCents, paymentId: `paynow:${a.bankRef}`, payer: a.payerName, matchedBy: "reference" }))) {

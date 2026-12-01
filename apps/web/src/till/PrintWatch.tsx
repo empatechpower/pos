@@ -25,6 +25,8 @@ export function PrintWatch() {
   const alerts: Alert[] = [...local.map((a): Alert => ({ id: `local:${a.id}`, jobId: a.id, detail: a.detail, docType: "", title: null, printerName: a.printerName, state: a.state, error: "", createdAt: a.createdAt, snoozeUntil: a.snoozeUntil, destinations: [] })), ...fromServer];
   const [open, setOpen] = useState(false);
   const [more, setMore] = useState(false);
+  /** The shop's hub (the device that takes tickets to the printers): shown in the inbox, so its state is never hidden. */
+  const [hub, setHub] = useState<{ name: string; lastSeenAt: number; ok: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
   const [, tick] = useState(0);
@@ -33,7 +35,8 @@ export function PrintWatch() {
     if (isTraining()) return;
     const r = await staffFetch("/api/print/inbox");
     if (!("res" in r) || !r.res.ok) return;
-    setAlerts(((await r.res.json()) as { alerts: Alert[] }).alerts);
+    const j = (await r.res.json()) as { alerts: Alert[]; hub?: { name: string; lastSeenAt: number; ok: boolean } | null };
+    setAlerts(j.alerts); setHub(j.hub ?? null);
   };
   useEffect(() => {
     void load();
@@ -70,13 +73,14 @@ export function PrintWatch() {
   // The inbox: everything not settled, with the same choices.
   if (open) return (
     <ProtoModal title={`Alerts (${alerts.length})`} wide extra="printwatch" onClose={() => { setOpen(false); setProblem(""); }}>
+      {hub && <p className={hub.ok ? "muted" : "error"} role="status">Hub "{hub.name}": {hub.ok ? "responding" : `not responding since ${hm(hub.lastSeenAt)}. Tickets cannot print until it is back: check it is switched on and connected`}.</p>}
       {alerts.length === 0 && <p className="muted">Nothing is waiting.</p>}
       {alerts.map((a) => (
         <div className="inboxrow" key={a.id}>
           <b>{a.detail}</b>
-          <div className="muted">Since {hm(a.createdAt)} · {a.state === "queued" || a.state === "leased" ? "printing again now" : unconfirmed(a) ? "sent, but the printer did not confirm it. Look at the printer before printing again" : "not printed"}{a.snoozeUntil && a.snoozeUntil > Date.now() && a.state !== "queued" && a.state !== "leased" ? ` · ignored until ${hm(a.snoozeUntil)}` : ""}</div>
+          <div className="muted">Since {hm(a.createdAt)} · {a.state === "leased" ? "printing now" : a.state === "queued" ? "waiting to print" : unconfirmed(a) ? "sent, but the printer did not confirm it. Look at the printer before printing again" : "not printed"}{a.snoozeUntil && a.snoozeUntil > Date.now() && a.state !== "leased" ? ` · not interrupting until ${hm(a.snoozeUntil)}` : ""}</div>
           <div className="choices">
-            <button type="button" className="primary" disabled={busy || a.state === "queued" || a.state === "leased"} onClick={() => void act(a, "retry")}>Retry</button>
+            <button type="button" className="primary" disabled={busy || a.state === "leased"} onClick={() => void act(a, "retry")}>Retry</button>
             {a.destinations.map((d) => <button type="button" key={d.id} disabled={busy} onClick={() => void act(a, "send", { printerId: d.id })}>Send to {d.name}{d.backup ? " (backup)" : ""}</button>)}
             <button type="button" disabled={busy} onClick={() => void act(a, "clear")}>Clear</button>
           </div>
@@ -89,16 +93,19 @@ export function PrintWatch() {
 
   // The interrupt: the oldest ticket nobody has decided about (or whose ignore has run out).
   const now = Date.now();
-  const a = alerts.find((x) => (x.snoozeUntil ?? 0) <= now && (x.state === "failed" || x.state === "unconfirmed"));
+  const a = alerts.find((x) => (x.snoozeUntil ?? 0) <= now && x.state !== "leased");
+  const waiting = a?.state === "queued";
   const pill = alerts.length > 0 && <button type="button" className={`alertpill ${a ? "" : "quiet"}`} onClick={() => setOpen(true)}>⚠ {alerts.length} alert{alerts.length === 1 ? "" : "s"}</button>;
   if (!a) return pill || null;
   const ignore = () => void act(a, "ignore", { minutes: IGNORE_MINUTES });
   return (
     <>
       {pill}
-      <ProtoModal title={unconfirmed(a) ? "Check the printer" : "Not printed"} extra="confirmdialog printwatch" onClose={ignore}>
+      <ProtoModal title={waiting ? "Tickets are waiting" : unconfirmed(a) ? "Check the printer" : "Not printed"} extra="confirmdialog printwatch" onClose={ignore}>
         <p><b>{a.detail}</b></p>
-        <p className="muted">{unconfirmed(a)
+ <p className="muted">{waiting
+          ? `Check the hub${hub ? ` "${hub.name}"` : ""} is switched on and connected${hub && !hub.ok ? ` (last heard at ${hm(hub.lastSeenAt)})` : ""}, then press Retry. The ticket prints by itself as soon as the hub is back.`
+          : unconfirmed(a)
           ? "The ticket was sent, but the printer did not confirm it. Look at the printer: if the ticket is there, clear this; if not, press Retry."
           : "Check the printer is on, has paper and its cover is closed, then press Retry. Nothing has been sent to another printer."}</p>
         {more && others(a)}

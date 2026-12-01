@@ -1,0 +1,80 @@
+/* The Rezein Soundbox: a counter screen read from a metre away and pressed with wet hands. Landscape tablet first, portrait phone second. */
+.soundbox { position: fixed; inset: 0; background: #0b1446; color: #fff; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; display: flex; flex-direction: column; overflow: hidden; user-select: none; -webkit-user-select: none; }
+.soundbox button { font: inherit; cursor: pointer; border: 0; }
+.soundbox .muted { opacity: .45; }
+.sb-center { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: 2vh; padding: 4vh 5vw; }
+.sb-center h1 { margin: 0; font-size: clamp(28px, 5vw, 56px); }
+.sb-center p { margin: 0; font-size: clamp(16px, 2.4vw, 26px); max-width: 30em; line-height: 1.35; }
+.sb-center small { font-size: clamp(13px, 1.6vw, 18px); opacity: .8; }
+.sb-code, .sb-ref { font-family: ui-monospace, Menlo, monospace; opacity: .55 !important; font-size: 13px !important; letter-spacing: .04em; }
+.sb-big { min-height: 64px; min-width: 200px; padding: 0 28px; border-radius: 16px; background: #1aa6b7; color: #fff; font-size: clamp(18px, 2.4vw, 26px); font-weight: 700; }
+.sb-big.ghost { background: transparent; border: 2px solid rgba(255,255,255,.55); }
+.sb-big:disabled { opacity: .4; }
+.sb-row { display: flex; flex-wrap: wrap; gap: 16px; justify-content: center; }
+.sb-msg { color: #ffd2a8; font-weight: 600; }
+.sb-hint { opacity: .7; font-size: clamp(14px, 1.9vw, 20px) !important; }
+.sb-amount { font-size: clamp(56px, 13vw, 150px); font-weight: 800; line-height: 1; letter-spacing: -.02em; }
+.sb-amount.small { font-size: clamp(40px, 8vw, 90px); }
+.sb-banner { background: #1aa6b7; color: #fff; text-align: center; padding: 10px 16px; font-weight: 700; font-size: clamp(15px, 2vw, 22px); }
+.sb-banner.amber { background: #b96a00; }
+
+/* The keypad */
+.sb-keys { padding: 2vh 3vw 3vh; gap: 1.2vh; }
+.sb-top { display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: clamp(14px, 1.9vw, 20px); }
+.sb-top b { display: block; font-size: clamp(18px, 2.6vw, 28px); }
+.sb-top span { opacity: .75; }
+.sb-status { display: flex; align-items: center; gap: 10px; }
+.sb-dot { width: 14px; height: 14px; border-radius: 50%; display: inline-block; background: #2ecc71; }
+.sb-dot.retrying { background: #f5a623; } .sb-dot.offline { background: #e74c3c; }
+.sb-gear { width: 56px; height: 56px; border-radius: 50%; background: rgba(255,255,255,.12); color: #fff; font-size: 24px; }
+.sb-display { text-align: right; font-size: clamp(54px, 11vh, 120px); font-weight: 800; line-height: 1.05; padding: 1vh 1vw; letter-spacing: -.02em; min-height: 1.1em; }
+.sb-keys .sb-msg, .sb-keys .sb-hint { text-align: center; margin: 0; }
+.sb-pad { flex: 1; display: grid; grid-template-columns: repeat(3, 1fr); grid-auto-rows: 1fr; gap: 1.4vh 1.4vw; min-height: 0; }
+.sb-pad button { min-height: 56px; border-radius: 16px; background: rgba(255,255,255,.12); color: #fff; font-size: clamp(26px, 5vh, 46px); font-weight: 700; }
+.sb-pad button:active { background: rgba(255,255,255,.28); }
+.sb-pad button.alt { background: rgba(255,255,255,.05); font-size: clamp(18px, 3vh, 28px); }
+.sb-pad button.go { background: #1aa6b7; font-size: clamp(22px, 4vh, 36px); }
+.sb-pad button.go:disabled { opacity: .35; }
+.sb-pad.pin { flex: 0 0 auto; width: min(420px, 90vw); grid-auto-rows: 72px; }
+@media (orientation: landscape) and (min-width: 700px) {
+  /* Landscape: the amount on the left, the keys on the right, so the keys stay large. */
+  .sb-keys { display: grid; grid-template-columns: 1fr 1.15fr; grid-template-rows: auto 1fr auto; column-gap: 3vw; }
+  .sb-keys .sb-top { grid-column: 1 / -1; }
+  .sb-keys .sb-display { grid-column: 1; grid-row: 2; align-self: center; }
+  .sb-keys > p { grid-column: 1; grid-row: 3; }
+  .sb-keys .sb-pad { grid-column: 2; grid-row: 2 / 4; }
+}
+
+/* The QR: white, large, with the amount beside it in landscape and below it on a phone held upright. Everything stays on screen:
+   the amount, the countdown and Cancel are never pushed off by the QR. */
+.sb-qr { background: #fff; color: #0b1446; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+.sb-qr .sb-banner { grid-column: 1 / -1; }
+.sb-qrside { grid-row: 2; display: flex; align-items: center; justify-content: center; padding: 2vh 2vw; min-height: 0; min-width: 0; }
+.sb-qrimg { width: min(88vh, 46vw); height: min(88vh, 46vw); max-width: 100%; max-height: 100%; object-fit: contain; image-rendering: pixelated; }
+.sb-qrimg.wait { background: #eef1f6; border-radius: 12px; }
+.sb-info { grid-row: 2; display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 1.6vh; padding: 2vh 3vw; text-align: center; min-width: 0; min-height: 0; }
+.sb-qr .sb-amount { font-size: clamp(44px, 8.5vw, 120px); }
+.sb-name { font-size: clamp(18px, 2.6vw, 30px); font-weight: 700; }
+.sb-order { font-size: clamp(18px, 2.6vw, 30px); font-weight: 700; color: #1a7f8c; }
+.sb-how { margin: 0; font-size: clamp(15px, 2vw, 22px); opacity: .75; }
+.sb-count { width: 100%; max-width: 420px; font-size: clamp(16px, 2.2vw, 24px); }
+.sb-count b { font-size: 1.5em; }
+.sb-bar { height: 12px; border-radius: 6px; background: #e3e7ef; overflow: hidden; margin-bottom: 8px; }
+.sb-bar span { display: block; height: 100%; background: #1aa6b7; transition: width 1.2s linear; }
+.sb-qr .sb-big.ghost { color: #0b1446; border-color: #0b1446; min-height: 56px; }
+@media (orientation: portrait) {
+  .sb-qr { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1.1fr) minmax(0, 1fr); }
+  .sb-qrside { grid-row: 2; } .sb-info { grid-row: 3; gap: 1vh; }
+  .sb-qrimg { width: min(86vw, 48vh); height: min(86vw, 48vh); }
+  .sb-qr .sb-amount { font-size: clamp(40px, 14vw, 96px); }
+}
+
+/* Paid: the whole screen green */
+.sb-paid { background: #0f8a4b; }
+.sb-tick { width: clamp(90px, 18vh, 170px); height: clamp(90px, 18vh, 170px); border-radius: 50%; background: #fff; color: #0f8a4b; font-size: clamp(60px, 12vh, 120px); line-height: clamp(90px, 18vh, 170px); font-weight: 800; }
+.sb-saver { background: #05081f; }
+.sb-saver .sb-center { opacity: .6; }
+.sb-clock { font-size: clamp(60px, 16vw, 180px); font-weight: 200; }
+.sb-paircode { font-size: clamp(64px, 16vw, 180px); font-weight: 800; letter-spacing: .08em; font-variant-numeric: tabular-nums; }
+.sb-pindots { display: flex; gap: 18px; } .sb-pindots span { width: 22px; height: 22px; border-radius: 50%; border: 2px solid #fff; } .sb-pindots span.on { background: #fff; }
+.sb-settings { justify-content: flex-start; overflow-y: auto; }

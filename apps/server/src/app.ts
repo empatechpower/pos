@@ -7,7 +7,7 @@ import { canDo, permissionsOf, PERMISSION_OPTIONS, loadRolePermissions, rolePerm
 import type { CatalogStore, ChangeResult, PgCatalogStore } from "./catalog.js";
 import type { Db } from "./db/pool.js";
 import { adjustTo, sweepLapsed, balanceOf, cleanCreditRules, creditBlockedFor, creditExemptIds, creditFrozen, creditSpendable, creditState, loadCreditRules, refund, saveCreditRules, setCreditExempt, setCreditFrozen, spend, topUp, writeOffLapsed } from "./ledger.js";
-import { authenticateDevice, createEnrollmentCode, enroll, markPrintPoll, setSmsNumber, issueStreamTicket, listDevices, redeemStreamTicket, revokeDevice, type Device, approveDevice, activeDevices, deviceLimit, resetPending, CLEAR_SITE, DeviceLimitReached, reportedVersion } from "./devices.js";
+import { authenticateDevice, createEnrollmentCode, enroll, markPrintPoll, setSmsNumber, issueStreamTicket, listDevices, redeemStreamTicket, revokeDevice, type Device, approveDevice, activeDevices, addPairedDevice, deviceLimit, resetPending, CLEAR_SITE, DeviceLimitReached, reportedVersion } from "./devices.js";
 import { BrandStore } from "./brand.js";
 import { PrintStore, validatePrinter, type Printer } from "./print.js";
 import { registerShop } from "./shop.js";
@@ -29,6 +29,7 @@ import { registerDiscountPolicy } from "./discountPolicy.js";
 import { registerOrderTrail } from "./orderTrail.js";
 import { Kds, registerKds } from "./kds.js";
 import { registerHubRelay } from "./hubRelay.js";
+import { registerTerminals, Terminals, type TerminalDeps } from "./terminals.js";
 import { loadTill } from "./tillSettings.js";
 import { refundYeahpay, sendMail, type Integrations } from "./integrations.js";
 import { registerTelegram } from "./telegram.js";
@@ -983,16 +984,30 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   });
 
   // `?outlet=ID` is one outlet's setup: the shop's with that outlet's own changes on top. `overrides` lists what each outlet changes.
+  // Payment terminals paired with a till: the Soundbox first (terminals.ts).
+  const terminalDeps: TerminalDeps | null = db ? {
+    db, merchantId, merchantName: config.name, needs, needsDevice, now: () => (now ?? Date.now)(),
+    paynowFor: (outletId) => loadPaynow(db, merchantId, env, outletId),
+    orderDue: async (orderId) => {
+      const events = await store.eventsForOrder(orderId);
+      const order = events.length ? reduceOrder(orderId, events) : null;
+      return order ? { dueCents: order.stage === "cancelled" ? 0 : orderTotals(order, config).total - confirmedPaid(order), label: order.queueNumber ?? order.spot ?? null } : null;
+    },
+    addDevice: (outletId, name) => addPairedDevice(db, merchantId, outletId, name, null),
+    outletName: async (outletId) => (await listOutlets(db, merchantId).catch(() => [])).find((o) => o.id === outletId)?.name ?? outletId,
+  } : null;
+  const terminals = terminalDeps ? new Terminals(terminalDeps) : null;
+
   app.get<{ Querystring: { outlet?: string } }>("/api/settings/paynow", { preHandler: needs("wallet.read") }, async (req) => {
     const overrides = await loadPaynowOverrides(db, merchantId);
-    return { config: await loadPaynow(db, merchantId, process.env, req.query.outlet), overrides: req.query.outlet ? { [req.query.outlet]: overrides[req.query.outlet] ?? null } : overrides };
+    return { config: await loadPaynow(db, merchantId, env, req.query.outlet), overrides: req.query.outlet ? { [req.query.outlet]: overrides[req.query.outlet] ?? null } : overrides };
   });
   app.put<{ Body: unknown; Querystring: { outlet?: string } }>("/api/settings/paynow", { preHandler: needs("staff.manage") }, async (req, reply) => {
     if ((await visibleOutletIds(db, merchantId, req.staff!)) !== null) return reply.code(403).send({ error: "brand_only" });
     if (req.query.outlet) {
       if (!(await listOutlets(db, merchantId)).some((o) => o.id === req.query.outlet)) return reply.code(404).send({ error: "outlet_not_found" });
       const body = (req.body ?? {}) as Record<string, unknown>;
-      const o = await savePaynowOverride(db, merchantId, req.query.outlet, body.reset === true ? null : body);
+      const o = await savePaynowOverride(db, merchantId, req.query.outlet, body.reset === true ? null : body, env);
       if (!o.ok) return reply.code(400).send({ error: o.error });
       await audit(db, merchantId, req.staff!.id, "settings.paynow_outlet", { outlet: req.query.outlet, reset: body.reset === true, outletCode: o.config?.outletCode, receivingAccountEnding: o.config?.receivingAccountEnding });
       return { config: o.config };
@@ -1007,16 +1022,19 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   app.post<{ Body: { orderId?: string } }>("/api/payments/paynow/qr", { preHandler: needs("wallet.spend") }, async (req, reply) => {
     const orderId = String(req.body?.orderId ?? "");
     // The outlet that took the order decides whose PayNow it is paid into (its own account and outlet code, or the shop's).
-    const cfg = await loadPaynow(db, merchantId, process.env, orderId ? (await store.outletOfOrder?.(orderId)) ?? null : null);
+    const cfg = await loadPaynow(db, merchantId, env, orderId ? (await store.outletOfOrder?.(orderId)) ?? null : null);
     if (!cfg) return reply.code(409).send({ error: "paynow_not_set_up" });
     const events = orderId ? await store.eventsForOrder(orderId) : [];
     const order = events.length ? reduceOrder(orderId, events) : null;
     if (!order) return reply.code(404).send({ error: "order_not_found" });
     const due = orderTotals(order, config).total - confirmedPaid(order);
     if (order.stage === "cancelled" || due <= 0) return reply.code(409).send({ error: "nothing_to_pay" });
-    const q = await issueQr(db, cfg, { merchantId, orderId, amountCents: due, channel: "P", now: (now ?? Date.now)() }).catch((e) => (e instanceof AmountNotAllowed ? e : Promise.reject(e)));
-    if (q instanceof AmountNotAllowed) return reply.code(409).send({ error: "amount_not_allowed", minCents: q.minCents, maxCents: q.maxCents });
-    return { paymentId: q.paymentId, reference: q.reference, payload: q.payload, expiresAt: q.expiresAt, amountCents: due, displayName: cfg.displayName };
+    // A till paired with a Soundbox sends the payment there as well: the customer scans the Soundbox, and it says the amount when the
+    // money arrives. The QR comes back here either way, so with no Soundbox, or with it offline, the till shows it as it always has.
+    const pushed = await terminals!.push({ id: req.device!.id, outletId: req.device!.outletId }, orderId, cfg, due).catch((e) => (e instanceof AmountNotAllowed ? e : Promise.reject(e)));
+    if (pushed instanceof AmountNotAllowed) return reply.code(409).send({ error: "amount_not_allowed", minCents: pushed.minCents, maxCents: pushed.maxCents });
+    const q = pushed.q;
+    return { paymentId: q.paymentId, reference: q.reference, payload: q.payload, expiresAt: q.expiresAt, amountCents: due, displayName: cfg.displayName, terminal: pushed.terminal };
   });
 
   // Open orders (today and yesterday) that are owed exactly this much: the choices when staff put an unassigned bank payment on an order.
@@ -1031,7 +1049,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   // A S$0.01 QR from the saved settings, so the owner can scan it with their own banking app and see the ID and name are right.
   // It is stored like any QR; if paid, the money lands in the unassigned pool (there is no order for it).
   app.post<{ Querystring: { outlet?: string } }>("/api/settings/paynow/test", { preHandler: needs("staff.manage") }, async (req, reply) => {
-    const cfg = await loadPaynow(db, merchantId, process.env, req.query.outlet);
+    const cfg = await loadPaynow(db, merchantId, env, req.query.outlet);
     if (!cfg) return reply.code(409).send({ error: "paynow_not_set_up" });
     const q = await issueQr(db, cfg, { merchantId, orderId: "paynow-test", amountCents: 1, channel: "P", now: (now ?? Date.now)(), skipLimits: true });
     return { payload: q.payload, reference: q.reference, expiresAt: q.expiresAt, displayName: cfg.displayName };
@@ -1071,10 +1089,11 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   registerFloor(app, { db, merchantId, needs });
   registerGiftCards(app, { db, merchantId, needs, outletOf: (req) => req.device?.outletId });
   registerTill(app, { db, merchantId, needs });
-  registerMailboxes(app, { db, merchantId, needs, imapFactory, now });
+  registerMailboxes(app, { db, merchantId, needs, imapFactory, now, env });
   registerDiscountPolicy(app, { db, merchantId, needs });
-  registerOrderTrail(app, { db, merchantId, store, needs, kds });
+  registerOrderTrail(app, { db, merchantId, store, needs, kds, print });
   if (db) registerHubRelay(app, { db, merchantId, needsDevice });
+  if (db && terminals) registerTerminals(app, terminals, terminalDeps!);
   if (kds) {
     registerKds(app, {
       kds, needs, needsDevice,
@@ -1083,7 +1102,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     });
     // A screen that stops checking in is noticed within a few seconds, whether or not a till is open.
     if (process.env.NODE_ENV !== "test") {
-      const timer = setInterval(() => { void kds.sweep().catch(() => undefined); }, 15_000);
+      const timer = setInterval(() => { void kds.sweep().catch(() => undefined); void print?.sweepStalled().catch(() => undefined); }, 15_000);
       timer.unref();
       app.addHook("onClose", async () => clearInterval(timer));
     }
@@ -1519,7 +1538,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     });
 
     // The till's alert inbox: tickets that stopped and wait for the cashier's decision, at this till's outlet. They stay until cleared.
-    app.get("/api/print/inbox", { preHandler: needs("wallet.spend") }, async (req) => ({ alerts: await queue.inbox(req.device?.outletId ?? null) }));
+    app.get("/api/print/inbox", { preHandler: needs("wallet.spend") }, async (req) => ({ alerts: await queue.inbox(req.device?.outletId ?? null), hub: await queue.hubStatus(req.device?.outletId ?? null) }));
     app.post<{ Params: { id: string; action: string }; Body: { printerId?: string; minutes?: number } | undefined }>("/api/print/inbox/:id/:action", { preHandler: needs("wallet.spend") }, async (req, reply) => {
       const action = req.params.action;
       if (action !== "retry" && action !== "ignore" && action !== "send" && action !== "clear") return reply.code(404).send({ error: "unknown_action" });

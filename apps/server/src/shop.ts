@@ -13,6 +13,7 @@ import { PROMO_BASIS, claimPromo, judgePromo, promoStacksWithCoupons, releasePro
 import { normaliseEmail, type MemberStore } from "./members.js";
 import { assignUnassigned, dismissUnassigned, GmailMailbox, listUnassigned, processAlertFor, startAlertWatchMulti, type AlertMailbox, type ApplyPayment } from "./paynowMatcher.js";
 import { watchTargets } from "./paynowWatch.js";
+import { STANDALONE_ORDER } from "./terminals.js";
 import type { ImapFactory } from "./imapMailbox.js";
 import { AmountNotAllowed, allPaynowConfigs, loadPaynow, issueQr, expectationStatus } from "./paynow.js";
 import { referenceLooksRight, type PaynowConfig } from "./paynowQr.js";
@@ -270,7 +271,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       // What this deployment can do beyond email sign-in and paying at the counter. The page enables only these.
       // Email sign-in is off: phone SMS is the identity channel (kiosk handover 4.3 and open decision 3). EMAIL_SIGNIN=on brings the email option back, for a demo.
       auth: { email: /^(1|true|yes|on)$/i.test(env.EMAIL_SIGNIN ?? ""), google: !!integ.google && !!d.members && signin.google, microsoft: !!integ.microsoft && !!d.members && signin.microsoft, phone: !!d.members && (openSignin ? { number: "", open: true } : smsTo ? { number: smsTo } : membersOnly ? { number: "", manual: true } : showCodes ? { number: "+65 8000 0000", simulated: true } : null) },
-      payments: { online: !!(integ.yeahpay || integ.stripe), methods: integ.yeahpay || integ.stripe ? ["card", "paynow"] : [], paynowQr: !!(await loadPaynow(d.db, merchantId)) },
+      payments: { online: !!(integ.yeahpay || integ.stripe), methods: integ.yeahpay || integ.stripe ? ["card", "paynow"] : [], paynowQr: !!(await loadPaynow(d.db, merchantId, env)) },
       // The kiosk's operator settings, as the owner set them in Manager.
       kiosk: await loadKiosk(d.db, merchantId),
     };
@@ -1164,7 +1165,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       queue: ["queued", "preparing"].includes(shopStatus(order, d.config)) ? queueView(await everyOrder(await outletOfOrder(order.orderId)), order, d.config, Date.now(), Number(process.env.QUEUE_FALLBACK_MINUTES) || undefined) : null,
       canPayOnline: !!(integ.yeahpay || integ.stripe) && order.stage !== "cancelled" && order.stage !== "completed" && total - paid > 0,
       // The shop's own PayNow QR (no card provider needed).
-      canPayPaynow: !!(d.db && (await loadPaynow(d.db, merchantId))) && order.stage !== "cancelled" && order.stage !== "completed" && total - paid > 0,
+      canPayPaynow: !!(d.db && (await loadPaynow(d.db, merchantId, env))) && order.stage !== "cancelled" && order.stage !== "completed" && total - paid > 0,
     };
   });
 
@@ -1204,7 +1205,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
   /** Start a payment for what is still owed on an order. The customer is sent to the hosted payment page. */
   app.post<{ Params: { id: string }; Body: { method?: string; display?: string; surface?: string } }>("/api/shop/orders/:id/pay", async (req, reply) => {
     if ((await orderGate(req, reply)).blocked) return;
-    const pn = d.db ? await loadPaynow(d.db, merchantId, process.env, await outletOfOrder(req.params.id)) : null;
+    const pn = d.db ? await loadPaynow(d.db, merchantId, env, await outletOfOrder(req.params.id)) : null;
     const wantsQr = req.body?.display === "qr" && req.body?.method === "paynow";
     if (!integ.yeahpay && !integ.stripe && !(pn && wantsQr)) return reply.code(404).send({ error: "online_payment_not_available" });
     const method = req.body?.method;
@@ -1234,6 +1235,8 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
 
   /** Puts a bank-confirmed PayNow payment on an order, only when the order is open and exactly that much is owed. */
   const applyPaynow: ApplyPayment = async ({ orderId, amountCents, paymentId, matchedBy }) => {
+    // A Soundbox's own keypad payment has no order to put the money on: it is paid when the bank says so, and that is all.
+    if (orderId.startsWith(STANDALONE_ORDER)) return true;
     const events = await d.store.eventsForOrder(orderId);
     const order = events.length ? reduceOrder(orderId, events) : null;
     if (!order || order.stage === "cancelled") return false;
@@ -1243,11 +1246,12 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     return true;
   };
   {
-    const g = process.env;
+    // The server's own alert mailbox (a Gmail in its settings) is the first merchant's: no other merchant's matcher may read it.
+    const g = env;
     const mailbox = d.alertMailbox ?? (g.GMAIL_CLIENT_ID && g.GMAIL_CLIENT_SECRET && g.GMAIL_REFRESH_TOKEN ? new GmailMailbox({ clientId: g.GMAIL_CLIENT_ID, clientSecret: g.GMAIL_CLIENT_SECRET, refreshToken: g.GMAIL_REFRESH_TOKEN }) : null);
     // Every mailbox a PayNow setup reads: the server's own (the Gmail in its environment) and the merchant's saved ones, outlet by outlet.
     if (d.db) {
-      const stop = startAlertWatchMulti({ db: d.db, merchantId, targets: watchTargets(d.db, merchantId, { defaultMailbox: mailbox, imapFactory: d.imapFactory }), apply: applyPaynow, now: d.now ?? Date.now, liveMs: d.alertWatchMs, idleMs: d.alertWatchMs ? d.alertWatchMs * 4 : undefined });
+      const stop = startAlertWatchMulti({ db: d.db, merchantId, targets: watchTargets(d.db, merchantId, { defaultMailbox: mailbox, imapFactory: d.imapFactory, env }), apply: applyPaynow, now: d.now ?? Date.now, liveMs: d.alertWatchMs, idleMs: d.alertWatchMs ? d.alertWatchMs * 4 : undefined });
       app.addHook("onClose", async () => stop());
     }
   }
@@ -1298,7 +1302,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
    */
   app.post<{ Body: { paymentId?: string; amountCents?: number } }>("/api/payments/paynow/simulate", { preHandler: d.needs("wallet.spend") }, async (req, reply) => {
     if (!simulatorOn() || !d.db) return reply.code(404).send({ error: "not_found" });
-    const real = (await allPaynowConfigs(d.db, merchantId)).map((c) => c.config);
+    const real = (await allPaynowConfigs(d.db, merchantId, env)).map((c) => c.config);
     let cents = Number(req.body?.amountCents);
     let remarks = "-";
     let ending = real[0]?.receivingAccountEnding ?? "0915";
@@ -1329,6 +1333,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
   app.get<{ Params: { id: string } }>("/api/payments/paynow/status/:id", async (req, reply) => {
     if (!d.db) return reply.code(404).send({ error: "not_found" });
     const st = await expectationStatus(d.db, merchantId, req.params.id, async (oid) => {
+      if (oid.startsWith(STANDALONE_ORDER)) return false;
       const o = reduceOrder(oid, await d.store.eventsForOrder(oid));
       return !!o && orderTotals(o, d.config).total > 0 && confirmedPaid(o) >= orderTotals(o, d.config).total;
     }, (d.now ?? Date.now)());

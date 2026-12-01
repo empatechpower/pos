@@ -79,6 +79,44 @@ function Arrange({ title, help, pool, pref, onChange }: { title: string; help: s
 /**
  * Station: this device says a PayNow payment aloud when the bank's email arrives. On a demonstration server there is also a stand-in for the bank.
  */
+/**
+ * Station: payment terminals paired with this till. The first kind is the Rezein Soundbox, a spare phone or tablet at the counter that
+ * shows the customer the PayNow QR and says the amount when the money arrives. Pairing: the Soundbox shows a six-digit code, typed here.
+ */
+function Terminals({ onMsg }: { onMsg: (m: string) => void }) {
+  const [list, setList] = useState<Array<{ id: string; name: string; kind: string; online: boolean }>>([]);
+  const [code, setCode] = useState("");
+  const [busy, setBusy] = useState(false);
+  const load = async () => { const r = await staffFetch("/api/terminals"); if ("res" in r && r.res.ok) setList(((await r.res.json()) as { terminals: Array<{ id: string; name: string; kind: string; online: boolean }> }).terminals); };
+  useEffect(() => { void load(); const t = window.setInterval(() => void load(), 5000); return () => window.clearInterval(t); }, []);
+  const pair = async () => {
+    setBusy(true);
+    const r = await staffFetch("/api/terminals/pair", { body: { code } });
+    setBusy(false);
+    if (!("res" in r)) return onMsg(r.problem);
+    const j = (await r.res.json().catch(() => ({}))) as { name?: string; error?: string };
+    if (r.res.ok) { setCode(""); onMsg(`Soundbox "${j.name}" is paired with this till. PayNow payments taken here now show on it as well.`); void load(); return; }
+    onMsg(j.error === "other_outlet" ? "That Soundbox belongs to another outlet." : j.error === "licence_full" ? "This shop's licence has no room for another device. Disconnect one under Devices first." : j.error === "cannot_pair_itself" ? "A till cannot be its own Soundbox." : r.res.status === 429 ? "Too many tries. Wait a few minutes." : "That code is not right, was used already, or has run out. Get a new one on the Soundbox.");
+  };
+  const unpair = async (id: string, name: string) => { const r = await staffFetch(`/api/terminals/${id}/unpair`, { body: {} }); onMsg("res" in r && r.res.ok ? `"${name}" is no longer paired with this till.` : "Could not unpair it."); void load(); };
+  return (
+    <>
+      <h3>Soundbox</h3>
+      <p className="muted">A spare phone or tablet at the counter that shows the customer the PayNow QR and says the amount aloud when the money arrives. On that device, open <b>{location.origin}/soundbox</b>. It shows a six-digit code: type it here.</p>
+      {list.map((t) => (
+        <div className="settingsgroup" key={t.id}>
+          <span><b>{t.name}</b> · {t.online ? "connected" : "not connected (PayNow QRs show on this till only)"}</span>
+          <button onClick={() => void unpair(t.id, t.name)}>Unpair</button>
+        </div>
+      ))}
+      <div className="settingsgroup">
+        <input aria-label="Soundbox pairing code" inputMode="numeric" placeholder="6-digit code" maxLength={7} value={code} onChange={(e) => setCode(e.target.value.replace(/[^0-9 ]/g, ""))} style={{ width: 150 }} />
+        <button className="primary" disabled={busy || code.replace(/\D/g, "").length !== 6} onClick={() => void pair()}>{list.length ? "Pair another Soundbox" : "Add Soundbox"}</button>
+      </div>
+    </>
+  );
+}
+
 function PaymentSound({ onMsg }: { onMsg: (m: string) => void }) {
   const ps = usePaySound();
   const [amount, setAmount] = useState("12.50");
@@ -459,6 +497,7 @@ export function Settings({ catalog }: { catalog?: Catalog | null } = {}) {
             <p className="muted">A kitchen display is this same app on a screen in the kitchen: it opens on the kitchen's orders after sign-in.</p>
             {pick([["till", "Till"], ["kitchen", "Kitchen display"]] as const, role, (r) => { setDeviceRole(r); setRole(r); setMsg(r === "kitchen" ? "This device is now a kitchen display." : "This device is now a till."); })}
             <PaymentSound onMsg={setMsg} />
+            <Terminals onMsg={setMsg} />
             <h3>This till's letter</h3>
             <p className="muted">Each till has its own letter so queue numbers never clash when tills are offline.</p>
             {pick([["A", "A"], ["B", "B"], ["C", "C"], ["D", "D"]] as const, letter as "A" | "B" | "C" | "D", (c) => { setDeviceCode(c); setLetter(c); })}

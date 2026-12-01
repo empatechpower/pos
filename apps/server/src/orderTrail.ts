@@ -59,7 +59,7 @@ export function eventTrail(events: readonly OrderEvent[], deviceName: (id: strin
  * Who opened which order, and when. Every opening is written, even when nothing was changed (a shop cannot quietly look at an order).
  * A till that was offline reports its openings later with the time they really happened.
  */
-export function registerOrderTrail(app: FastifyInstance, d: { db: Db; merchantId: string; store: EventStore; needs: (p: Permission) => (req: FastifyRequest, reply: FastifyReply) => Promise<unknown>; kds?: { receipts: (orderId: string) => Promise<Array<{ at: number; deviceName: string; delayMs: number | null }>> } | null }) {
+export function registerOrderTrail(app: FastifyInstance, d: { db: Db; merchantId: string; store: EventStore; needs: (p: Permission) => (req: FastifyRequest, reply: FastifyReply) => Promise<unknown>; kds?: { receipts: (orderId: string) => Promise<Array<{ at: number; deviceName: string; delayMs: number | null }>> } | null; print?: { trailForOrder: (orderId: string) => Promise<Array<{ at: number; text: string; who: string }>> } | null }) {
   const { db, merchantId, store, needs } = d;
 
   app.post<{ Params: { id: string }; Body: { seenIn?: string; at?: number } }>("/api/orders/:id/viewed", { preHandler: needs("wallet.spend") }, async (req, reply) => {
@@ -92,6 +92,8 @@ export function registerOrderTrail(app: FastifyInstance, d: { db: Db; merchantId
       at: r.at, kind: "kitchen", who: r.deviceName,
       text: `Shown on the kitchen screen${r.delayMs === null ? "" : r.delayMs < 1500 ? " · within a second" : ` · ${r.delayMs < 90_000 ? `${Math.round(r.delayMs / 1000)} seconds` : `${Math.round(r.delayMs / 60_000)} minutes`} after it was sent`}`,
     }));
-    return { entries: [...trail, ...views, ...shown].sort((a, b) => a.at - b.at) };
+    // Each ticket: when it went to its printer, and whether the printer confirmed it.
+    const tickets = ((await d.print?.trailForOrder(req.params.id)) ?? []).map((t): TrailEntry => ({ at: t.at, kind: "print", text: t.text, who: t.who }));
+    return { entries: [...trail, ...views, ...shown, ...tickets].sort((a, b) => a.at - b.at) };
   });
 }

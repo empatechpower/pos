@@ -347,3 +347,57 @@ describe("printing with no internet: the till makes the ticket, the hub prints i
     expect((await jobsOf(o.orderId)).filter((j) => j.doc_type === "kitchen")).toHaveLength(1);
   });
 });
+
+describe("nothing waits in silence, and every order has one timeline (TengSern, 1 Dec 2026)", () => {
+  const paid = (q: string) => {
+    const orderId = `tl-${q}-${Date.now()}`;
+    const mk = (i: number, extra: object) => ({ id: `${orderId}-${i}`, orderId, deviceId: till.id, ts: Date.now(), seq: 7000 + i, ...extra });
+    return { orderId, events: [mk(1, { type: "OrderOpened", fulfilment: "takeaway", channelId: "take-away", channelName: "Take away", serviceCharge: false, queueNumber: q }), mk(2, { type: "ItemAdded", lineId: `${orderId}-l`, productId: "kopi", name: "Coffee", unitCents: 200, qty: 1 }), mk(3, { type: "PaymentRecorded", paymentId: `${orderId}-p`, method: "cash", amountCents: 200, confirmed: true })] };
+  };
+
+  it("tickets waiting because the hub has gone quiet raise one alert, the till is told the hub's state, and it clears itself when the hub prints", async () => {
+    await db.query("UPDATE printers SET active=false"); await db.query("DELETE FROM print_alerts"); await db.query("DELETE FROM print_jobs");
+    const p = await fakePrinter("ok");
+    expect((await call("/api/printers/tl", { method: "PUT", body: { name: "Counter printer", language: "escpos", roles: ["receipt", "kitchen"], connection: { host: "127.0.0.1", port: p.port } }, staff: mgr, device: till.token })).status).toBe(200);
+    const o = paid("T001");
+    await call("/api/sync/push", { body: { events: o.events }, device: till.token });
+    // Just queued, and the hub asked for work a moment ago: nothing to say.
+    await db.query("UPDATE devices SET last_print_poll_at = now() WHERE id=$1", [hub.id]);
+    let box = (await call("/api/print/inbox", { staff: mgr, device: till.token })).json;
+    expect(box.alerts).toEqual([]);
+    expect(box.hub).toMatchObject({ name: "Tablet hub", ok: true });
+    // The hub goes quiet and the tickets have been due for a minute.
+    await db.query("UPDATE devices SET last_print_poll_at = now() - interval '5 minutes'");
+    await db.query("UPDATE print_jobs SET next_attempt_at = now() - interval '1 minute' WHERE status='queued'");
+    box = (await call("/api/print/inbox", { staff: mgr, device: till.token })).json;
+    expect(box.hub).toMatchObject({ name: "Tablet hub", ok: false });
+    expect(box.alerts).toHaveLength(1); // one for the outlet, not one per ticket
+    expect(box.alerts[0]).toMatchObject({ state: "queued" });
+    expect(box.alerts[0].detail).toMatch(/is waiting to print on Counter printer: the shop's hub is not responding, so nothing can print\.$/);
+    expect((await call("/api/print/inbox", { staff: mgr, device: till.token })).json.alerts).toHaveLength(1); // asked again: still one
+    // The hub comes back and prints both tickets: the alert closes itself.
+    await db.query("UPDATE print_jobs SET next_attempt_at = now() WHERE status='queued'");
+    await run(); await run();
+    box = (await call("/api/print/inbox", { staff: mgr, device: till.token })).json;
+    expect(box.alerts).toEqual([]);
+    expect(box.hub.ok).toBe(true);
+
+    // The order's timeline: sent to the printer, and confirmed by it.
+    const trail = ((await call(`/api/orders/${o.orderId}/trail`, { staff: mgr, device: till.token })).json.entries as Array<{ kind: string; text: string; who: string }>).filter((e) => e.kind === "print");
+    expect(trail.map((e) => e.text).sort()).toEqual(["Kitchen ticket printed: confirmed by the printer", "Kitchen ticket sent to the printer", "Receipt printed: confirmed by the printer", "Receipt sent to the printer"]);
+    expect(trail.every((e) => e.who === "Counter printer")).toBe(true);
+  });
+
+  it("the timeline says so when a ticket did not print and the cashier cleared it, and when the till printed it with no internet", async () => {
+    const o = paid("T002");
+    await call("/api/sync/push", { body: { events: o.events, printed: [{ orderId: o.orderId, docType: "receipt", printerId: "tl" }] }, device: till.token });
+    const none = await fakePrinter("nopaper");
+    await call("/api/printers/tl", { method: "PUT", body: { name: "Counter printer", language: "escpos", roles: ["receipt", "kitchen"], connection: { host: "127.0.0.1", port: none.port } }, staff: mgr, device: till.token });
+    await db.query("UPDATE print_jobs SET next_attempt_at = now() WHERE status='queued'");
+    await run();
+    const [a] = (await call("/api/print/inbox", { staff: mgr, device: till.token })).json.alerts;
+    expect((await call(`/api/print/inbox/${a.id}/clear`, { body: {}, staff: mgr, device: till.token })).status).toBe(200);
+    const texts = ((await call(`/api/orders/${o.orderId}/trail`, { staff: mgr, device: till.token })).json.entries as Array<{ kind: string; text: string; who: string }>).filter((e) => e.kind === "print").map((e) => `${e.text} [${e.who}]`);
+    expect(texts).toEqual(expect.arrayContaining(["Receipt printed by the till through the hub (no internet) [Counter printer]", "Kitchen ticket sent to the printer [Counter printer]", "Kitchen ticket cleared without printing again [Max]"]));
+  });
+});

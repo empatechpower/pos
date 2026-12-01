@@ -39,7 +39,8 @@ async function startMerchant(m: Merchant, isFirst: boolean) {
   if (!m.rewards) config.rewards = { ...config.rewards, pointsEnabled: false, welcomePoints: 0, welcomeVoucherCents: 0, stampCard: { ...config.rewards.stampCard, enabled: false } };
   // Server-wide settings (GST number, address, tables, the PayNow simulator, sign-in and payment providers) are the first merchant's.
   // Any other merchant gets none of them: its details come only from its own setup.
-  const env = isFirst ? process.env : ({ NODE_ENV: process.env.NODE_ENV } as NodeJS.ProcessEnv);
+  // (SECRETS_KEY is the server's own key for the mailbox passwords merchants save; it names no merchant, so every merchant's application has it.)
+  const env = isFirst ? process.env : ({ NODE_ENV: process.env.NODE_ENV, SECRETS_KEY: process.env.SECRETS_KEY } as NodeJS.ProcessEnv);
   const store: EventStore = db ? new PgEventStore(db, m.id, config.outletName) : new JsonFileEventStore(dataFile);
   await loadSettings(db, m.id, config, env); // service charge and tax as the owner last set them
   const pgCatalog = db ? new PgCatalogStore(db, m.id) : null;

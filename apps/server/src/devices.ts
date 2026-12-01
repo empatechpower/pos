@@ -138,6 +138,17 @@ export async function createLinkedDevice(db: Db, merchantId: string, outletId: s
   return { token, device: toDevice(r.rows[0]) };
 }
 
+/**
+ * Add a device to an outlet directly: a payment terminal that a till paired by typing its code (the code is what a signed-in person
+ * vouched for). Null when the shop's licence is full.
+ */
+export async function addPairedDevice(db: Db, merchantId: string, outletId: string, name: string, enrolledBy: string | null): Promise<{ id: string; token: string } | null> {
+  if ((await full(db, merchantId)) !== null) return null;
+  const token = randomBytes(32).toString("base64url");
+  const r = await db.query("INSERT INTO devices (merchant_id, outlet_id, name, token_hash, enrolled_by) VALUES ($1,$2,$3,$4,$5) RETURNING id", [merchantId, outletId, name, sha256(token), enrolledBy]);
+  return { id: r.rows[0].id as string, token };
+}
+
 /** The version a device reports in its x-app-version header (the app sends it URL-encoded), tidied; null when there is none. */
 export function reportedVersion(raw: unknown): string | null {
   if (typeof raw !== "string" || !raw) return null;

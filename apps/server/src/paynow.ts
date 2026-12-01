@@ -25,7 +25,7 @@ export async function loadPaynowOverrides(db: Db | null, merchantId: string): Pr
  * The PayNow settings in force: the shop's saved ones, else the environment (PAYNOW_PROXY_TYPE, PAYNOW_PROXY_VALUE, PAYNOW_NAME, PAYNOW_OUTLET_CODE).
  * For an outlet that has its own, those take the place of the shop's, field by field. Null when direct PayNow is not set up.
  */
-export async function loadPaynow(db: Db | null, merchantId: string, env: NodeJS.ProcessEnv = process.env, outletId?: string | null): Promise<PaynowConfig | null> {
+export async function loadPaynow(db: Db | null, merchantId: string, env: NodeJS.ProcessEnv, outletId?: string | null): Promise<PaynowConfig | null> {
   const base = await baseRaw(db, merchantId, env);
   if (!base) return null;
   const over = outletId ? (await loadPaynowOverrides(db, merchantId))[outletId] : undefined;
@@ -34,7 +34,7 @@ export async function loadPaynow(db: Db | null, merchantId: string, env: NodeJS.
 }
 
 /** Every setup in force: the shop's, and one for each outlet that has its own. */
-export async function allPaynowConfigs(db: Db | null, merchantId: string, env: NodeJS.ProcessEnv = process.env): Promise<Array<{ outletId: string | null; config: PaynowConfig }>> {
+export async function allPaynowConfigs(db: Db | null, merchantId: string, env: NodeJS.ProcessEnv): Promise<Array<{ outletId: string | null; config: PaynowConfig }>> {
   const base = await baseRaw(db, merchantId, env);
   if (!base) return [];
   const out: Array<{ outletId: string | null; config: PaynowConfig }> = [];
@@ -60,7 +60,7 @@ const FIELDS = ["proxyType", "proxyValue", "displayName", "outletCode", "ttlMinu
  * Save what one outlet changes (only the fields given), or with null take its own settings away. The result must be a complete, valid setup,
  * and its outlet code must not be one another outlet or the shop already uses (the code is how a payment is traced on the bank statement).
  */
-export async function savePaynowOverride(db: Db, merchantId: string, outletId: string, raw: Raw | null, env: NodeJS.ProcessEnv = process.env): Promise<{ ok: true; config: PaynowConfig | null } | { ok: false; error: string }> {
+export async function savePaynowOverride(db: Db, merchantId: string, outletId: string, raw: Raw | null, env: NodeJS.ProcessEnv): Promise<{ ok: true; config: PaynowConfig | null } | { ok: false; error: string }> {
   const base = await baseRaw(db, merchantId, env);
   if (!base) return { ok: false, error: "Set up the shop's PayNow first; an outlet only changes parts of it." };
   const all = await loadPaynowOverrides(db, merchantId);
@@ -88,12 +88,20 @@ export interface IssuedQr { paymentId: string; reference: string; payload: strin
  * Issue a new QR for an order: a fresh reference, a stored expectation that lives for the configured minutes, and the payload.
  * Any earlier live QR for the same order is superseded (a payment against it will later land in the unassigned pool, never auto-claim).
  */
-export async function issueQr(db: Db, cfg: PaynowConfig, o: { merchantId: string; orderId: string; amountCents: number; channel: PaynowChannel; now: number; skipLimits?: boolean }): Promise<IssuedQr> {
+export async function issueQr(db: Db, cfg: PaynowConfig, o: {
+  merchantId: string; orderId: string; amountCents: number; channel: PaynowChannel; now: number; skipLimits?: boolean;
+  /** The terminal that shows this QR and announces its payment. Only one QR is live on a terminal at a time: this one replaces any other. */
+  deviceId?: string; source?: "STANDALONE" | "POS_PUSH";
+  /** How long it lives, when not the shop's usual minutes (a Soundbox counts in seconds). */
+  ttlMs?: number;
+}): Promise<IssuedQr> {
   if (!o.skipLimits && ((cfg.minCents && o.amountCents < cfg.minCents) || (cfg.maxCents && o.amountCents > cfg.maxCents))) throw new AmountNotAllowed(cfg.minCents, cfg.maxCents);
   const paymentId = randomUUID();
   const issuedAt = o.now;
-  const expiresAt = issuedAt + cfg.ttlMinutes * 60_000;
+  const expiresAt = issuedAt + (o.ttlMs ?? cfg.ttlMinutes * 60_000);
   await db.query("UPDATE payment_expectations SET state='EXPIRED', updated_at=now() WHERE merchant_id=$1 AND order_id=$2 AND state='WAITING'", [o.merchantId, o.orderId]);
+  // Never two live QRs on one terminal: whatever it was showing is replaced (a payment against the old one lands in the unassigned pool).
+  if (o.deviceId) await db.query("UPDATE payment_expectations SET state='EXPIRED', cancelled_by='SUPERSEDED', updated_at=now() WHERE merchant_id=$1 AND device_id=$2 AND state='WAITING'", [o.merchantId, o.deviceId]);
   // The sequence number comes from the table itself, so two QRs issued together never share a reference.
   const seq = Number((await db.query("SELECT nextval(pg_get_serial_sequence('payment_expectations','seq')) AS n")).rows[0].n);
   const reference = buildReference({ channel: o.channel, outletCode: cfg.outletCode, seq, amountCents: o.amountCents });
@@ -101,8 +109,8 @@ export async function issueQr(db: Db, cfg: PaynowConfig, o: { merchantId: string
   if (reference.slice(14, 19) !== base36(o.amountCents, 5)) throw new Error("reference amount does not match the QR amount");
   const payload = buildPayload({ config: cfg, amountCents: o.amountCents, reference, expiryDate: issueDate(issuedAt) });
   await db.query(
-    "INSERT INTO payment_expectations (payment_id, seq, merchant_id, order_id, reference, outlet_code, channel, amount_cents, proxy_value, issued_at, expires_at, receiving_account_ending) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,to_timestamp($10/1000.0),to_timestamp($11/1000.0),$12)",
-    [paymentId, seq, o.merchantId, o.orderId, reference, cfg.outletCode, o.channel, o.amountCents, cfg.proxyValue, issuedAt, expiresAt, cfg.receivingAccountEnding ?? null],
+    "INSERT INTO payment_expectations (payment_id, seq, merchant_id, order_id, reference, outlet_code, channel, amount_cents, proxy_value, issued_at, expires_at, receiving_account_ending, device_id, source) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,to_timestamp($10/1000.0),to_timestamp($11/1000.0),$12,$13,$14)",
+    [paymentId, seq, o.merchantId, o.orderId, reference, cfg.outletCode, o.channel, o.amountCents, cfg.proxyValue, issuedAt, expiresAt, cfg.receivingAccountEnding ?? null, o.deviceId ?? null, o.source ?? null],
   );
   return { paymentId, reference, payload, issuedAt, expiresAt };
 }

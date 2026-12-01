@@ -46,7 +46,7 @@ const clean = (s: string) => s.replace(/\s+/g, " ").trim();
  */
 export function findReference(text: string): string | null {
   const squashed = text.toUpperCase().replace(/[^A-Z0-9]/g, "");
-  for (const m of squashed.matchAll(/RZ[OKP][A-Z0-9]{17}/g)) if (referenceLooksRight(m[0])) return m[0];
+  for (const m of squashed.matchAll(/RZ[OKPS][A-Z0-9]{17}/g)) if (referenceLooksRight(m[0])) return m[0];
   return null;
 }
 

@@ -13,7 +13,7 @@ export function watchTargets(db: Db, merchantId: string, o: { defaultMailbox: Al
   const opened = new Map<string, { stamp: string; mailbox: AlertMailbox | null }>();
   return async () => {
     const groups = new Map<string, WatchTarget>();
-    for (const { config } of await allPaynowConfigs(db, merchantId, o.env)) {
+    for (const { config } of await allPaynowConfigs(db, merchantId, o.env ?? process.env)) {
       const key = config.mailboxId ?? "default";
       let t = groups.get(key);
       if (!t) {

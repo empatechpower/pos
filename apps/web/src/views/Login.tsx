@@ -146,7 +146,7 @@ export function Login({ online, problem }: { online: boolean; problem?: string |
   return (
     <div className="proto">
       <section className="login">
-        <div className="loginheader"><img className="brandlogo loginlogo" src="/assets/rezein-logo.png" alt="Rezein" /></div>
+        <div className="loginheader"><img className="brandlogo loginlogo" src="/assets/rezein-logo.svg" alt="Rezein" /></div>
         <div className="loginbox">
           <h2>Sign in to your counter</h2>
           <form onSubmit={(e) => void submit(e)}>

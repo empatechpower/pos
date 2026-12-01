@@ -21,7 +21,7 @@ if (location.pathname === "/display" || location.pathname.startsWith("/display/"
 installLinkHandler();
 const onKiosk = location.pathname === "/kiosk" || location.pathname.startsWith("/kiosk/");
 // The customer's own pages (shop, pair, display, queue) take a new version at once; the till's staff screens and the kiosk wait to be told.
-const staffScreen = !/^\/(shop|pair|display|queue|kiosk)(\/|$)/.test(location.pathname);
+const staffScreen = !/^\/(shop|pair|display|queue|kiosk|soundbox)(\/|$)/.test(location.pathname);
 /**
  * When a new version may be taken without asking. The owner's rule (decision Q17) is that a till is never restarted under someone in the
  * middle of their work: that still holds, and then the notice waits for "Update now". But a reload, or opening the app, with nothing on the

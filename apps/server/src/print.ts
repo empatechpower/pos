@@ -45,6 +45,9 @@ export const MAX_ATTEMPTS = 3;
  * within about 30 seconds and nobody is interrupted. After that nothing more happens until a person decides.
  */
 export const REROUTE_AFTER_ATTEMPTS = 3;
+/** A hub that has not asked for tickets for this long, while one has been due that long, is not responding. */
+export const HUB_QUIET_SECONDS = 30;
+const HUB_QUIET = "the shop's hub is not responding, so nothing can print";
 /** "Ignore for a short while" lasts this long unless the cashier says otherwise. */
 export const IGNORE_MINUTES = 5;
 export const LEASE_SECONDS = 60;
@@ -427,7 +430,9 @@ export class PrintStore {
     const p = (await this.listPrinters()).find((x) => x.id === row.printer_id);
     const what = row.doc_type === "kitchen" ? `Kitchen ticket${row.title ? ` ${row.title}` : ""}` : row.doc_type === "receipt" ? `Receipt${row.title ? ` ${row.title}` : ""}` : row.doc_type === "label" ? `Label${row.title ? ` ${row.title}` : ""}` : (row.title as string | null) ?? "Test page";
     // "Did not print" is only said when nothing reached the printer; a ticket that was sent and not confirmed may be lying there.
-    const detail = row.status === "unconfirmed" ? `${what} was sent to ${p?.name ?? "a printer"} but is not confirmed: ${error.slice(0, 120)}.` : `${what} did not print on ${p?.name ?? "a printer"}: ${error.slice(0, 120)}.`;
+    const detail = row.status === "unconfirmed" ? `${what} was sent to ${p?.name ?? "a printer"} but is not confirmed: ${error.slice(0, 120)}.`
+      : row.status === "queued" ? `${what} is waiting to print on ${p?.name ?? "a printer"}: ${error.slice(0, 120)}.`
+      : `${what} did not print on ${p?.name ?? "a printer"}: ${error.slice(0, 120)}.`;
     const ins = await this.db.query(
       `INSERT INTO print_alerts (merchant_id, outlet_id, kind, printer_id, backup_id, job_id, detail) VALUES ($1,$2,'needs_decision',$3,$4,$5,$6)
        ON CONFLICT (merchant_id, job_id) WHERE resolved_at IS NULL AND kind = 'needs_decision' DO UPDATE SET detail=EXCLUDED.detail, snooze_until=NULL RETURNING (xmax = 0) AS fresh`,
@@ -437,10 +442,67 @@ export class PrintStore {
   }
 
   /**
+   * Tickets that wait because nothing is collecting them: the shop's hub (the device that takes tickets to the printers) has not asked
+   * for work for half a minute while a ticket has been due that long. Such a ticket never fails by itself, so without this it would
+   * wait in silence. One alert per outlet, for its oldest waiting ticket; it closes itself when the hub is back and the ticket prints.
+   */
+  async sweepStalled(): Promise<number> {
+    const r = await this.db.query(
+      `SELECT DISTINCT ON (j.outlet_id) j.id FROM print_jobs j
+        WHERE j.merchant_id=$1 AND j.status='queued' AND j.next_attempt_at < now() - make_interval(secs => $2) AND j.created_at > now() - interval '12 hours'
+          AND NOT EXISTS (SELECT 1 FROM devices d WHERE d.merchant_id=j.merchant_id AND d.outlet_id=j.outlet_id AND d.active AND d.last_print_poll_at > now() - make_interval(secs => $2))
+          AND NOT EXISTS (SELECT 1 FROM print_alerts a WHERE a.merchant_id=j.merchant_id AND a.outlet_id=j.outlet_id AND a.kind='needs_decision' AND a.resolved_at IS NULL AND a.detail LIKE $3)
+        ORDER BY j.outlet_id, j.created_at`,
+      [this.merchantId, HUB_QUIET_SECONDS, `%${HUB_QUIET}%`],
+    );
+    for (const x of r.rows) await this.needDecision(x.id as string, HUB_QUIET);
+    return r.rows.length;
+  }
+
+  /** The hub of an outlet, for the line on the till: its name and when it last asked for tickets. Null when the outlet has never had one. */
+  async hubStatus(outletId: string | null): Promise<{ name: string; lastSeenAt: number; ok: boolean } | null> {
+    const r = await this.db.query(
+      "SELECT name, last_print_poll_at, last_print_poll_at > now() - make_interval(secs => $3) AS ok FROM devices WHERE merchant_id=$1 AND active AND last_print_poll_at IS NOT NULL AND ($2::text IS NULL OR outlet_id=$2) ORDER BY last_print_poll_at DESC LIMIT 1",
+      [this.merchantId, outletId, HUB_QUIET_SECONDS],
+    );
+    return r.rows[0] ? { name: r.rows[0].name as string, lastSeenAt: new Date(r.rows[0].last_print_poll_at).getTime(), ok: r.rows[0].ok === true } : null;
+  }
+
+  /**
+   * An order's tickets as a timeline: when each was sent to its printer, and what became of it (confirmed by the printer, printed,
+   * not printed, sent elsewhere, cleared by a person, printed by the till with no internet).
+   */
+  async trailForOrder(orderId: string): Promise<Array<{ at: number; text: string; who: string }>> {
+    const names = new Map((await this.listPrinters()).map((p) => [p.id, p.name]));
+    const jobs = (await this.db.query(
+      "SELECT id, printer_id, doc_type, status, attempts, last_error, rerouted_to, title, created_at, updated_at, acknowledged_at, octet_length(payload) AS size FROM print_jobs WHERE merchant_id=$1 AND order_id=$2 ORDER BY created_at",
+      [this.merchantId, orderId],
+    )).rows;
+    const closed = new Map((await this.db.query("SELECT job_id, resolved_by, resolution FROM print_alerts WHERE merchant_id=$1 AND kind='needs_decision' AND resolved_at IS NOT NULL AND job_id = ANY($2::uuid[])", [this.merchantId, jobs.map((j) => j.id)])).rows.map((a) => [a.job_id as string, a]));
+    const out: Array<{ at: number; text: string; who: string }> = [];
+    for (const j of jobs) {
+      const what = j.doc_type === "kitchen" ? "Kitchen ticket" : j.doc_type === "receipt" ? "Receipt" : j.doc_type === "label" ? "Label" : "Page";
+      const printer = names.get(j.printer_id as string) ?? "a printer";
+      const t0 = new Date(j.created_at).getTime(); const t1 = new Date(j.updated_at).getTime();
+      if (Number(j.size) === 0 && j.status === "done") { out.push({ at: t0, text: `${what} printed by the till through the hub (no internet)`, who: printer }); continue; }
+      out.push({ at: t0, text: `${what} sent to the printer${String(j.title ?? "").includes("(reprint)") ? " again (reprint)" : ""}`, who: printer });
+      const tries = Number(j.attempts) > 1 ? ` after ${j.attempts} tries` : "";
+      const by = closed.get(j.id as string);
+      if (j.status === "done") out.push({ at: j.acknowledged_at ? new Date(j.acknowledged_at).getTime() : t1, text: j.acknowledged_at ? `${what} printed: confirmed by the printer${tries}` : `${what} delivered to the printer${tries} (this printer does not confirm)`, who: printer });
+      else if (j.status === "failed") out.push({ at: t1, text: `${what} not printed${tries}: ${plainFault(String(j.last_error ?? ""))}. Waiting for the cashier`, who: printer });
+      else if (j.status === "unconfirmed") out.push({ at: t1, text: `${what} sent but not confirmed by the printer. Waiting for the cashier`, who: printer });
+      else if (j.status === "rerouted") out.push({ at: t1, text: `${what} sent to ${names.get(j.rerouted_to as string) ?? "another printer"} instead`, who: (by?.resolved_by as string | null) ?? printer });
+      else if (j.status === "dismissed") out.push({ at: t1, text: `${what} cleared without printing again`, who: (by?.resolved_by as string | null) ?? printer });
+    }
+    return out;
+  }
+
+  /**
    * The till's alert inbox: every ticket waiting for a person's decision at an outlet (null = all), oldest first, with the printers it
    * could go to instead (same paper width and mode, since the same ticket is sent; the printer's named backup first).
    */
   async inbox(outletId: string | null): Promise<Array<{ id: string; jobId: string; detail: string; docType: string; title: string | null; printerId: string; printerName: string; state: string; error: string; createdAt: number; snoozeUntil: number | null; destinations: Array<{ id: string; name: string; backup: boolean }> }>> {
+    await this.sweepStalled().catch(() => 0);
     const r = await this.db.query(
       `SELECT a.id, a.job_id, a.detail, a.created_at, a.snooze_until, a.printer_id, j.doc_type, j.title, j.status, j.last_error
          FROM print_alerts a JOIN print_jobs j ON j.merchant_id=a.merchant_id AND j.id=a.job_id
@@ -494,7 +556,7 @@ export class PrintStore {
       await close(`sent to ${target.name}`);
       return { ...out, toName: target.name };
     }
-    await this.db.query("UPDATE print_jobs SET status='dismissed', leased_until=NULL, updated_at=now() WHERE merchant_id=$1 AND id=$2 AND status IN ('failed','unconfirmed')", [this.merchantId, a.job_id]);
+    await this.db.query("UPDATE print_jobs SET status='dismissed', leased_until=NULL, updated_at=now() WHERE merchant_id=$1 AND id=$2 AND status IN ('failed','unconfirmed','queued')", [this.merchantId, a.job_id]);
     await close("cleared");
     return out;
   }

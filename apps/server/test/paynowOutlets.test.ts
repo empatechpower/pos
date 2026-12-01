@@ -201,11 +201,11 @@ describe("PayNow per outlet, and the shop's own mailboxes", () => {
   it("groups setups by the mailbox they read", async () => {
     process.env.SECRETS_KEY = KEY;
     const made = (await addMailbox(db, "bp", { label: "Second", host: "imap.example.com", port: 993, username: "two@example.com", password: "pw-two" })).id;
-    await savePaynowOverride(db, "bp", "B2", { outletCode: "B2", receivingAccountEnding: "2222", mailboxId: made });
+    await savePaynowOverride(db, "bp", "B2", { outletCode: "B2", receivingAccountEnding: "2222", mailboxId: made }, {} as never);
     const fake = { fetch: async () => [] };
     const targets: WatchTarget[] = await watchTargets(db, "bp", { defaultMailbox: fake, imapFactory: factory })();
     expect(targets.map((x) => `${x.key === "default" ? "default" : "saved"}:${x.configs.map((c) => c.outletCode).join("+")}`).sort()).toEqual(["default:B1", "saved:B2"]);
-    await savePaynowOverride(db, "bp", "B2", null);
+    await savePaynowOverride(db, "bp", "B2", null, {} as never);
     expect((await watchTargets(db, "bp", { defaultMailbox: fake, imapFactory: factory })()).map((x) => x.configs.length)).toEqual([1]);
   });
 });

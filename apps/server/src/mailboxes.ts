@@ -93,8 +93,9 @@ export async function removeMailbox(db: Db, merchantId: string, id: string): Pro
  * What a merchant sees: the mailboxes we set up for them (the address their bank should send alerts to, and whether it is working), and a way to
  * test one. They cannot add, change or remove one: that is ours to do, so their own mailbox secrets never pass through here.
  */
-export function registerMailboxes(app: FastifyInstance, d: { db: Db; merchantId: string; needs: (p: Permission) => (req: FastifyRequest, reply: FastifyReply) => Promise<unknown>; imapFactory?: ImapFactory; now?: () => number }) {
+export function registerMailboxes(app: FastifyInstance, d: { db: Db; merchantId: string; needs: (p: Permission) => (req: FastifyRequest, reply: FastifyReply) => Promise<unknown>; imapFactory?: ImapFactory; now?: () => number; env?: NodeJS.ProcessEnv }) {
   const { db, merchantId, needs } = d;
+  const env = d.env ?? process.env;
 
   app.get("/api/settings/mailboxes", { preHandler: needs("staff.manage") }, async () => ({ mailboxes: await listMailboxes(db, merchantId) }));
 
@@ -102,7 +103,7 @@ export function registerMailboxes(app: FastifyInstance, d: { db: Db; merchantId:
   app.post<{ Params: { id: string }; Body: { sender?: string } }>("/api/settings/mailboxes/:id/test", { preHandler: needs("staff.manage") }, async (req, reply) => {
     const mb = await openMailbox(db, merchantId, req.params.id, d.imapFactory);
     if (!mb) return reply.code(secretKey() ? 404 : 409).send({ error: secretKey() ? "not_found_or_unreadable" : "secrets_key_missing" });
-    const sender = String(req.body?.sender ?? "").trim().toLowerCase() || (await loadPaynow(db, merchantId))?.alertSender || "alert";
+    const sender = String(req.body?.sender ?? "").trim().toLowerCase() || (await loadPaynow(db, merchantId, env))?.alertSender || "alert";
     const t = (d.now ?? Date.now)();
     try {
       const found = (await mb.fetch({ sender, afterMs: t - 3 * 86_400_000 })).length;

@@ -44,7 +44,7 @@ async function start(id: string, name: string, outlet: string, first: boolean) {
   const cat = new PgCatalogStore(db, id);
   await cat.ensureSeeded(first ? seedCatalog() : emptyCatalog());
   // The first merchant has the server's settings; the second gets none of them.
-  const env = (first ? { GST_REG_NO: "M2-0000001-A", OUTLET_ADDRESS: "1 Demo Road", PAYNOW_SIMULATOR: "1", SHOP_TABLES: "1-5" } : {}) as NodeJS.ProcessEnv;
+  const env = (first ? { GST_REG_NO: "M2-0000001-A", OUTLET_ADDRESS: "1 Demo Road", PAYNOW_SIMULATOR: "1", SHOP_TABLES: "1-5", PAYNOW_PROXY_TYPE: "uen", PAYNOW_PROXY_VALUE: "201912345K", PAYNOW_NAME: "BAILEY DEMO", PAYNOW_OUTLET_CODE: "B1" } : {}) as NodeJS.ProcessEnv;
   const app = await buildApp({ config, db, logger: false, store: new PgEventStore(db, id, outlet), catalog: cat, catalogAdmin: cat, print: new PrintStore(db, id), integrations: loadIntegrations({ PUBLIC_URL: `https://${first ? A : B}` } as NodeJS.ProcessEnv), env });
   await app.ready();
   apps.push(app);
@@ -145,6 +145,18 @@ describe("several merchants on one server", () => {
     // The demonstration bank exists for the first merchant only.
     expect((await call(A, "/api/payments/paynow/simulate", { body: { amountCents: 500 }, device: a.token, staff: ownerA })).status).not.toBe(404);
     expect((await call(B, "/api/payments/paynow/simulate", { body: { amountCents: 500 }, device: b.token, staff: ownerB })).status).toBe(404);
+    // Money: the first merchant's PayNow account, set server-wide, is never where another merchant's customers pay.
+    // B has set up no PayNow of its own, so it has none: no account to show, and no QR can be made.
+    expect((await call(A, "/api/settings/paynow", { device: a.token, staff: ownerA })).json.config).toMatchObject({ proxyValue: "201912345K", displayName: "BAILEY DEMO" });
+    expect((await call(B, "/api/settings/paynow", { device: b.token, staff: ownerB })).json.config).toBeNull();
+    const sb = sale(b.id, "B777"); sb.events.pop(); // an unpaid order at B
+    await call(B, "/api/sync/push", { body: { events: sb.events }, device: b.token });
+    const qrB = await call(B, "/api/payments/paynow/qr", { body: { orderId: sb.orderId }, device: b.token, staff: ownerB });
+    expect(qrB.status).not.toBe(200);
+    expect(JSON.stringify(qrB.json)).not.toMatch(/201912345K|BAILEY DEMO/);
+    const sa2 = sale(a.id, "A777"); sa2.events.pop();
+    await call(A, "/api/sync/push", { body: { events: sa2.events }, device: a.token });
+    expect((await call(A, "/api/payments/paynow/qr", { body: { orderId: sa2.orderId }, device: a.token, staff: ownerA })).status).toBe(200);
     // What a till prints on a ticket: A's GST number is on A's, and not on B's.
     const ctxA = (await call(A, "/api/print/local", { device: a.token, staff: ownerA })).json.ctx;
     const ctxB = (await call(B, "/api/print/local", { device: b.token, staff: ownerB })).json.ctx;

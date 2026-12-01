@@ -163,7 +163,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
 
   // Direct PayNow QR: the order goes to the server first, then the server issues a QR for what is owed and confirms it from the bank's alert.
   const [qrReady, setQrReady] = useState(false);
-  const [qrPay, setQrPay] = useState<null | { orderId: string; keep?: boolean; paymentId: string; img: string; expiresAt: number; amountCents: number; name: string; paid: boolean }>(null);
+  const [qrPay, setQrPay] = useState<null | { orderId: string; keep?: boolean; paymentId: string; img: string; expiresAt: number; amountCents: number; name: string; paid: boolean; /** The paired Soundbox this payment was sent to, and whether it is showing it. */ terminal?: { name: string; shown: boolean } | null; ended?: boolean }>(null);
   const [qrBusy, setQrBusy] = useState(false);
   const paySound = usePaySound();
   const [clock, setClock] = useState(Date.now());
@@ -178,7 +178,10 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     const tick = window.setInterval(() => setClock(Date.now()), 1000);
     const poll = window.setInterval(async () => {
       const res = await fetch(`/api/payments/paynow/status/${qrPay.paymentId}`).catch(() => null);
-      if (res?.ok && ((await res.json()) as { state: string }).state === "PAID") { setQrPay((q) => (q ? { ...q, paid: true } : q)); void syncNow(); }
+      const st = res?.ok ? ((await res.json()) as { state: string }).state : "";
+      if (st === "PAID") { setQrPay((q) => (q ? { ...q, paid: true } : q)); void syncNow(); }
+      // Cancelled on the Soundbox, or it ran out there: this QR is no longer live either. The order stays unpaid.
+      else if (st === "EXPIRED") setQrPay((q) => (q && !q.ended ? { ...q, ended: true, expiresAt: Math.min(q.expiresAt, Date.now()) } : q));
     }, 2000);
     return () => { window.clearInterval(tick); window.clearInterval(poll); };
   }, [qrPay?.paymentId, qrPay?.paid]);
@@ -188,8 +191,8 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     // The order may still be on its way to the server: send it again and retry once.
     if ("res" in r && r.res.status === 404) { await syncNow(); r = await staffFetch("/api/payments/paynow/qr", { method: "POST", body: { orderId } }); }
     if (!("res" in r) || !r.res.ok) { notify("Could not get a PayNow QR. Check the connection and the PayNow settings."); return false; }
-    const j = (await r.res.json()) as { paymentId: string; payload: string; expiresAt: number; amountCents: number; displayName: string };
-    setQrPay({ orderId, keep, paymentId: j.paymentId, img: await QRCode.toDataURL(j.payload, { margin: 4, width: 520 }), expiresAt: j.expiresAt, amountCents: j.amountCents, name: j.displayName, paid: false });
+    const j = (await r.res.json()) as { paymentId: string; payload: string; expiresAt: number; amountCents: number; displayName: string; terminal?: { name: string; shown: boolean } | null };
+    setQrPay({ orderId, keep, paymentId: j.paymentId, img: await QRCode.toDataURL(j.payload, { margin: 4, width: 520 }), expiresAt: j.expiresAt, amountCents: j.amountCents, name: j.displayName, paid: false, terminal: j.terminal ?? null });
     return true;
   }
   /** oid: the order the points and coupon were already spent against (cancelling it gives them back). */
@@ -1376,6 +1379,9 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
                 <>
                   <h3>Scan to pay {formatMoney(qrPay.amountCents)}</h3>
                   <p className="muted">{qrPay.name}</p>
+                  {/* A paired Soundbox shows the customer the same QR and says the amount when it is paid. PayNow never depends on it. */}
+                  {qrPay.terminal && left > 0 && <p className={qrPay.terminal.shown ? "muted" : "error"} role="status">{qrPay.terminal.shown ? `Also showing on Soundbox "${qrPay.terminal.name}". It will say the amount when the payment arrives.` : `Soundbox "${qrPay.terminal.name}" is offline, so the QR is shown here only.`}</p>}
+                  {qrPay.ended && <p className="error" role="status">This payment was cancelled or ran out on the Soundbox. The order is still unpaid.</p>}
                   {left > 0 ? <img src={qrPay.img} alt="PayNow QR" width={260} height={260} /> : <p style={{ margin: "60px 0" }}><b>This QR has timed out.</b></p>}
                   <p className="muted">{left > 0 ? `Waiting for the bank · valid ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}` : late > 0 ? `Still checking for a payment for ${Math.floor(late / 60)}:${String(late % 60).padStart(2, "0")} more. If the customer has not paid, tap New QR.` : "No payment found. Tap New QR if the customer still wants to pay."}</p>
                   <div className="row" style={{ justifyContent: "center", gap: 8, flexWrap: "wrap" }}>

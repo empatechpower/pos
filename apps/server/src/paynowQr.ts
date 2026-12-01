@@ -96,7 +96,8 @@ export function base36(n: number, width: number): string {
   return s.padStart(width, "0");
 }
 
-export type PaynowChannel = "O" | "K" | "P";
+/** O online ordering, K kiosk, P the till (including a payment the till pushed to a Soundbox), S a Soundbox's own keypad payment (no order). */
+export type PaynowChannel = "O" | "K" | "P" | "S";
 
 /**
  * The reference: RZ + channel + outlet(2) + sequence in base36 (9) + amount in cents in base36 (5) + check character = 20 characters.
@@ -108,7 +109,7 @@ export function buildReference(o: { channel: PaynowChannel; outletCode: string; 
 }
 export const checkChar = (body: string) => B36[[...body].reduce((a, c) => a + B36.indexOf(c), 0) % 36]!;
 /** True when a typed or scanned reference has the right shape and check character (a failed check means "do not trust this transcription"). */
-export const referenceLooksRight = (ref: string) => /^RZ[OKP][A-Z0-9]{2}[0-9A-Z]{14}[0-9A-Z]$/.test(ref) && checkChar(ref.slice(0, 19)) === ref[19];
+export const referenceLooksRight = (ref: string) => /^RZ[OKPS][A-Z0-9]{2}[0-9A-Z]{14}[0-9A-Z]$/.test(ref) && checkChar(ref.slice(0, 19)) === ref[19];
 
 export const centsText = (cents: number) => `${Math.floor(cents / 100)}.${String(cents % 100).padStart(2, "0")}`;
 const ymd = (ms: number) => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Singapore" }).format(ms).replace(/-/g, "");

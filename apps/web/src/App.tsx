@@ -39,6 +39,7 @@ import { Pos } from "./views/Pos";
 import { payLine, paySoundOnThisScreen, startPaySound, usePaySound } from "./paySound";
 import { startHealth, useHealth } from "./health";
 import { KdsWatch } from "./till/KdsWatch";
+import { Soundbox } from "./views/Soundbox";
 import { PrintWatch } from "./till/PrintWatch";
 import { Queue } from "./views/Queue";
 import { CustomerDisplay } from "./views/CustomerDisplay";
@@ -88,10 +89,10 @@ function useStaffTheme(signedIn: boolean) {
 }
 
 const SIGNED_IN_ONLY = new Set<string>(["pos", "dashboard", "orders", "settings", "tabs"]);
-type Route = "dashboard" | "settings" | "tabs" | "display" | "pos" | "kitchen" | "queue" | "credit" | "login" | "devices" | "prices" | "printers" | "orders" | "online" | "shop" | "kiosk" | "manager" | "tg" | "pricebook" | "pair" | "clock";
+type Route = "dashboard" | "settings" | "tabs" | "display" | "pos" | "kitchen" | "queue" | "credit" | "login" | "devices" | "prices" | "printers" | "orders" | "online" | "shop" | "kiosk" | "soundbox" | "manager" | "tg" | "pricebook" | "pair" | "clock";
 const routeFromHash = (): Route => {
   const h = routeParts()[0] ?? "";
-  return h === "dashboard" || h === "settings" || h === "tabs" || h === "display" || h === "kitchen" || h === "queue" || h === "credit" || h === "login" || h === "devices" || h === "prices" || h === "printers" || h === "orders" || h === "online" || h === "shop" || h === "kiosk" || h === "manager" || h === "pos" || h === "tg" || h === "pricebook" || h === "pair" || h === "clock" ? h : "manager";
+  return h === "dashboard" || h === "settings" || h === "tabs" || h === "display" || h === "kitchen" || h === "queue" || h === "credit" || h === "login" || h === "devices" || h === "prices" || h === "printers" || h === "orders" || h === "online" || h === "shop" || h === "kiosk" || h === "soundbox" || h === "manager" || h === "pos" || h === "tg" || h === "pricebook" || h === "pair" || h === "clock" ? h : "manager";
 };
 
 export function App() {
@@ -114,7 +115,7 @@ export function App() {
   // The till and the staff screens need someone signed in. A device just set up (or one whose sign-in ended) that opens /pos goes to the sign-in
   // page; before, it showed the till with nobody signed in, so the header had no Orders, Drawer, Log out or Lock.
   // A bank payment is said aloud on staff screens only (see paySound.ts).
-  const staffScreen = !["shop", "kiosk", "queue", "display"].includes(route);
+  const staffScreen = !["shop", "kiosk", "queue", "display", "soundbox"].includes(route);
   useEffect(() => { paySoundOnThisScreen(staffScreen); }, [staffScreen]);
   const signInFirst = device.required && !staff && !needsEnrollment(device) && SIGNED_IN_ONLY.has(route);
   // (The route is set here as well: on the first load this runs before the app starts listening for page changes.)
@@ -138,6 +139,9 @@ export function App() {
   if (route === "pair") return <ErrorBoundary><Pair /></ErrorBoundary>;
   // The in-store self-order kiosk is public too: it is opened full screen on the kiosk tablet (/kiosk?outlet=CODE).
   if (route === "kiosk") return <ErrorBoundary><Kiosk /></ErrorBoundary>;
+  // The Rezein Soundbox: a counter phone or tablet that shows a PayNow QR and says the amount. Nobody signs in on it, and a phone that
+  // is not one of the shop's devices yet pairs from this screen, so it comes before the set-up screen.
+  if (route === "soundbox") return <ErrorBoundary><Soundbox /></ErrorBoundary>;
 
   // The customer-facing screen (items, totals, payment QR): public, full screen, fed by the till on the same device.
   if (route === "display") return <ErrorBoundary><CustomerDisplay /></ErrorBoundary>;

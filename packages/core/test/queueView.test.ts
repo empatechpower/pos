@@ -101,3 +101,21 @@ describe("a money amount said aloud", () => {
     expect(spokenAmount(50000000)).toBe("five hundred thousand dollars");
   });
 });
+
+describe("the amount a Soundbox says (Virtual Soundbox handbook 8.3 and its acceptance list)", () => {
+  it("spells out every amount the handbook lists, with no figures left for the voice to read its own way", async () => {
+    const { spokenAmount } = await import("../src/index.js");
+    const said: Array<[number, string]> = [
+      [50, "fifty cents"],
+      [100, "one dollar"],
+      [101, "one dollar and one cent"],
+      [1200, "twelve dollars"],
+      [1205, "twelve dollars and five cents"],
+      [1250, "twelve dollars and fifty cents"],
+      [125000, "one thousand two hundred and fifty dollars"],
+      [1000010, "ten thousand dollars and ten cents"],
+    ];
+    for (const [cents, words] of said) expect(spokenAmount(cents)).toBe(words);
+    for (const [cents] of said) expect(spokenAmount(cents)).not.toMatch(/[0-9,]/);
+  });
+});

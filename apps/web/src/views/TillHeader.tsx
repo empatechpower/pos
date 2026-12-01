@@ -30,7 +30,7 @@ export function TillHeader({ route, config, connected, pending, newOnline, hasTa
   const open = config ? orders.filter((o) => o.lines.length > 0 && statusOf(o, config) === "open").length : 0;
   const head = (
     <header>
-      <h1><img className="brandlogo headlogo" src="/assets/rezein-logo.png" alt="Rezein" /></h1>
+      <h1><img className="brandlogo headlogo" src="/assets/rezein-logo.svg" alt="Rezein" /></h1>
       {staff && (
         <>
           <button onClick={() => go("/settings")} aria-label="Settings">⚙</button>
