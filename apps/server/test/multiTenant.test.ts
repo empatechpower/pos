@@ -1,0 +1,170 @@
+import { createServer, request, type Server } from "node:http";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { PRESETS, newId } from "@pos/core";
+import { buildApp } from "../src/app.js";
+import { createStaff } from "../src/auth.js";
+import { PgCatalogStore } from "../src/catalog.js";
+import { seedCatalog } from "../src/catalogSeed.js";
+import { createEnrollmentCode, enroll } from "../src/devices.js";
+import { loadIntegrations } from "../src/integrations.js";
+import { PgEventStore } from "../src/pgStore.js";
+import { PrintStore } from "../src/print.js";
+import { ensureDefaultOutlet } from "../src/tenant.js";
+import { cleanHost, dispatcher, emptyCatalog, listMerchants, saveMerchant, type Handler } from "../src/tenants.js";
+import { startTestDb } from "./pg.js";
+import type { Db } from "../src/db/pool.js";
+
+/**
+ * Two merchants on one server and one database, set up the way index.ts does it: the first merchant with the server's own settings,
+ * a second one added afterwards. Production Contract Addendum 8.7: cross-tenant ids cannot read or change another merchant (tested).
+ */
+let db: Db;
+let stop: () => Promise<void>;
+let server: Server;
+let port = 0;
+const apps: Array<Awaited<ReturnType<typeof buildApp>>> = [];
+const A = "demo.shop.test"; // the first merchant answers any address that is nobody else's
+const B = "soi19.shop.test";
+
+function call(host: string, path: string, o: { method?: string; body?: object; device?: string; staff?: string; headers?: Record<string, string> } = {}): Promise<{ status: number; json: any }> {
+  return new Promise((ok, bad) => {
+    const data = o.body ? JSON.stringify(o.body) : undefined;
+    const req = request({ host: "127.0.0.1", port, path, method: o.method ?? (o.body ? "POST" : "GET"), headers: { host, ...(data ? { "content-type": "application/json", "content-length": Buffer.byteLength(data) } : {}), ...(o.device ? { "x-device-token": o.device } : {}), ...(o.staff ? { authorization: `Bearer ${o.staff}` } : {}), ...o.headers } }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => { let json: any = null; try { json = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch {} ok({ status: res.statusCode ?? 0, json }); });
+    });
+    req.on("error", bad);
+    if (data) req.write(data);
+    req.end();
+  });
+}
+async function start(id: string, name: string, outlet: string, first: boolean) {
+  const config = PRESETS.fastServe(id, name, outlet);
+  const cat = new PgCatalogStore(db, id);
+  await cat.ensureSeeded(first ? seedCatalog() : emptyCatalog());
+  // The first merchant has the server's settings; the second gets none of them.
+  const env = (first ? { GST_REG_NO: "M2-0000001-A", OUTLET_ADDRESS: "1 Demo Road", PAYNOW_SIMULATOR: "1", SHOP_TABLES: "1-5" } : {}) as NodeJS.ProcessEnv;
+  const app = await buildApp({ config, db, logger: false, store: new PgEventStore(db, id, outlet), catalog: cat, catalogAdmin: cat, print: new PrintStore(db, id), integrations: loadIntegrations({ PUBLIC_URL: `https://${first ? A : B}` } as NodeJS.ProcessEnv), env });
+  await app.ready();
+  apps.push(app);
+  return app;
+}
+const device = async (merchantId: string, outletId: string, name: string) => { const c = await createEnrollmentCode(db, { merchantId, outletId, createdBy: null }); const e = (await enroll(db, merchantId, c.code, name))!; return { token: e.token, id: e.device.id, code: c.code }; };
+const login = async (host: string, dev: string, code: string, pin: string) => (await call(host, "/api/auth/login", { body: { code, pin }, device: dev })).json?.token as string;
+const sale = (deviceId: string, queue: string) => {
+  const orderId = newId(); let n = 0;
+  const e = (x: object) => ({ id: `${orderId}-${++n}`, orderId, deviceId, ts: Date.now(), seq: n, ...x });
+  return { orderId, events: [e({ type: "OrderOpened", fulfilment: "takeaway", channelId: "take-away", channelName: "Take away", serviceCharge: false, queueNumber: queue }), e({ type: "ItemAdded", lineId: `${orderId}-l`, productId: "kopi", name: "Coffee", unitCents: 200, qty: 1 }), e({ type: "PaymentRecorded", paymentId: `${orderId}-p`, method: "cash", amountCents: 200, confirmed: true })] };
+};
+
+let a = { token: "", id: "", code: "" }; let b = { token: "", id: "", code: "" };
+let ownerA = ""; let ownerB = "";
+
+beforeAll(async () => {
+  ({ db, stop } = await startTestDb());
+  const first = await start("bp", "Bailey & Patch", "EV", true);
+  expect(await saveMerchant(db, { id: "soi19", name: "Soi19", outletName: "MBER", host: `https://${B}/` }, "bp")).toEqual([]);
+  await ensureDefaultOutlet(db, "soi19", "MBER", "MBER");
+  const second = await start("soi19", "Soi19", "MBER", false);
+  const byHost = new Map<string, Handler>([[B, (req, res) => second.routing(req, res)]]);
+  server = createServer(dispatcher(byHost, (req, res) => first.routing(req, res), false));
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  port = (server.address() as { port: number }).port;
+  a = await device("bp", "EV", "Till A"); b = await device("soi19", "MBER", "Till B");
+  // The same staff code in both shops, with different PINs: codes belong to a merchant, not to the server.
+  await createStaff(db, { merchantId: "bp", code: "OWN", name: "Olive", role: "owner", pin: "111111" });
+  await createStaff(db, { merchantId: "soi19", code: "OWN", name: "Somchai", role: "owner", pin: "999999" });
+  ownerA = await login(A, a.token, "OWN", "111111"); ownerB = await login(B, b.token, "OWN", "999999");
+}, 120_000);
+afterAll(async () => { await new Promise((r) => server?.close(r)); for (const x of apps) await x.close(); await stop?.(); });
+
+describe("several merchants on one server", () => {
+  it("the web address decides the merchant; nothing the client sends can choose another", async () => {
+    expect((await call(B, "/api/config", { device: b.token })).json).toMatchObject({ businessId: "soi19", name: "Soi19" });
+    expect((await call(A, "/api/config", { device: a.token })).json).toMatchObject({ businessId: "bp", name: "Bailey & Patch" });
+    expect((await call("anything-else.test", "/api/config", { device: a.token })).json.businessId).toBe("bp"); // nobody else's address: the first merchant
+    expect((await call(`${B}:443`, "/api/config", { device: b.token })).json.businessId).toBe("soi19"); // a port makes no difference
+    // A header naming another merchant, or a forwarded address the server was not told to trust, changes nothing.
+    expect((await call(A, "/api/config", { device: a.token, headers: { "x-merchant": "soi19", "x-forwarded-host": B } })).json.businessId).toBe("bp");
+    expect(ownerA && ownerB).toBeTruthy();
+  });
+
+  it("a device, an enrolment code and a sign-in belong to one merchant and are refused by the other", async () => {
+    expect((await call(B, "/api/sync/pull?after=0", { device: a.token })).status).toBe(401); // A's till at B's address
+    expect((await call(A, "/api/sync/pull?after=0", { device: b.token })).status).toBe(401);
+    expect((await call(B, "/api/devices", { device: b.token, staff: ownerA })).status).toBe(401); // A's owner on B's till
+    expect((await call(A, "/api/devices", { device: a.token, staff: ownerB })).status).toBe(401);
+    // A's PIN does not sign in at B, although the staff code is the same.
+    expect((await call(B, "/api/auth/login", { body: { code: "OWN", pin: "111111" }, device: b.token })).status).toBe(401);
+    // An enrolment code made for A cannot add a device to B.
+    const c = await createEnrollmentCode(db, { merchantId: "bp", outletId: "EV", createdBy: null });
+    expect((await call(B, "/api/devices/enroll", { body: { code: c.code, name: "Stray tablet" } })).status).toBe(401);
+    expect((await call(A, "/api/devices/enroll", { body: { code: c.code, name: "A's tablet" } })).status).toBe(200);
+    // Each owner sees only their own devices.
+    const devA = (await call(A, "/api/devices", { device: a.token, staff: ownerA })).json.devices.map((d: any) => d.name);
+    const devB = (await call(B, "/api/devices", { device: b.token, staff: ownerB })).json.devices.map((d: any) => d.name);
+    expect(devA).toEqual(expect.arrayContaining(["Till A", "A's tablet"])); expect(devA).not.toContain("Till B");
+    expect(devB).toEqual(["Till B"]);
+  });
+
+  it("a new merchant starts with no items, and each merchant's menu, orders, reports and printers are its own", async () => {
+    const menuA = (await call(A, "/api/catalog")).json; const menuB = (await call(B, "/api/catalog")).json;
+    expect(menuA.products.length).toBeGreaterThan(3);
+    expect(menuB.products).toEqual([]);
+    expect(menuB.channels.map((c: any) => c.id)).toEqual(["dine-in", "take-away"]);
+    // B adds its own item; A's menu does not change.
+    expect((await call(B, "/api/catalog/products", { body: { id: "pad-thai", name: "Pad Thai", category: "Noodles", priceCents: 750 }, device: b.token, staff: ownerB })).status).toBe(200);
+    expect((await call(B, "/api/catalog")).json.products.map((p: any) => p.id)).toEqual(["pad-thai"]);
+    expect((await call(A, "/api/catalog")).json.products.some((p: any) => p.id === "pad-thai")).toBe(false);
+    // Orders.
+    const sa = sale(a.id, "A001"); const sb = sale(b.id, "B001");
+    expect((await call(A, "/api/sync/push", { body: { events: sa.events }, device: a.token })).status).toBe(200);
+    expect((await call(B, "/api/sync/push", { body: { events: sb.events }, device: b.token })).status).toBe(200);
+    const seenA = (await call(A, "/api/sync/pull?after=0", { device: a.token })).json.events.map((e: any) => e.event.orderId);
+    const seenB = (await call(B, "/api/sync/pull?after=0", { device: b.token })).json.events.map((e: any) => e.event.orderId);
+    expect(new Set(seenA)).toEqual(new Set([sa.orderId])); expect(new Set(seenB)).toEqual(new Set([sb.orderId]));
+    // One merchant cannot read, refund or void another's order by its id.
+    expect((await call(B, `/api/orders/${sa.orderId}/trail`, { device: b.token, staff: ownerB })).status).toBe(404);
+    expect((await call(B, `/api/orders/${sa.orderId}/void`, { body: { reason: "test", voidId: "v1", approverCode: "OWN", approverPin: "999999" }, device: b.token, staff: ownerB })).status).toBe(404);
+    expect((await call(A, `/api/orders/${sa.orderId}/trail`, { device: a.token, staff: ownerA })).status).toBe(200);
+    // Printers.
+    expect((await call(A, "/api/printers/front", { method: "PUT", body: { name: "A's printer", language: "escpos", roles: ["receipt"], connection: { host: "10.0.0.5", port: 9100 } }, device: a.token, staff: ownerA })).status).toBe(200);
+    expect((await call(B, "/api/printers", { device: b.token, staff: ownerB })).json.printers).toEqual([]);
+    expect((await call(B, "/api/print/local", { device: b.token, staff: ownerB })).json.printers).toEqual([]);
+    // The same printer id in the other shop is a different printer.
+    expect((await call(B, "/api/printers/front", { method: "PUT", body: { name: "B's printer", language: "escpos", roles: ["receipt"], connection: { host: "10.0.9.9", port: 9100 } }, device: b.token, staff: ownerB })).status).toBe(200);
+    expect((await call(A, "/api/printers", { device: a.token, staff: ownerA })).json.printers.map((p: any) => p.name)).toEqual(["A's printer"]);
+    // Sales.
+    const day = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Singapore" });
+    const repB = (await call(B, `/api/reports/orders?from=${day}&to=${day}`, { device: b.token, staff: ownerB })).json;
+    expect(repB.orders.map((o: any) => o.orderId)).toEqual([sb.orderId]);
+  });
+
+  it("the first merchant's server-wide settings never show in another merchant's shop", async () => {
+    // The demonstration bank exists for the first merchant only.
+    expect((await call(A, "/api/payments/paynow/simulate", { body: { amountCents: 500 }, device: a.token, staff: ownerA })).status).not.toBe(404);
+    expect((await call(B, "/api/payments/paynow/simulate", { body: { amountCents: 500 }, device: b.token, staff: ownerB })).status).toBe(404);
+    // What a till prints on a ticket: A's GST number is on A's, and not on B's.
+    const ctxA = (await call(A, "/api/print/local", { device: a.token, staff: ownerA })).json.ctx;
+    const ctxB = (await call(B, "/api/print/local", { device: b.token, staff: ownerB })).json.ctx;
+    expect(ctxA).toMatchObject({ merchantName: "Bailey & Patch", gstRegNo: "M2-0000001-A", address: "1 Demo Road" });
+    expect(ctxB.merchantName).toBe("Soi19");
+    expect(JSON.stringify(ctxB)).not.toMatch(/M2-0000001-A|Demo Road|Bailey/);
+    // Kitchen screens, the hub's relay key and the alert inbox are per merchant too.
+    const keyA = (await call(A, "/api/hub/relay", { body: { lanUrl: "http://192.168.1.20:8791" }, device: a.token })).json.key;
+    expect((await call(B, "/api/hub/relay", { device: b.token })).json).toEqual({ url: null });
+    expect((await call(A, "/api/hub/relay", { device: a.token })).json.key).toBe(keyA);
+    expect((await call(B, "/api/print/inbox", { device: b.token, staff: ownerB })).json.alerts).toEqual([]);
+    expect((await call(B, "/api/kds/incidents", { device: b.token, staff: ownerB })).json.incidents).toEqual([]);
+  });
+
+  it("adding a merchant is checked: its id, its address, and an address already taken", async () => {
+    expect(await saveMerchant(db, { id: "bp", name: "X", outletName: "X", host: "x.test" }, "bp")).toEqual(['"bp" is this server\'s first merchant already']);
+    expect((await saveMerchant(db, { id: "Bad Id", name: "", outletName: "", host: "not a host" })).length).toBe(4);
+    expect(await saveMerchant(db, { id: "mart", name: "HM Mart", outletName: "HQ", host: B })).toEqual([`${B} already belongs to soi19`]);
+    expect(await saveMerchant(db, { id: "mart", name: "HM Mart", outletName: "HQ", host: "mart.shop.test", mode: "restaurant" })).toEqual([]);
+    expect((await listMerchants(db)).map((m) => `${m.id}@${m.host}:${m.mode}`)).toEqual([`soi19@${B}:fastServe`, "mart@mart.shop.test:restaurant"]);
+    expect(cleanHost("HTTPS://Soi19.Rezein.com:8443/pos")).toBe("soi19.rezein.com");
+  });
+});

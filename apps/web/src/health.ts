@@ -96,7 +96,9 @@ async function carryOut(c: DeviceCommand): Promise<void> {
 const openedAt = Date.now();
 async function selfHeal(): Promise<void> {
   if (!kitchen && !displayOnly) return;
-  const last = getSyncStatus().lastSyncAt ?? openedAt;
+  const st = getSyncStatus();
+  // Orders arriving through the shop's hub count: the screen is working.
+  const last = Math.max(st.lastSyncAt ?? openedAt, st.lastLocalAt ?? 0);
   if (Date.now() - last < STUCK_MS) return;
   let lastReload = 0;
   try { lastReload = Number(sessionStorage.getItem(SS_RELOADED)) || 0; } catch { /* treat as never */ }

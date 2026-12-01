@@ -56,7 +56,10 @@ export function Kitchen({ config, catalog }: { config: BusinessConfig; catalog?:
   // A kitchen that cannot see new orders must know it at a glance.
   const sync = useSyncStatus();
   const lastOk = sync.lastSyncAt ?? opened;
-  const cutOff = now - lastOk > 25_000 || !sync.online;
+  const noServer = now - lastOk > 25_000 || !sync.online;
+  // Through the shop's hub, orders keep arriving with no internet: then it is a notice, not an alarm.
+  const viaHub = noServer && sync.local && now - (sync.lastLocalAt ?? 0) < 25_000;
+  const cutOff = noServer && !viaHub;
 
   /** A station finishes its items. When that was the last of the order, the order is ready (the queue screen and the customer are told). */
   async function done(o: OrderState, lines: OrderLine[], all: OrderLine[]) {
@@ -83,6 +86,7 @@ export function Kitchen({ config, catalog }: { config: BusinessConfig; catalog?:
         </div>
       )}
       {cutOff && <p className="kds-cutoff" role="alert">Not connected to the server since {new Date(lastOk).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}. New orders will not appear here. Check the Wi-Fi; this screen reconnects by itself.</p>}
+      {viaHub && <p className="kds-covering" role="status">No internet. Orders are arriving through the shop's hub.</p>}
       {covering.length > 0 && <p className="kds-covering" role="status">Also showing the orders of {covering.map((c) => `"${c.deviceName}"`).join(" and ")}, sent here from the till.</p>}
       {config.paymentTiming === "prepay" && <p className="muted note">Fast serve: orders appear here once they are paid.</p>}
       {msg && <p className="flash" role="status">{msg}</p>}

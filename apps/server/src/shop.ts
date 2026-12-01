@@ -27,6 +27,8 @@ import { createHash, randomBytes } from "node:crypto";
 export const SHOP_DEVICE = "shop";
 
 interface ShopDeps {
+  /** This merchant's own fallback settings; see buildApp's `env`. */
+  env?: NodeJS.ProcessEnv;
   db: Db;
   config: BusinessConfig;
   /** The rules as one outlet trades by them (its tax). */
@@ -123,6 +125,7 @@ const clean = (s: unknown, max: number): string | undefined => {
 
 export function registerShop(app: FastifyInstance, d: ShopDeps) {
   const merchantId = d.config.businessId;
+  const env = d.env ?? process.env;
   const cfgOf = (outletId: string | null | undefined): BusinessConfig => d.configFor?.(outletId) ?? d.config;
   const integ: Integrations = d.integrations ?? { publicUrl: "" };
   const showCodes = process.env.NODE_ENV !== "production";
@@ -156,12 +159,12 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     };
   };
 
-  const tables = parseTables(process.env.SHOP_TABLES);
+  const tables = parseTables(env.SHOP_TABLES);
   // Members only: phone sign-in is the only way in, and every online order is paid from the member's credit.
-  const membersOnly = /^(1|true|yes)$/i.test(process.env.SHOP_MEMBERS_ONLY ?? "");
+  const membersOnly = /^(1|true|yes)$/i.test(env.SHOP_MEMBERS_ONLY ?? "");
   // TEMPORARY, for one event: anyone who types a member's phone number is let in as that member, with no code. This lets anybody who knows
   // a member's number spend that member's credit, so it is off unless SHOP_OPEN_SIGNIN=1, and must be switched off again afterwards.
-  const openSignin = /^(1|true|yes)$/i.test(process.env.SHOP_OPEN_SIGNIN ?? "");
+  const openSignin = /^(1|true|yes)$/i.test(env.SHOP_OPEN_SIGNIN ?? "");
   if (openSignin) console.log("[security] SHOP_OPEN_SIGNIN is ON: phone numbers sign in with no code. Switch it off after the event.");
   if (membersOnly) {
     app.addHook("onRequest", async (req, reply) => {
@@ -242,9 +245,9 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     const smsTo = await smsNumber();
     // Hours, phone and address come from the outlet's own setup; the old server settings are only a fallback until it is filled in.
     const outlet = await outletFor(req.query.outlet);
-    const hours = outlet.hours || process.env.OUTLET_HOURS?.trim() || undefined;
-    const phone = outlet.phone || process.env.OUTLET_PHONE?.trim() || undefined;
-    const addr = outlet.address || process.env.OUTLET_ADDRESS?.trim() || undefined;
+    const hours = outlet.hours || env.OUTLET_HOURS?.trim() || undefined;
+    const phone = outlet.phone || env.OUTLET_PHONE?.trim() || undefined;
+    const addr = outlet.address || env.OUTLET_ADDRESS?.trim() || undefined;
     const signin = await loadSignin(d.db, merchantId);
     return {
       name: d.config.name,
@@ -253,7 +256,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       // Set OUTLET_HOURS (e.g. "Daily 8am-9pm") and OUTLET_PHONE on the server to show them under Help & support.
       // Shown at the top of the order details on the staff Online page. Set OUTLET_ADDRESS and GST_REG_NO on the server.
       address: addr,
-      gstRegNo: process.env.GST_REG_NO?.trim() || undefined,
+      gstRegNo: env.GST_REG_NO?.trim() || undefined,
       contact: hours || phone || addr ? { hours, phone, address: addr } : undefined,
       paymentTiming: d.config.paymentTiming,
       // Quick service: no table, every channel. Table service: dine-in only, and a table is required (from the shop's list when it has one).
@@ -266,7 +269,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       brand: await brandPayload(),
       // What this deployment can do beyond email sign-in and paying at the counter. The page enables only these.
       // Email sign-in is off: phone SMS is the identity channel (kiosk handover 4.3 and open decision 3). EMAIL_SIGNIN=on brings the email option back, for a demo.
-      auth: { email: /^(1|true|yes|on)$/i.test(process.env.EMAIL_SIGNIN ?? ""), google: !!integ.google && !!d.members && signin.google, microsoft: !!integ.microsoft && !!d.members && signin.microsoft, phone: !!d.members && (openSignin ? { number: "", open: true } : smsTo ? { number: smsTo } : membersOnly ? { number: "", manual: true } : showCodes ? { number: "+65 8000 0000", simulated: true } : null) },
+      auth: { email: /^(1|true|yes|on)$/i.test(env.EMAIL_SIGNIN ?? ""), google: !!integ.google && !!d.members && signin.google, microsoft: !!integ.microsoft && !!d.members && signin.microsoft, phone: !!d.members && (openSignin ? { number: "", open: true } : smsTo ? { number: smsTo } : membersOnly ? { number: "", manual: true } : showCodes ? { number: "+65 8000 0000", simulated: true } : null) },
       payments: { online: !!(integ.yeahpay || integ.stripe), methods: integ.yeahpay || integ.stripe ? ["card", "paynow"] : [], paynowQr: !!(await loadPaynow(d.db, merchantId)) },
       // The kiosk's operator settings, as the owner set them in Manager.
       kiosk: await loadKiosk(d.db, merchantId),
@@ -1276,7 +1279,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
    * cursor it was given; a first call (no cursor) returns only a cursor, so opening the app never reads out old payments. Anything older than
    * two minutes is left unsaid, and a payment into another account is not ours to announce.
    */
-  const simulatorOn = () => process.env.PAYNOW_SIMULATOR === "1";
+  const simulatorOn = () => env.PAYNOW_SIMULATOR === "1";
   app.get<{ Querystring: { after?: string } }>("/api/payments/paynow/heard", { preHandler: d.needs("wallet.spend") }, async (req, reply) => {
     if (!d.db) return reply.code(404).send({ error: "not_found" });
     const after = String(req.query.after ?? "");

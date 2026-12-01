@@ -39,6 +39,7 @@ import { Pos } from "./views/Pos";
 import { payLine, paySoundOnThisScreen, startPaySound, usePaySound } from "./paySound";
 import { startHealth, useHealth } from "./health";
 import { KdsWatch } from "./till/KdsWatch";
+import { PrintWatch } from "./till/PrintWatch";
 import { Queue } from "./views/Queue";
 import { CustomerDisplay } from "./views/CustomerDisplay";
 
@@ -167,6 +168,7 @@ export function App() {
       <ConfirmHost />
       {staff && staffScreen && <PayHeard />}
       {staff && route !== "kitchen" && route !== "login" && <KdsWatch />}
+      {staff && route !== "kitchen" && route !== "login" && <PrintWatch />}
       <HealthWait />
       {tillStyle && route !== "pos" && !(route === "login" && !staff) && <TillHeader route={route} config={config ?? null} connected={connected} pending={pending} newOnline={newOnline} hasTables={hasTables} onSync={() => void syncNow()} syncError={status.error} />}
       {!tillStyle && <header className="top">

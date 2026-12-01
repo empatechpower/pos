@@ -11,10 +11,15 @@
  * and tells the server how it went. The server keeps every job, so if this device, the printer or the internet
  * is down for a while nothing is lost. If a job is sent but the connection breaks before the printer confirms,
  * the server marks it "print unconfirmed" for a person to check. It is never printed twice on its own.
+ *
+ * It is also the shop's relay for when the internet is down: a till hands its orders to it and the kitchen screen takes them
+ * from it, over the shop's own network (port 8791). The shop's server stays the record; each device still sends its own orders
+ * there once the internet is back. Orders handed to the relay are kept in a file beside the settings, so a restart loses nothing.
  */
 import { createConnection } from "node:net";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir, hostname } from "node:os";
+import { createServer } from "node:http";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir, hostname, networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -29,19 +34,66 @@ export class AmbiguousDelivery extends Error {
   ambiguous = true;
 }
 
-/** Write bytes to a printer's raw port. */
-export const sendRaw = (host, port, bytes) =>
+/** The printer answered, and cannot print until a person does something (cover open, no paper). Nothing was sent to it. */
+export class PrinterNotReady extends Error {
+  needsPerson = true;
+}
+/** "Are you ready?": DLE EOT 2 (cover, stopped for paper) and DLE EOT 4 (paper sensor). */
+const ASK_READY = Buffer.from([0x10, 0x04, 0x02, 0x10, 0x04, 0x04]);
+/** "Tell me when you get here": GS r 1 after the ticket; its answer means the printer has worked through the ticket. */
+const ASK_DONE = Buffer.from([0x1d, 0x72, 0x01]);
+const notReady = (offline, paper) => (offline & 0x04 ? "the printer's cover is open" : offline & 0x20 || (paper & 0x60) === 0x60 ? "the printer is out of paper" : null);
+
+/**
+ * Write bytes to a printer's raw port. With `handshake`, a ticket is printed only when the printer says so: the printer is first asked
+ * whether it is ready, then sent the ticket and a status request it answers once it has worked through the ticket. Resolves
+ * { acknowledged: true } on that answer, { acknowledged: false } when the printer took the ticket but never confirmed.
+ */
+export const sendRaw = (host, port, bytes, opts = {}) =>
   new Promise((resolve, reject) => {
     let connected = false;
-    const fail = (e) => reject(connected ? new AmbiguousDelivery(e.message) : e);
+    let settled = false;
+    const ok = (v) => { if (!settled) { settled = true; resolve(v); } };
+    const fail = (e) => { if (!settled) { settled = true; reject(e instanceof PrinterNotReady ? e : connected ? new AmbiguousDelivery(e.message) : e); } };
     const sock = createConnection({ host, port, timeout: 5000 });
     sock.once("timeout", () => sock.destroy(new Error(`timed out talking to ${host}:${port}`)));
     sock.once("error", fail);
+    if (!opts.handshake) {
+      sock.once("connect", () => { connected = true; sock.end(Buffer.from(bytes)); });
+      sock.once("close", (hadError) => !hadError && ok());
+      return;
+    }
+    const got = [];
+    let phase = "ready";
+    let timer;
+    const print = (talks) => {
+      phase = "printing";
+      connected = true; // from here the printer may have the ticket
+      got.length = 0;
+      if (!talks) { sock.end(Buffer.from(bytes)); return; } // a printer that answers nothing cannot confirm anything
+      sock.write(Buffer.concat([Buffer.from(bytes), ASK_DONE]));
+      timer = setTimeout(() => { sock.destroy(); ok({ acknowledged: false }); }, opts.ackMs ?? Math.min(60_000, 15_000 + Math.floor(bytes.length / 2000) * 1000));
+    };
     sock.once("connect", () => {
-      connected = true;
-      sock.end(Buffer.from(bytes));
+      sock.setTimeout(0);
+      sock.write(ASK_READY);
+      timer = setTimeout(() => print(false), 800);
     });
-    sock.once("close", (hadError) => !hadError && resolve());
+    sock.on("data", (d) => {
+      got.push(...d);
+      if (phase === "ready" && got.length >= 2) {
+        clearTimeout(timer);
+        const why = notReady(got[0], got[1]);
+        if (why) { sock.destroy(); fail(new PrinterNotReady(why)); return; }
+        print(true);
+      } else if (phase === "printing" && got.length >= 1) {
+        clearTimeout(timer);
+        sock.end();
+        ok({ acknowledged: true });
+      }
+    });
+    // Hung up before the ticket was sent: nothing printed, safe to try again. After it: the ticket went, unconfirmed.
+    sock.once("close", () => { clearTimeout(timer); if (phase === "ready") fail(new Error(`${host}:${port} closed the connection`)); else ok({ acknowledged: false }); });
   });
 
 /** A short receipt that proves the printer, the network and the hub all work: initialise, text, feed, cut. */
@@ -53,8 +105,9 @@ export const testPage = () =>
   ]);
 
 /** Tell the server how a job went. A lost report leaves the job leased; the server then parks it as unconfirmed. */
-async function report(baseUrl, token, jobId, outcome, error, ambiguous = false) {
-  const body = outcome === "failed" ? JSON.stringify({ error: error ?? "unknown error", ...(ambiguous ? { ambiguous: true } : {}) }) : undefined;
+async function report(baseUrl, token, jobId, outcome, error, ambiguous = false, extra = {}) {
+  const body = outcome === "failed" ? JSON.stringify({ error: error ?? "unknown error", ...(ambiguous ? { ambiguous: true } : {}), ...(extra.needsPerson ? { needsPerson: true } : {}) })
+    : extra.acknowledged !== undefined ? JSON.stringify({ acknowledged: extra.acknowledged }) : undefined;
   const headers = { "x-device-token": token, ...(body ? { "content-type": "application/json" } : {}) };
   let last = "";
   for (let attempt = 1; attempt <= 4; attempt++) {
@@ -84,14 +137,15 @@ async function deliver(baseUrl, token, jobs, send) {
       continue;
     }
     try {
-      await send(job.printer.host, job.printer.port, Buffer.from(job.payloadBase64, "base64"));
-      await report(baseUrl, token, job.id, "done");
+      const r = await send(job.printer.host, job.printer.port, Buffer.from(job.payloadBase64, "base64"), { handshake: job.handshake === true });
+      const ack = r && job.handshake ? r.acknowledged : undefined;
+      await report(baseUrl, token, job.id, "done", undefined, false, ack === undefined ? {} : { acknowledged: ack });
       delivered++;
-      log(`printed ${job.docType} on ${job.printer.name}`);
+      log(ack === false ? `!! ${job.docType} sent to ${job.printer.name}, but the printer did not confirm it. The till is asking the cashier.` : `printed ${job.docType} on ${job.printer.name}${ack ? " (confirmed by the printer)" : ""}`);
     } catch (err) {
       broken = true;
       const msg = err instanceof Error ? err.message : String(err);
-      await report(baseUrl, token, job.id, "failed", msg, err instanceof AmbiguousDelivery);
+      await report(baseUrl, token, job.id, "failed", msg, err instanceof AmbiguousDelivery, { needsPerson: err instanceof PrinterNotReady });
       failed++;
       log(`!! ${job.docType} for ${job.printer.name} (${job.printer.host}) failed: ${msg}`);
     }
@@ -109,6 +163,113 @@ export async function runOnce({ baseUrl, token, send = sendRaw }) {
   for (const j of jobs) byPrinter.set(j.printer.id, [...(byPrinter.get(j.printer.id) ?? []), j]);
   const results = await Promise.all([...byPrinter.values()].map((group) => deliver(baseUrl, token, group, send)));
   return results.reduce((a, r) => ({ delivered: a.delivered + r.delivered, failed: a.failed + r.failed }), { delivered: 0, failed: 0 });
+}
+
+
+// ---- the relay: orders between the shop's own devices when the internet is down ---------------------------------------------
+export const RELAY_PORT = 8791;
+/** Orders older than this are dropped from the relay: by then every device has long since reached the shop's server. */
+const RELAY_KEEP_MS = 48 * 3600 * 1000;
+const CORS = { "access-control-allow-origin": "*", "access-control-allow-headers": "content-type, x-relay-key", "access-control-allow-methods": "GET, POST, OPTIONS", "access-control-allow-private-network": "true", "access-control-max-age": "600" };
+
+/**
+ * Start the relay. `key` is the outlet's relay key (from the shop's server); a call without it is refused. `file` keeps what was handed
+ * in. Returns the server, its port and close().
+ *   GET  /relay/hello            is it there (no key needed; says nothing about the shop)
+ *   POST /relay/push  {events}   hand in order events; each is kept once (by its id)
+ *   GET  /relay/pull?after=N     events handed in after number N, by any device
+ *   POST /relay/print {host, port, payloadBase64, handshake}
+ *                                print a ticket a till made itself because the shop's server cannot be reached. Only to a printer on the
+ *                                shop's own network. Answers { ok, acknowledged } or { ok: false, error, ambiguous, needsPerson }.
+ */
+const PRINTER_HOST = /^(127\.0\.0\.1|localhost|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})$/;
+export async function startRelay({ port = RELAY_PORT, host = "0.0.0.0", key, file = null, name = "Hub", now = () => Date.now(), send = sendRaw }) {
+  if (!key) throw new Error("the relay needs the outlet's key");
+  /** @type {Array<{seq:number, at:number, event:any}>} */
+  let log = [];
+  const ids = new Set();
+  let seq = 0;
+  if (file && existsSync(file)) {
+    for (const line of readFileSync(file, "utf8").split("\n")) {
+      if (!line) continue;
+      try { const r = JSON.parse(line); if (r?.event?.id && !ids.has(r.event.id)) { ids.add(r.event.id); log.push(r); seq = Math.max(seq, r.seq); } } catch { /* a line cut short by a power loss */ }
+    }
+  }
+  const trim = () => {
+    const cut = now() - RELAY_KEEP_MS;
+    if (!log.length || log[0].at >= cut) return;
+    log = log.filter((r) => r.at >= cut);
+    ids.clear(); for (const r of log) ids.add(r.event.id);
+    if (file) writeFileSync(file, log.map((r) => JSON.stringify(r)).join("\n") + (log.length ? "\n" : ""), { mode: 0o600 });
+  };
+  trim();
+  const send_ = (res, status, body) => { res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...CORS }); res.end(JSON.stringify(body)); };
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://relay");
+    if (req.method === "OPTIONS") { res.writeHead(204, CORS); return res.end(); }
+    if (req.method === "GET" && url.pathname === "/relay/hello") return send_(res, 200, { ok: true, relay: "rezein", name, version: VERSION });
+    if (req.headers["x-relay-key"] !== key) return send_(res, 401, { error: "wrong_key" });
+    if (req.method === "GET" && url.pathname === "/relay/pull") {
+      const after = Number(url.searchParams.get("after")) || 0;
+      // A device that remembers a number this relay never reached (the relay's file was lost) starts again from the beginning.
+      const from = after > seq ? 0 : after;
+      return send_(res, 200, { events: log.filter((r) => r.seq > from).slice(0, 2000).map((r) => ({ seq: r.seq, event: r.event })), latestSeq: seq });
+    }
+    if (req.method === "POST" && url.pathname === "/relay/print") {
+      const chunks = []; let size = 0;
+      req.on("data", (c) => { size += c.length; if (size > 4_000_000) req.destroy(); else chunks.push(c); });
+      req.on("end", async () => {
+        let j;
+        try { j = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { return send_(res, 400, { error: "bad_json" }); }
+        const p = Number(j?.port);
+        if (typeof j?.host !== "string" || !PRINTER_HOST.test(j.host) || !Number.isInteger(p) || p < 1 || p > 65535 || typeof j.payloadBase64 !== "string") return send_(res, 400, { error: "a printer on the shop's own network, a port and the ticket are needed" });
+        try {
+          const r = await send(j.host, p, Buffer.from(j.payloadBase64, "base64"), { handshake: j.handshake === true });
+          send_(res, 200, { ok: true, ...(r && j.handshake === true ? { acknowledged: r.acknowledged } : {}) });
+        } catch (err) {
+          send_(res, 200, { ok: false, error: err instanceof Error ? err.message : String(err), ...(err instanceof AmbiguousDelivery ? { ambiguous: true } : {}), ...(err instanceof PrinterNotReady ? { needsPerson: true } : {}) });
+        }
+      });
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/relay/push") {
+      const chunks = []; let size = 0;
+      req.on("data", (c) => { size += c.length; if (size > 4_000_000) req.destroy(); else chunks.push(c); });
+      req.on("end", () => {
+        let events;
+        try { events = JSON.parse(Buffer.concat(chunks).toString("utf8")).events; } catch { return send_(res, 400, { error: "bad_json" }); }
+        if (!Array.isArray(events)) return send_(res, 400, { error: "events must be a list" });
+        trim();
+        let added = 0;
+        for (const e of events) {
+          if (!e || typeof e.id !== "string" || typeof e.orderId !== "string" || typeof e.type !== "string" || ids.has(e.id)) continue;
+          const r = { seq: ++seq, at: now(), event: e };
+          ids.add(e.id); log.push(r); added++;
+          if (file) appendFileSync(file, JSON.stringify(r) + "\n", { mode: 0o600 });
+        }
+        send_(res, 200, { added, latestSeq: seq });
+      });
+      return;
+    }
+    send_(res, 404, { error: "not_found" });
+  });
+  await new Promise((ok, bad) => { server.once("error", bad); server.listen(port, host, ok); });
+  return { server, port: server.address().port, close: () => new Promise((ok) => server.close(() => ok())) };
+}
+
+/** This device's address on the shop's network (the first private IPv4 address it has). */
+export function lanAddress() {
+  for (const list of Object.values(networkInterfaces())) for (const a of list ?? []) {
+    if (a.family === "IPv4" && !a.internal && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(a.address)) return a.address;
+  }
+  return null;
+}
+
+/** Tell the shop's server where the relay is; the answer is the outlet's key. */
+export async function announceRelay({ baseUrl, token, lanUrl }) {
+  const res = await fetch(`${baseUrl}/api/hub/relay`, { method: "POST", headers: { "content-type": "application/json", "x-device-token": token }, body: JSON.stringify({ lanUrl }) });
+  if (!res.ok) throw new Error(`the server answered ${res.status}`);
+  return (await res.json()).key;
 }
 
 const readConfig = () => (existsSync(CONFIG_FILE) ? JSON.parse(readFileSync(CONFIG_FILE, "utf8")) : null);
@@ -155,9 +316,27 @@ async function run() {
   process.on("uncaughtException", (e) => { console.error("crashed:", e); process.exit(1); }); // the restart script brings it back
   process.on("unhandledRejection", (e) => { console.error("crashed:", e); process.exit(1); });
   log(`Rezein ${VERSION} running as "${c.name}" for ${c.baseUrl}. Leave this open.`);
+  // The relay for the shop's own devices. Its key comes from the shop's server and is kept, so the relay also starts with no internet.
+  let relay = null;
+  let announced = 0;
+  const relayUp = async () => {
+    const ip = lanAddress();
+    if (ip && Date.now() - announced > 60_000) {
+      try {
+        const key = await announceRelay({ baseUrl: c.baseUrl, token: c.token, lanUrl: `http://${ip}:${RELAY_PORT}` });
+        announced = Date.now();
+        if (key !== c.relayKey) { c.relayKey = key; writeFileSync(CONFIG_FILE, JSON.stringify(c, null, 2), { mode: 0o600 }); if (relay) { await relay.close(); relay = null; } }
+      } catch { /* no internet: the key kept from last time is used */ }
+    }
+    if (!relay && c.relayKey) {
+      try { relay = await startRelay({ key: c.relayKey, file: `${CONFIG_FILE}.relay`, name: c.name }); log(`relay for the shop's devices on port ${relay.port}`); }
+      catch (e) { log(`!! the relay could not start: ${e.message}`); }
+    }
+  };
   let online = null;
   let wait = 0;
   for (;;) {
+    await relayUp();
     try {
       const r = await runOnce({ baseUrl: c.baseUrl, token: c.token });
       if (online !== true) log("connected to the shop");

@@ -2,6 +2,8 @@ import { isTraining } from "./training";
 import type { BusinessConfig, Catalog } from "@pos/core";
 import { deviceHeader, getDeviceState, markDeviceRejected, needsEnrollment, refreshDeviceMode } from "./device";
 import { getMeta, ingestRemote, markSynced, setMeta, unsynced } from "./db";
+import { learnRelay, relayPass } from "./relay";
+import { learnLocalPrinting, marksDelivered, offlinePrintPass, printedMarks } from "./offlinePrint";
 
 // ---- connection state (shared with the UI) -------------------------------------------------
 
@@ -11,8 +13,11 @@ export interface SyncStatus {
   syncing: boolean;
   lastSyncAt: number | null;
   error: string | null;
+  /** The shop's hub answered last time: orders pass between the shop's own devices even with the server out of reach (relay.ts). */
+  local: boolean;
+  lastLocalAt: number | null;
 }
-let status: SyncStatus = { online: navigator.onLine, reachable: false, syncing: false, lastSyncAt: null, error: null };
+let status: SyncStatus = { online: navigator.onLine, reachable: false, syncing: false, lastSyncAt: null, error: null, local: false, lastLocalAt: null };
 const listeners = new Set<() => void>();
 const set = (patch: Partial<SyncStatus>) => {
   status = { ...status, ...patch };
@@ -71,15 +76,18 @@ export async function syncNow(): Promise<void> {
   set({ syncing: true });
   try {
     const pending = await unsynced();
-    if (pending.length) {
+    // What this till printed by itself while the server was out of reach goes with the orders, so the server prints nothing twice.
+    const printed = printedMarks();
+    if (pending.length || printed.length) {
       const res = await fetch("/api/sync/push", {
         method: "POST",
         headers: { "content-type": "application/json", ...deviceHeader() },
-        body: JSON.stringify({ events: pending }),
+        body: JSON.stringify({ events: pending, ...(printed.length ? { printed } : {}) }),
       });
       if (res.status === 401) return markDeviceRejected();
       if (!res.ok) throw new Error(`push failed (${res.status})`);
       await markSynced(pending.map((e) => e.id));
+      if (printed.length) marksDelivered(printed);
     }
     const after = (await getMeta<number>("lastServerSeq")) ?? 0;
     const res = await fetch(`/api/sync/pull?after=${after}`, { headers: deviceHeader() });
@@ -91,9 +99,13 @@ export async function syncNow(): Promise<void> {
     // A sync that worked is the proof that we are online, whatever the browser's own flag (navigator.onLine) says: on some computers
     // and networks that flag stays false while everything works.
     set({ online: true, reachable: true, lastSyncAt: Date.now(), error: null });
+    void learnRelay();
+    void learnLocalPrinting();
   } catch (err) {
     set({ reachable: false, error: err instanceof Error ? err.message : String(err) });
   } finally {
+    // With or without the server, orders also pass through the shop's hub, so the shop's own devices see each other's orders either way.
+    try { const ok = await relayPass(status.reachable); if (ok) { set({ local: true, lastLocalAt: Date.now() }); if (!status.reachable) void offlinePrintPass(); } else if (status.local && Date.now() - (status.lastLocalAt ?? 0) > 20_000) set({ local: false }); } catch { /* the relay is optional */ }
     running = false;
     set({ syncing: false });
     if (again) {

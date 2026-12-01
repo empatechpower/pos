@@ -28,6 +28,7 @@ import type { ImapFactory } from "./imapMailbox.js";
 import { registerDiscountPolicy } from "./discountPolicy.js";
 import { registerOrderTrail } from "./orderTrail.js";
 import { Kds, registerKds } from "./kds.js";
+import { registerHubRelay } from "./hubRelay.js";
 import { loadTill } from "./tillSettings.js";
 import { refundYeahpay, sendMail, type Integrations } from "./integrations.js";
 import { registerTelegram } from "./telegram.js";
@@ -69,6 +70,12 @@ interface Deps {
   imapFactory?: ImapFactory;
   /** How often the mailbox is looked at while a QR is live (ms). Tests make it short. */
   alertWatchMs?: number;
+  /**
+   * This merchant's own fallback settings (GST number, address, tables, PayNow simulator...). The first merchant of a server takes
+   * them from the server's environment, as it always has; any other merchant gets none, so one merchant's details can never show on
+   * another's receipts or pages (see tenants.ts).
+   */
+  env?: NodeJS.ProcessEnv;
 }
 
 const bearer = (req: FastifyRequest) => req.headers.authorization?.replace(/^Bearer\s+/i, "");
@@ -77,7 +84,7 @@ const deviceToken = (req: FastifyRequest) => {
   return Array.isArray(h) ? h[0] : h;
 };
 
-export async function buildApp({ config, store, db, catalog, catalogAdmin, print, logger = true, trustProxy = false, integrations, now, alertMailbox, alertWatchMs, imapFactory }: Deps) {
+export async function buildApp({ config, store, db, catalog, catalogAdmin, print, logger = true, trustProxy = false, integrations, now, alertMailbox, alertWatchMs, imapFactory, env = process.env }: Deps) {
   const app = Fastify({ logger, trustProxy });
   // Logo uploads arrive as raw image bytes.
   app.addContentTypeParser(["image/png", "image/jpeg", "image/webp"], { parseAs: "buffer", bodyLimit: 300 * 1024 + 1 }, (_req, body, done) => done(null, body));
@@ -185,13 +192,13 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     const ctx: PrintContext = { merchantName: config.name, outletName: config.outletName, now: Date.now() };
     // The outlet's own registration numbers come first (set in the back office); GST_REG_NO and BUSINESS_UEN on the server are the fallback.
     const profile = db && outletId ? (await listOutlets(db, merchantId).catch(() => [])).find((o) => o.id === outletId) : undefined;
-    const gst = profile?.gstRegNo ?? process.env.GST_REG_NO?.trim();
+    const gst = profile?.gstRegNo ?? env.GST_REG_NO?.trim();
     if (gst) ctx.gstRegNo = gst;
-    const uen = profile?.uen ?? process.env.BUSINESS_UEN?.trim();
+    const uen = profile?.uen ?? env.BUSINESS_UEN?.trim();
     if (uen) ctx.uen = uen;
     // The outlet's own customer service line and closing lines come first; CUSTOMER_SERVICE on the server is the fallback.
     // With no line of its own, the outlet's phone number is the customer service line (as the reference receipt does).
-    const service = profile?.customerService ?? process.env.CUSTOMER_SERVICE?.trim() ?? profile?.phone ?? undefined;
+    const service = profile?.customerService ?? env.CUSTOMER_SERVICE?.trim() ?? profile?.phone ?? undefined;
     if (service) ctx.customerService = service;
     // What each item is, for the line under its name: its category.
     try { ctx.categoryOf = Object.fromEntries((await catalog.load()).products.map((p) => [p.id, p.category])); } catch { /* the receipt prints without it */ }
@@ -200,7 +207,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     if (!db) return ctx;
     try {
       const outlet = outletId ? (await listOutlets(db, merchantId)).find((o) => o.id === outletId) : undefined;
-      const address = outlet?.address ?? process.env.OUTLET_ADDRESS?.trim();
+      const address = outlet?.address ?? env.OUTLET_ADDRESS?.trim();
       if (address) ctx.address = address;
       const sid = [...order.payments].reverse().find((p) => p.shiftId)?.shiftId;
       if (sid) { const r = await db.query("SELECT staff_name FROM shifts WHERE id=$1", [sid]); if (r.rows[0]?.staff_name) ctx.cashier = String(r.rows[0].staff_name).split(" ")[0]!; }
@@ -333,13 +340,19 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   }
 
   /** Devices push events they created (possibly hours ago, while offline). */
-  app.post<{ Body: { events: OrderEvent[] } }>("/api/sync/push", { preHandler: needsDevice }, async (req, reply) => {
+  app.post<{ Body: { events: OrderEvent[]; printed?: Array<{ orderId: string; docType: string; lineId?: string; printerId?: string }> } }>("/api/sync/push", { preHandler: needsDevice }, async (req, reply) => {
     const events = req.body?.events;
     if (!Array.isArray(events)) return reply.code(400).send({ error: "events[] required" });
     for (const e of events) {
       if (!e?.id || !e.orderId || !e.deviceId || !e.type) return reply.code(400).send({ error: "malformed event" });
       // A device may only speak for itself: it cannot plant events that claim to come from another.
       if (req.device && e.deviceId !== req.device.id) return reply.code(403).send({ error: "device_mismatch" });
+    }
+    // What the till printed by itself while the server was out of reach is remembered first, so taking in its orders prints nothing twice.
+    const printed = Array.isArray(req.body?.printed) ? req.body.printed : [];
+    if (printed.length && print) {
+      const n = await print.notePrintedLocally(printed);
+      if (db) await audit(db, merchantId, null, "print.printed_offline", { device: req.device?.name ?? null, tickets: printed.length, noted: n });
     }
     const added = await ingest(events, req.device?.outletId);
     return { accepted: events.length, stored: added.length, latestSeq: await store.latestSeq(req.device?.outletId) };
@@ -1061,6 +1074,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   registerMailboxes(app, { db, merchantId, needs, imapFactory, now });
   registerDiscountPolicy(app, { db, merchantId, needs });
   registerOrderTrail(app, { db, merchantId, store, needs, kds });
+  if (db) registerHubRelay(app, { db, merchantId, needsDevice });
   if (kds) {
     registerKds(app, {
       kds, needs, needsDevice,
@@ -1074,7 +1088,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       app.addHook("onClose", async () => clearInterval(timer));
     }
   }
-  registerShop(app, { db, config, configFor, store, catalog, catalogAdmin, brand: new BrandStore(db, merchantId), ingest, members, needs, integrations, now, tabs, alertMailbox, alertWatchMs, imapFactory });
+  registerShop(app, { env, db, config, configFor, store, catalog, catalogAdmin, brand: new BrandStore(db, merchantId), ingest, members, needs, integrations, now, tabs, alertMailbox, alertWatchMs, imapFactory });
 
   // ---- the Telegram bot for managing prices ---------------------------------------------------
 
@@ -1438,6 +1452,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
         cutMode: (b.cutMode ?? "grouped") as Printer["cutMode"],
         showQueue: b.showQueue === true,
         backupPrinterId: typeof b.backupPrinterId === "string" && b.backupPrinterId ? b.backupPrinterId : null,
+        handshake: (b as { handshake?: unknown }).handshake !== false,
       };
       const problems = validatePrinter(p);
       // The backup takes the same bytes, so it has to be a real, different kitchen printer at this outlet with the same width and mode.
@@ -1485,6 +1500,35 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       const ok = await queue.retryFailed(req.params.id);
       if (ok) await audit(db, merchantId, req.staff!.id, "print.retry", { jobId: req.params.id });
       return ok ? { ok: true } : reply.code(404).send({ error: "not_a_failed_job" });
+    });
+
+    // What a till needs to print by itself, through the shop's hub, when this server cannot be reached: its outlet's printers and what
+    // goes on a ticket. Asked for while online and kept on the device.
+    app.get("/api/print/local", { preHandler: needs("wallet.spend") }, async (req) => {
+      const outletId = req.device?.outletId;
+      const blank = { orderId: "", lines: [], payments: [] } as unknown as OrderState;
+      const { now: _now, cashier: _c, memberLast4: _m, ...ctx } = await printCtxFor(blank, outletId);
+      return {
+        outletId: outletId ?? null,
+        printers: (await queue.listPrinters()).filter((p) => p.active && (!outletId || p.outletId === outletId)).map((p) => ({
+          id: p.id, name: p.name, language: p.language, roles: p.roles, categories: p.categories, widthChars: p.widthChars, drawer: p.drawer, raster: p.raster,
+          labelWidthMm: p.labelWidthMm, labelHeightMm: p.labelHeightMm, dpi: p.dpi, host: p.connection.host, port: p.connection.port, cutMode: p.cutMode, showQueue: p.showQueue, handshake: p.handshake,
+        })),
+        ctx,
+      };
+    });
+
+    // The till's alert inbox: tickets that stopped and wait for the cashier's decision, at this till's outlet. They stay until cleared.
+    app.get("/api/print/inbox", { preHandler: needs("wallet.spend") }, async (req) => ({ alerts: await queue.inbox(req.device?.outletId ?? null) }));
+    app.post<{ Params: { id: string; action: string }; Body: { printerId?: string; minutes?: number } | undefined }>("/api/print/inbox/:id/:action", { preHandler: needs("wallet.spend") }, async (req, reply) => {
+      const action = req.params.action;
+      if (action !== "retry" && action !== "ignore" && action !== "send" && action !== "clear") return reply.code(404).send({ error: "unknown_action" });
+      const r = await queue.decide(req.params.id, action, req.staff!.name, { printerId: req.body?.printerId, minutes: req.body?.minutes });
+      if (!r) return reply.code(404).send({ error: "not_open_or_no_such_printer" });
+      await audit(db, merchantId, req.staff!.id, `print.decision_${action}`, { alert: req.params.id, jobId: r.jobId, printer: r.printerName, what: r.detail, ...(r.toName ? { to: r.toName } : {}), ...(r.minutes ? { minutes: r.minutes } : {}) });
+      // Managers hear how it ended when the ticket went somewhere else or was closed without printing.
+      if (action === "send" || action === "clear") { try { await queue.onAlert?.(`${req.staff!.name} ${action === "send" ? `sent it to ${r.toName}` : "cleared it without printing"}: ${r.detail}`, { kind: "decision", outletId: req.device?.outletId ?? "", printerName: r.printerName }); } catch { /* it is in the audit log */ } }
+      return { ok: true, ...(r.toName ? { to: r.toName } : {}), ...(r.minutes ? { minutes: r.minutes } : {}) };
     });
 
     /** The print state of some orders, for the badge on each order card. Any staff member may look. */
@@ -1549,6 +1593,8 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
           docType: j.docType,
           attempt: j.attempts,
           printer: { id: j.printer.id, name: j.printer.name, host: j.printer.connection.host, port: j.printer.connection.port },
+          // Wait for the printer itself to confirm the ticket (ESC/POS printers that answer status requests; not label printers).
+          handshake: j.printer.handshake && j.printer.language === "escpos" && j.docType !== "label",
           payloadBase64: j.payload.toString("base64"),
         })),
       };
@@ -1567,15 +1613,17 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       await ingest([{ id: newId(), orderId, deviceId: "shop", ts: Date.now(), seq, type: "StageSet", stage: "ready" } as OrderEvent]);
     }
 
-    app.post<{ Params: { id: string } }>("/api/print/jobs/:id/done", agent, async (req, reply) => {
-      if (!(await queue.markDone(req.params.id))) return reply.code(404).send({ error: "not_leased" });
+    app.post<{ Params: { id: string }; Body: { acknowledged?: boolean } | undefined }>("/api/print/jobs/:id/done", agent, async (req, reply) => {
+      const ack = typeof req.body?.acknowledged === "boolean" ? req.body.acknowledged : undefined;
+      if (!(await queue.markDone(req.params.id, ack))) return reply.code(404).send({ error: "not_leased" });
+      if (ack === false) return { ok: true, unconfirmed: true };
       const info = await queue.jobInfo(req.params.id);
       if (info?.docType === "kitchen" && info.orderId) await readyWhenPrinted(info.orderId).catch((e) => console.error("[print] could not mark the order ready:", e instanceof Error ? e.message : e));
       return { ok: true };
     });
 
-    app.post<{ Params: { id: string }; Body: { error?: string; ambiguous?: boolean } }>("/api/print/jobs/:id/failed", agent, async (req, reply) => {
-      const r = await queue.markFailed(req.params.id, req.body?.error ?? "unknown error", req.body?.ambiguous === true);
+    app.post<{ Params: { id: string }; Body: { error?: string; ambiguous?: boolean; needsPerson?: boolean } }>("/api/print/jobs/:id/failed", agent, async (req, reply) => {
+      const r = await queue.markFailed(req.params.id, req.body?.error ?? "unknown error", req.body?.ambiguous === true, req.body?.needsPerson === true);
       return r === "unknown" ? reply.code(404).send({ error: "not_leased" }) : { result: r };
     });
   }

@@ -3,7 +3,8 @@
 ALTER TABLE printers ADD COLUMN IF NOT EXISTS backup_printer_id text;
 ALTER TABLE print_jobs ADD COLUMN IF NOT EXISTS rerouted_to text;
 ALTER TABLE print_jobs DROP CONSTRAINT IF EXISTS print_jobs_status_check;
-ALTER TABLE print_jobs ADD CONSTRAINT print_jobs_status_check CHECK (status IN ('queued','leased','done','failed','unconfirmed','rerouted'));
+ALTER TABLE print_jobs ADD CONSTRAINT print_jobs_status_check CHECK (status IN ('queued','leased','done','failed','unconfirmed','rerouted','dismissed'));
+-- (Every migration runs again at each start, so this lists every status ever added later too: a narrower list here would refuse to start once such a row exists.)
 
 -- What staff and HQ need to know about printing. One row per event; the Printers screen lists the open ones, and each is also sent to linked staff.
 CREATE TABLE IF NOT EXISTS print_alerts (

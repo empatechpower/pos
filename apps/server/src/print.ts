@@ -1,5 +1,5 @@
 import {
-  encodeEpl, encodeEscPos, encodeEscPosRaster, encodeZpl, isFullyPaid, itemLabel, kitchenCuts, kitchenTicket, noteSlip, receipt, splitComboLine, visibleToKitchen, withDrawer,
+  encodeEpl, encodeEscPos, encodeEscPosRaster, encodeZpl, kitchenCuts, kitchenTicket, planOrderPrints, receipt, splitComboLine, visibleToKitchen,
   type BusinessConfig, type Catalog, type CutMode, type Doc, type Label, type OrderLine, type OrderState, type PrintContext, type PrinterLanguage,
   lineFired,
 } from "@pos/core";
@@ -32,15 +32,21 @@ export interface Printer {
   cutMode: CutMode;
   /** Print the queue number on this printer's tickets and receipts. */
   showQueue: boolean;
-  /** A kitchen printer's backup: if tickets cannot be delivered here after a few quick tries, they go there. */
+  /** The printer the cashier is offered first when this one cannot print. Nothing moves there by itself. */
   backupPrinterId: string | null;
+  /** The printer answers status requests, so each ticket is confirmed by the printer itself. Off for an old printer that cannot. */
+  handshake: boolean;
 }
 
-export const MAX_ATTEMPTS = 5;
-/** Delivery tries before a kitchen ticket is sent to the printer's backup. The delays are 5 s then 15 s, so this is within about 30 seconds. */
+/** Kept for older callers: the tries made by itself before a person is asked. */
+export const MAX_ATTEMPTS = 3;
+/**
+ * Delivery tries, by itself, before the cashier is asked. The delays are 5 s then 15 s, so a printer that only blinked is reached again
+ * within about 30 seconds and nobody is interrupted. After that nothing more happens until a person decides.
+ */
 export const REROUTE_AFTER_ATTEMPTS = 3;
-/** This many reroutes from one printer in a day, and staff are asked to make the backup its permanent route. */
-export const REPEATED_REROUTES = 3;
+/** "Ignore for a short while" lasts this long unless the cashier says otherwise. */
+export const IGNORE_MINUTES = 5;
 export const LEASE_SECONDS = 60;
 /** Wait before retrying a failed delivery: 5 s, 15 s, 45 s, 2 min. */
 export const backoffSeconds = (attempt: number) => Math.min(120, 5 * 3 ** Math.max(0, attempt - 1));
@@ -52,6 +58,7 @@ const toPrinter = (r: Record<string, any>): Printer => ({
   cutMode: r.cut_mode === "unit" || r.cut_mode === "category" ? r.cut_mode : "grouped",
   showQueue: r.show_queue === true,
   backupPrinterId: (r.backup_printer_id as string | null) ?? null,
+  handshake: r.handshake !== false,
 });
 
 /** Receipt and kitchen printers speak ESC/POS; label printers speak ZPL or EPL. Checked before saving. */
@@ -153,12 +160,12 @@ export class PrintStore {
 
   async savePrinter(p: Printer): Promise<void> {
     await this.db.query(
-      `INSERT INTO printers (merchant_id,id,name,outlet_id,language,roles,categories,width_chars,drawer,raster,label_width_mm,label_height_mm,dpi,connection,agent_device_id,active,cut_mode,show_queue,backup_printer_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+      `INSERT INTO printers (merchant_id,id,name,outlet_id,language,roles,categories,width_chars,drawer,raster,label_width_mm,label_height_mm,dpi,connection,agent_device_id,active,cut_mode,show_queue,backup_printer_id,handshake)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
        ON CONFLICT (merchant_id,id) DO UPDATE SET name=EXCLUDED.name, outlet_id=EXCLUDED.outlet_id, language=EXCLUDED.language, roles=EXCLUDED.roles,
          categories=EXCLUDED.categories, width_chars=EXCLUDED.width_chars, drawer=EXCLUDED.drawer, raster=EXCLUDED.raster, label_width_mm=EXCLUDED.label_width_mm,
-         label_height_mm=EXCLUDED.label_height_mm, dpi=EXCLUDED.dpi, connection=EXCLUDED.connection, agent_device_id=EXCLUDED.agent_device_id, active=EXCLUDED.active, cut_mode=EXCLUDED.cut_mode, show_queue=EXCLUDED.show_queue, backup_printer_id=EXCLUDED.backup_printer_id`,
-      [this.merchantId, p.id, p.name, p.outletId, p.language, p.roles, p.categories, p.widthChars, p.drawer, !!p.raster, p.labelWidthMm, p.labelHeightMm, p.dpi, JSON.stringify(p.connection), p.agentDeviceId, p.active, p.cutMode ?? "grouped", p.showQueue === true, p.backupPrinterId ?? null],
+         label_height_mm=EXCLUDED.label_height_mm, dpi=EXCLUDED.dpi, connection=EXCLUDED.connection, agent_device_id=EXCLUDED.agent_device_id, active=EXCLUDED.active, cut_mode=EXCLUDED.cut_mode, show_queue=EXCLUDED.show_queue, backup_printer_id=EXCLUDED.backup_printer_id, handshake=EXCLUDED.handshake`,
+      [this.merchantId, p.id, p.name, p.outletId, p.language, p.roles, p.categories, p.widthChars, p.drawer, !!p.raster, p.labelWidthMm, p.labelHeightMm, p.dpi, JSON.stringify(p.connection), p.agentDeviceId, p.active, p.cutMode ?? "grouped", p.showQueue === true, p.backupPrinterId ?? null, p.handshake !== false],
     );
   }
 
@@ -190,66 +197,20 @@ export class PrintStore {
       await client.query("BEGIN");
       // One order at a time, so two events for it arriving together cannot print its lines twice.
       await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`print/${this.merchantId}/${order.orderId}`]);
-
-      // A round on a Tab has no receipt of its own: the Tab's payments carry it.
-      if (!order.onTab && isFullyPaid(order, ctx.config)) {
-        const cash = order.payments.some((x) => x.confirmed && x.method === "cash");
-        for (const p of printers.filter((x) => x.roles.includes("receipt"))) {
-          const doc = receipt(order, ctx.config, ctx.print, { showQueue: p.showQueue, printModifiers: ctx.printModifiers });
-          if (await this.insertJob(client, p, "receipt", order.orderId, `receipt:${order.orderId}:${p.id}`, enc(p, cash ? withDrawer(doc) : doc), title(order))) made++;
-        }
+      const sentRows = (await client.query("SELECT line_id, doc_type FROM printed_lines WHERE merchant_id=$1 AND order_id=$2 AND doc_type IN ('kitchen','label')", [this.merchantId, order.orderId])).rows;
+      const sentOf = (t: string) => new Set(sentRows.filter((r) => r.doc_type === t).map((r) => r.line_id as string));
+      // What to print is decided by the shared planner (packages/core print/plan.ts), the same one a till uses when it prints by itself offline.
+      const plan = planOrderPrints(order, printers, {
+        config: ctx.config, print: ctx.print, categoryOf: (id) => category.get(id) ?? "", printModifiers: ctx.printModifiers,
+        sent: { kitchen: sentOf("kitchen"), label: sentOf("label") }, hash: shortHash,
+      });
+      const byId = new Map(printers.map((p) => [p.id, p]));
+      for (const j of plan.jobs) {
+        const p = byId.get(j.printerId)!;
+        const payload = j.labels ? Buffer.concat(j.labels.map((l) => encLabel(p, l))) : enc(p, j.doc!);
+        if (await this.insertJob(client, p, j.docType, order.orderId, j.key, payload, title(order))) made++;
       }
-
-      if (visibleToKitchen(order, ctx.config) && order.stage !== "completed" && order.stage !== "cancelled") {
-        for (const docType of ["kitchen", "label"] as const) {
-          const targets = printers.filter((x) => x.roles.includes(docType));
-          if (!targets.length) continue;
-          const sent = new Set((await client.query("SELECT line_id FROM printed_lines WHERE merchant_id=$1 AND order_id=$2 AND doc_type=$3", [this.merchantId, order.orderId, docType])).rows.map((r) => r.line_id as string));
-          // A combo prints as its parts, each to the printer for that kind of item; "sent" is tracked on the combo's own line id.
-          // Lines moved over from a merged table were already sent; a course not yet fired waits.
-          const fresh = order.lines.filter((l) => l.qty > 0 && !sent.has(l.lineId) && !l.carried && lineFired(order, l)).flatMap(splitComboLine);
-          // The order's note rides on every kitchen ticket. If it changes after the order went out, the kitchen gets a small "note updated" slip once.
-          const hadNote = [...sent].some((x) => x.startsWith("note:"));
-          const noteMark = docType !== "kitchen" ? null : order.note ? `note:${createHash("sha1").update(order.note).digest("hex").slice(0, 10)}` : hadNote ? "note:cleared" : null;
-          if (!fresh.length) {
-            if (noteMark && !sent.has(noteMark) && order.lines.some((l) => sent.has(l.lineId))) {
-              for (const t of targets) if (await this.insertJob(client, t, "kitchen", order.orderId, `kitchen:${order.orderId}:${t.id}:${noteMark}`, enc(t, noteSlip(order, ctx.print, { showQueue: t.showQueue })), title(order))) made++;
-              await client.query("INSERT INTO printed_lines (merchant_id,order_id,line_id,doc_type) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING", [this.merchantId, order.orderId, noteMark, docType]);
-            }
-            continue;
-          }
-          const claimed = new Set<string>();
-          const specific = targets.filter((t) => t.categories.length);
-          const share = (t: Printer): OrderLine[] =>
-            t.categories.length
-              ? fresh.filter((l) => t.categories.includes(category.get(l.productId) ?? ""))
-              : fresh.filter((l) => !specific.some((s) => s.categories.includes(category.get(l.productId) ?? "")));
-          for (const t of targets) {
-            const lines = share(t);
-            if (!lines.length) continue;
-            const key = `${docType}:${order.orderId}:${t.id}:${createHash("sha1").update(lines.map((l) => l.lineId).sort().join(",")).digest("hex").slice(0, 12)}`;
-            if (docType === "kitchen") {
-              // One job (one cut) for each cut the printer's setting asks for, in order.
-              const cuts = kitchenCuts(lines, t.cutMode, (id) => category.get(id) ?? "");
-              for (let n = 0; n < cuts.length; n++) {
-                const cut = cuts[n]!;
-                const cutKey = `${docType}:${order.orderId}:${t.id}:${createHash("sha1").update(cut.lineIds.slice().sort().join(",") + "#" + n).digest("hex").slice(0, 12)}`;
-                if (await this.insertJob(client, t, "kitchen", order.orderId, cutKey, enc(t, kitchenTicket(order, ctx.print, { lines: cut.lines, addOn: sent.size > 0, showQueue: t.showQueue })), title(order))) made++;
-              }
-            } else {
-              // one label per unit, in a single job so a roll never gets half an order
-              const labels = lines.flatMap((l) => Array.from({ length: l.qty }, () => itemLabel(order, l, ctx.print, { widthMm: t.labelWidthMm ?? 50, heightMm: t.labelHeightMm ?? 30 })));
-              const payload = Buffer.concat(labels.map((l) => encLabel(t, l)));
-              if (await this.insertJob(client, t, "label", order.orderId, key, payload, title(order))) made++;
-            }
-            for (const l of lines) claimed.add(l.lineId);
-          }
-          for (const id of claimed) {
-            await client.query("INSERT INTO printed_lines (merchant_id,order_id,line_id,doc_type) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING", [this.merchantId, order.orderId, id.split("#")[0], docType]);
-          }
-          if (noteMark && claimed.size) await client.query("INSERT INTO printed_lines (merchant_id,order_id,line_id,doc_type) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING", [this.merchantId, order.orderId, noteMark, docType]);
-        }
-      }
+      for (const m of plan.marks) await client.query("INSERT INTO printed_lines (merchant_id,order_id,line_id,doc_type) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING", [this.merchantId, order.orderId, m.lineId, m.docType]);
       await client.query("COMMIT");
     } catch (e) {
       await client.query("ROLLBACK").catch(() => {});
@@ -258,6 +219,29 @@ export class PrintStore {
       client.release();
     }
     return made;
+  }
+
+  /**
+   * A till printed these itself, through the shop's hub, while the server could not be reached. They are remembered as printed before the
+   * order's events are taken in, so nothing here is printed a second time. A receipt is kept as a finished job, so the order shows as printed.
+   */
+  async notePrintedLocally(marks: ReadonlyArray<{ orderId: string; docType: string; lineId?: string; printerId?: string }>): Promise<number> {
+    const printers = new Map((await this.listPrinters()).map((p) => [p.id, p]));
+    let n = 0;
+    for (const m of marks.slice(0, 2000)) {
+      if (typeof m?.orderId !== "string" || !m.orderId) continue;
+      if ((m.docType === "kitchen" || m.docType === "label") && typeof m.lineId === "string" && m.lineId) {
+        n += (await this.db.query("INSERT INTO printed_lines (merchant_id,order_id,line_id,doc_type) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING", [this.merchantId, m.orderId, m.lineId.slice(0, 120), m.docType])).rowCount ?? 0;
+      } else if (m.docType === "receipt" && typeof m.printerId === "string" && printers.has(m.printerId)) {
+        const p = printers.get(m.printerId)!;
+        n += (await this.db.query(
+          `INSERT INTO print_jobs (merchant_id,outlet_id,printer_id,doc_type,order_id,dedupe_key,payload,title,status)
+           VALUES ($1,$2,$3,'receipt',$4,$5,$6,'Printed at the till (no internet)','done') ON CONFLICT (merchant_id, dedupe_key) DO NOTHING`,
+          [this.merchantId, p.outletId, p.id, m.orderId, `receipt:${m.orderId}:${p.id}`, Buffer.alloc(0)],
+        )).rowCount ?? 0;
+      }
+    }
+    return n;
   }
 
   /** Queue a ready-made document on every active receipt printer at an outlet (a tab payment's receipt). One job per printer per key, so it prints once. */
@@ -349,11 +333,12 @@ export class PrintStore {
    * person to reprint on purpose. It is never handed out again on its own.
    */
   async claim(agentDeviceId: string, limit = 10): Promise<Array<Job & { printer: Printer }>> {
-    await this.db.query(
+    const lost = await this.db.query(
       `UPDATE print_jobs SET status='unconfirmed', leased_until=NULL, last_error='print unconfirmed: the agent stopped responding, check the printer', updated_at=now()
-       WHERE merchant_id=$1 AND status='leased' AND leased_until < now()`,
+       WHERE merchant_id=$1 AND status='leased' AND leased_until < now() RETURNING id`,
       [this.merchantId],
     );
+    for (const x of lost.rows) await this.needDecision(x.id as string, "the hub stopped responding while it was printing");
     const r = await this.db.query(this.spaced ? CLAIM_SPACED : CLAIM_ALL, [this.merchantId, agentDeviceId, limit, LEASE_SECONDS]);
     const printers = new Map((await this.listPrinters()).map((p) => [p.id, p]));
     return r.rows
@@ -361,8 +346,25 @@ export class PrintStore {
       .map((row) => ({ ...toJob(row), printer: printers.get(row.printer_id)! }));
   }
 
-  async markDone(jobId: string): Promise<boolean> {
-    const r = await this.db.query("UPDATE print_jobs SET status='done', leased_until=NULL, last_error=NULL, updated_at=now() WHERE merchant_id=$1 AND id=$2 AND status='leased'", [this.merchantId, jobId]);
+  /**
+   * The agent delivered the job. `acknowledged` is the handshake: true when the printer itself confirmed the ticket, false when it
+   * took the bytes but never confirmed (the ticket is then "unconfirmed" and the cashier is asked). A hub from before handshakes
+   * says neither, and its word is taken as before.
+   */
+  async markDone(jobId: string, acknowledged?: boolean): Promise<boolean> {
+    if (acknowledged === false) {
+      const u = await this.db.query(
+        "UPDATE print_jobs SET status='unconfirmed', leased_until=NULL, last_error=$3, updated_at=now() WHERE merchant_id=$1 AND id=$2 AND status='leased' RETURNING id",
+        [this.merchantId, jobId, "print unconfirmed: the printer took the ticket but did not confirm it printed"],
+      );
+      if (u.rows[0]) await this.needDecision(jobId, "the printer took the ticket but did not confirm it printed");
+      return (u.rowCount ?? 0) > 0;
+    }
+    const r = await this.db.query(
+      "UPDATE print_jobs SET status='done', leased_until=NULL, last_error=NULL, updated_at=now(), acknowledged_at = CASE WHEN $3 THEN now() ELSE acknowledged_at END WHERE merchant_id=$1 AND id=$2 AND status='leased'",
+      [this.merchantId, jobId, acknowledged === true],
+    );
+    if ((r.rowCount ?? 0) > 0) await this.db.query("UPDATE print_alerts SET resolved_at=now(), resolution='printed' WHERE merchant_id=$1 AND job_id=$2 AND resolved_at IS NULL", [this.merchantId, jobId]);
     return (r.rowCount ?? 0) > 0;
   }
 
@@ -375,81 +377,126 @@ export class PrintStore {
   /** True when an order has kitchen tickets and every one of them has been delivered: none waiting, retrying, failed or unconfirmed. */
   async kitchenFullyPrinted(orderId: string): Promise<boolean> {
     const r = await this.db.query(
-      "SELECT count(*) FILTER (WHERE status='done')::int AS done, count(*) FILTER (WHERE status NOT IN ('done','rerouted'))::int AS open FROM print_jobs WHERE merchant_id=$1 AND order_id=$2 AND doc_type='kitchen'",
+      "SELECT count(*) FILTER (WHERE status='done')::int AS done, count(*) FILTER (WHERE status NOT IN ('done','rerouted','dismissed'))::int AS open FROM print_jobs WHERE merchant_id=$1 AND order_id=$2 AND doc_type='kitchen'",
       [this.merchantId, orderId],
     );
     return r.rows[0].done > 0 && r.rows[0].open === 0;
   }
 
   /**
-   * The agent could not deliver. Back to the queue with a delay, or failed for good after the last attempt.
-   * `ambiguous` means the connection was made and then broke, so the printer may already have the bytes:
-   * the job is parked as "unconfirmed" instead of being retried automatically.
+   * The agent could not deliver. A printer that could not be reached is tried again by itself a few times within about 30 seconds;
+   * after that the ticket stops and the cashier is asked what to do. Nothing is sent to another printer by itself (TengSern, 1 Dec
+   * 2026: that changes how the shop works, so a person decides). `ambiguous` means the connection was made and then broke, so the
+   * printer may already have the ticket: it is never tried again by itself, and the cashier is asked at once. `needsPerson` is a fault
+   * only a person can clear (no paper, cover open): the cashier is asked at once too.
    */
-  async markFailed(jobId: string, error: string, ambiguous = false): Promise<"retry" | "failed" | "unconfirmed" | "unknown"> {
+  async markFailed(jobId: string, error: string, ambiguous = false, needsPerson = false): Promise<"retry" | "failed" | "unconfirmed" | "unknown"> {
     if (ambiguous) {
       const u = await this.db.query(
         "UPDATE print_jobs SET status='unconfirmed', leased_until=NULL, last_error=$3, updated_at=now() WHERE merchant_id=$1 AND id=$2 AND status='leased' RETURNING id",
         [this.merchantId, jobId, `print unconfirmed: ${error}`.slice(0, 300)],
       );
+      if (u.rows[0]) await this.needDecision(jobId, error);
       return u.rows[0] ? "unconfirmed" : "unknown";
     }
     const r = await this.db.query(
       `UPDATE print_jobs SET
-         status = CASE WHEN attempts >= $3 THEN 'failed' ELSE 'queued' END,
+         status = CASE WHEN attempts >= $3 OR $5 THEN 'failed' ELSE 'queued' END,
          next_attempt_at = now() + make_interval(secs => LEAST(120, 5 * power(3, GREATEST(0, attempts - 1)))),
          leased_until = NULL, last_error = $4, updated_at = now()
        WHERE merchant_id=$1 AND id=$2 AND status='leased' RETURNING status, attempts`,
-      [this.merchantId, jobId, MAX_ATTEMPTS, error.slice(0, 300)],
+      [this.merchantId, jobId, REROUTE_AFTER_ATTEMPTS, error.slice(0, 300), needsPerson],
     );
     if (!r.rows[0]) return "unknown";
     const status = r.rows[0].status as string;
-    // Kitchen tickets must not stall: after a few quick tries they go to the printer's backup, and staff are told where they went.
-    if (status === "queued" && Number(r.rows[0].attempts) >= REROUTE_AFTER_ATTEMPTS && (await this.rerouteToBackup(jobId, error))) return "retry";
-    if (status === "failed") await this.noBackupAlert(jobId, error);
+    if (status === "failed") await this.needDecision(jobId, error);
     return status === "failed" ? "failed" : "retry";
   }
 
   /** Called with a text to tell staff (Telegram and so on). Set by the app; left empty in tests that do not need it. */
   onAlert?: (text: string, alert: { kind: string; outletId: string; printerName: string; backupName?: string }) => Promise<void> | void;
 
-  private async alert(kind: "rerouted" | "no_backup" | "repeated_reroute", p: Printer, backupId: string | null, jobId: string, detail: string, backupName?: string): Promise<void> {
-    await this.db.query("INSERT INTO print_alerts (merchant_id, outlet_id, kind, printer_id, backup_id, job_id, detail) VALUES ($1,$2,$3,$4,$5,$6,$7)", [this.merchantId, p.outletId, kind, p.id, backupId, jobId, detail]);
-    try { await this.onAlert?.(detail, { kind, outletId: p.outletId, printerName: p.name, ...(backupName ? { backupName } : {}) }); } catch { /* an alert that cannot be sent is still on the Printers screen */ }
+  /**
+   * A ticket has stopped and a person must decide. One open alert per ticket: it interrupts the cashier, stays in the till's inbox
+   * until it is cleared, and managers are told. A ticket that fails again after a retry brings its alert back to the front.
+   */
+  private async needDecision(jobId: string, raw: string): Promise<void> {
+    const error = plainFault(raw);
+    const row = (await this.db.query("SELECT printer_id, outlet_id, doc_type, title, status FROM print_jobs WHERE merchant_id=$1 AND id=$2", [this.merchantId, jobId])).rows[0];
+    if (!row) return;
+    const p = (await this.listPrinters()).find((x) => x.id === row.printer_id);
+    const what = row.doc_type === "kitchen" ? `Kitchen ticket${row.title ? ` ${row.title}` : ""}` : row.doc_type === "receipt" ? `Receipt${row.title ? ` ${row.title}` : ""}` : row.doc_type === "label" ? `Label${row.title ? ` ${row.title}` : ""}` : (row.title as string | null) ?? "Test page";
+    // "Did not print" is only said when nothing reached the printer; a ticket that was sent and not confirmed may be lying there.
+    const detail = row.status === "unconfirmed" ? `${what} was sent to ${p?.name ?? "a printer"} but is not confirmed: ${error.slice(0, 120)}.` : `${what} did not print on ${p?.name ?? "a printer"}: ${error.slice(0, 120)}.`;
+    const ins = await this.db.query(
+      `INSERT INTO print_alerts (merchant_id, outlet_id, kind, printer_id, backup_id, job_id, detail) VALUES ($1,$2,'needs_decision',$3,$4,$5,$6)
+       ON CONFLICT (merchant_id, job_id) WHERE resolved_at IS NULL AND kind = 'needs_decision' DO UPDATE SET detail=EXCLUDED.detail, snooze_until=NULL RETURNING (xmax = 0) AS fresh`,
+      [this.merchantId, row.outlet_id, row.printer_id, p?.backupPrinterId ?? null, jobId, detail],
+    );
+    if (ins.rows[0]?.fresh) { try { await this.onAlert?.(`${detail} The till is asking the cashier what to do.`, { kind: "needs_decision", outletId: row.outlet_id, printerName: p?.name ?? "" }); } catch { /* still in the inbox */ } }
   }
 
   /**
-   * Send a kitchen ticket that cannot be delivered to the printer's backup (the same bytes, so the backup must match its width and mode).
-   * The original is marked rerouted, so it is never printed twice. Returns whether it was moved.
+   * The till's alert inbox: every ticket waiting for a person's decision at an outlet (null = all), oldest first, with the printers it
+   * could go to instead (same paper width and mode, since the same ticket is sent; the printer's named backup first).
    */
-  private async rerouteToBackup(jobId: string, error: string): Promise<boolean> {
-    const row = (await this.db.query("SELECT * FROM print_jobs WHERE merchant_id=$1 AND id=$2 AND status='queued'", [this.merchantId, jobId])).rows[0];
-    if (!row || row.doc_type !== "kitchen") return false;
+  async inbox(outletId: string | null): Promise<Array<{ id: string; jobId: string; detail: string; docType: string; title: string | null; printerId: string; printerName: string; state: string; error: string; createdAt: number; snoozeUntil: number | null; destinations: Array<{ id: string; name: string; backup: boolean }> }>> {
+    const r = await this.db.query(
+      `SELECT a.id, a.job_id, a.detail, a.created_at, a.snooze_until, a.printer_id, j.doc_type, j.title, j.status, j.last_error
+         FROM print_alerts a JOIN print_jobs j ON j.merchant_id=a.merchant_id AND j.id=a.job_id
+        WHERE a.merchant_id=$1 AND a.kind='needs_decision' AND a.resolved_at IS NULL AND ($2::text IS NULL OR a.outlet_id=$2) ORDER BY a.created_at`,
+      [this.merchantId, outletId],
+    );
     const printers = await this.listPrinters();
-    const from = printers.find((x) => x.id === row.printer_id);
-    const to = from?.backupPrinterId ? printers.find((x) => x.id === from.backupPrinterId && x.active) : undefined;
-    if (!from || !to) return false;
-    const moved = await this.insertJob(this.db, to, "kitchen", row.order_id, `reroute:${jobId}`, row.payload as Buffer, `${row.title ?? ""}`.trim() || null);
-    if (!moved) return false;
-    await this.db.query("UPDATE print_jobs SET status='rerouted', rerouted_to=$3, last_error=$4, leased_until=NULL, updated_at=now() WHERE merchant_id=$1 AND id=$2", [this.merchantId, jobId, to.id, `rerouted to ${to.name}: ${error}`.slice(0, 300)]);
-    await this.alert("rerouted", from, to.id, jobId, `${from.name} could not be reached (${error.slice(0, 80)}). Kitchen tickets are now printing on ${to.name}. Please check ${from.name}.`, to.name);
-    const n = Number((await this.db.query("SELECT count(*) FROM print_alerts WHERE merchant_id=$1 AND printer_id=$2 AND kind='rerouted' AND created_at > now() - interval '1 day'", [this.merchantId, from.id])).rows[0].count);
-    const prompted = Number((await this.db.query("SELECT count(*) FROM print_alerts WHERE merchant_id=$1 AND printer_id=$2 AND kind='repeated_reroute' AND created_at > now() - interval '1 day'", [this.merchantId, from.id])).rows[0].count);
-    if (n >= REPEATED_REROUTES && !prompted) {
-      await this.alert("repeated_reroute", from, to.id, jobId, `${from.name} has failed ${n} times today and its tickets keep going to ${to.name}. Please set ${to.name} as its permanent route, or have ${from.name} checked. Head office has been told.`, to.name);
-    }
-    return true;
+    return r.rows.map((x) => {
+      const from = printers.find((p) => p.id === x.printer_id);
+      const others = from ? printers.filter((p) => p.active && p.id !== from.id && p.outletId === from.outletId && p.language === from.language && p.widthChars === from.widthChars && p.raster === from.raster) : [];
+      return {
+        id: x.id as string, jobId: x.job_id as string, detail: x.detail as string, docType: x.doc_type as string, title: (x.title as string | null) ?? null, printerId: x.printer_id as string, printerName: from?.name ?? "A printer",
+        state: x.status as string, error: String(x.last_error ?? ""), createdAt: new Date(x.created_at).getTime(), snoozeUntil: x.snooze_until ? new Date(x.snooze_until).getTime() : null,
+        destinations: others.map((p) => ({ id: p.id, name: p.name, backup: p.id === from?.backupPrinterId })).sort((a, b) => Number(b.backup) - Number(a.backup) || a.name.localeCompare(b.name)),
+      };
+    });
   }
 
-  /** A kitchen ticket ran out of tries and there is no backup to take it: say so, once in a while, so it is never a silent queue. */
-  private async noBackupAlert(jobId: string, error: string): Promise<void> {
-    const row = (await this.db.query("SELECT printer_id, doc_type, title FROM print_jobs WHERE merchant_id=$1 AND id=$2", [this.merchantId, jobId])).rows[0];
-    if (!row || row.doc_type !== "kitchen") return;
-    const from = (await this.listPrinters()).find((x) => x.id === row.printer_id);
-    if (!from) return;
-    const recent = Number((await this.db.query("SELECT count(*) FROM print_alerts WHERE merchant_id=$1 AND printer_id=$2 AND kind='no_backup' AND created_at > now() - interval '10 minutes'", [this.merchantId, from.id])).rows[0].count);
-    if (recent) return;
-    await this.alert("no_backup", from, null, jobId, `${from.name} cannot print (${error.slice(0, 80)}) and has no backup printer set, so kitchen tickets are waiting. Check ${from.name}, or set a backup printer in Printers.`);
+  /**
+   * What the cashier decided for a ticket in the inbox.
+   *  retry  : print it again on the same printer. The alert waits (not interrupting for a minute) and closes itself when the printer confirms.
+   *  ignore : do not interrupt again for a few minutes. The alert stays in the inbox.
+   *  send   : print the same ticket on another printer, chosen by the cashier. The original is closed, so it is never printed twice.
+   *  clear  : nothing more is needed (the cashier looked, or dealt with it by hand). The ticket is closed.
+   * Returns what the alert was about, for the audit log; null when there is no such open alert (or no such printer).
+   */
+  async decide(alertId: string, action: "retry" | "ignore" | "send" | "clear", by: string, opts: { printerId?: string; minutes?: number } = {}): Promise<{ jobId: string; detail: string; printerName: string; toName?: string; minutes?: number } | null> {
+    const a = (await this.db.query("SELECT a.id, a.job_id, a.detail, a.printer_id, a.outlet_id FROM print_alerts a WHERE a.merchant_id=$1 AND a.id=$2 AND a.kind='needs_decision' AND a.resolved_at IS NULL", [this.merchantId, alertId])).rows[0];
+    if (!a) return null;
+    const printers = await this.listPrinters();
+    const out = { jobId: a.job_id as string, detail: a.detail as string, printerName: printers.find((p) => p.id === a.printer_id)?.name ?? "" };
+    const close = (resolution: string) => this.db.query("UPDATE print_alerts SET resolved_at=now(), resolved_by=$3, resolution=$4 WHERE merchant_id=$1 AND id=$2", [this.merchantId, alertId, by, resolution]);
+    if (action === "retry") {
+      await this.retryFailed(a.job_id as string);
+      await this.db.query("UPDATE print_alerts SET snooze_until = now() + interval '60 seconds' WHERE merchant_id=$1 AND id=$2", [this.merchantId, alertId]);
+      return out;
+    }
+    if (action === "ignore") {
+      const minutes = Math.max(1, Math.min(30, Math.round(Number(opts.minutes) || IGNORE_MINUTES)));
+      await this.db.query("UPDATE print_alerts SET snooze_until = now() + make_interval(mins => $3) WHERE merchant_id=$1 AND id=$2", [this.merchantId, alertId, minutes]);
+      return { ...out, minutes };
+    }
+    if (action === "send") {
+      const to = (await this.inbox(null)).find((x) => x.id === alertId)?.destinations.find((d) => d.id === opts.printerId);
+      const target = to ? printers.find((p) => p.id === to.id) : undefined;
+      const row = (await this.db.query("SELECT * FROM print_jobs WHERE merchant_id=$1 AND id=$2 AND status IN ('failed','unconfirmed','queued')", [this.merchantId, a.job_id])).rows[0];
+      if (!target || !row) return null;
+      const moved = await this.insertJob(this.db, target, row.doc_type as DocType, row.order_id, `sent:${a.job_id}:${target.id}`, row.payload as Buffer, `${row.title ?? ""}`.trim() || null);
+      if (!moved) return null;
+      await this.db.query("UPDATE print_jobs SET status='rerouted', rerouted_to=$3, leased_until=NULL, updated_at=now() WHERE merchant_id=$1 AND id=$2", [this.merchantId, a.job_id, target.id]);
+      await close(`sent to ${target.name}`);
+      return { ...out, toName: target.name };
+    }
+    await this.db.query("UPDATE print_jobs SET status='dismissed', leased_until=NULL, updated_at=now() WHERE merchant_id=$1 AND id=$2 AND status IN ('failed','unconfirmed')", [this.merchantId, a.job_id]);
+    await close("cleared");
+    return out;
   }
 
   /** Open alerts, newest first. */
@@ -476,7 +523,7 @@ export class PrintStore {
     if (!orderIds.length) return {};
     const r = await this.db.query(
       `SELECT DISTINCT ON (order_id, doc_type, printer_id) order_id, status, last_error
-       FROM print_jobs WHERE merchant_id=$1 AND order_id = ANY($2::text[]) AND status <> 'rerouted'
+       FROM print_jobs WHERE merchant_id=$1 AND order_id = ANY($2::text[]) AND status NOT IN ('rerouted','dismissed')
        ORDER BY order_id, doc_type, printer_id, created_at DESC`,
       [this.merchantId, orderIds],
     );
@@ -506,6 +553,15 @@ export class PrintStore {
     return r.rows;
   }
 }
+
+/** A network fault in a cashier's words. Anything else (out of paper, cover open, not confirmed) is already plain. */
+export const plainFault = (e: string): string =>
+  /ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|EHOSTDOWN|ETIMEDOUT|timed out|could not reach/i.test(e) ? "the printer could not be reached (is it switched on and on the network?)"
+    : /ECONNRESET|EPIPE|broke while printing|connection reset/i.test(e) ? "the connection to the printer broke while it was printing"
+    : e;
+
+/** A short fingerprint for job keys and note marks. */
+export const shortHash = (text: string): string => createHash("sha1").update(text).digest("hex").slice(0, 12);
 
 /** What a person sees for a job: the queue number, or a short order id if it has none. */
 const title = (o: OrderState) => o.queueNumber ?? `#${o.orderId.slice(0, 6)}`;

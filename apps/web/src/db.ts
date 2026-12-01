@@ -109,6 +109,20 @@ export async function ingestRemote(events: OrderEvent[]): Promise<void> {
   notify();
 }
 
+/**
+ * Orders of the shop's other devices that came through the hub's relay while the server could not be reached. Only what this device does
+ * not have yet is kept: nothing of its own is touched, so its own orders still wait to be sent to the server. The device each one came
+ * from sends it to the server itself.
+ */
+export async function ingestRelayed(events: OrderEvent[]): Promise<void> {
+  const d = await db();
+  const tx = d.transaction("events", "readwrite");
+  let added = 0;
+  for (const e of events) if (!(await tx.store.get(e.id))) { await tx.store.put({ ...e, synced: 1 }); added++; }
+  await tx.done;
+  if (added) notify();
+}
+
 /** After enrolling, events still waiting to sync are re-labelled with the server-issued device id. */
 export async function adoptDeviceId(newId: string): Promise<void> {
   const d = await db();

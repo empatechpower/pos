@@ -1,0 +1,114 @@
+import type { BusinessConfig } from "../config.js";
+import { isFullyPaid, lineFired, visibleToKitchen, type OrderLine, type OrderState } from "../events.js";
+import { splitComboLine } from "../options.js";
+import type { Doc, Label } from "./doc.js";
+import { itemLabel, kitchenCuts, kitchenTicket, noteSlip, receipt, withDrawer, type CutMode, type PrintContext } from "./templates.js";
+
+/**
+ * What an order needs printed, worked out in one place. The server uses it for every order; a till uses the same rules to print by
+ * itself, through the shop's hub, when the server cannot be reached. So a ticket is the same whoever makes it.
+ */
+export type PrintRole = "receipt" | "kitchen" | "label";
+/** As much of a printer as deciding what goes to it needs. */
+export interface PrintTarget {
+  id: string;
+  roles: PrintRole[];
+  /** Menu categories this printer takes; empty = whatever no other printer has claimed. */
+  categories: string[];
+  cutMode: CutMode;
+  showQueue: boolean;
+  labelWidthMm: number | null;
+  labelHeightMm: number | null;
+}
+export interface PlannedJob {
+  printerId: string;
+  docType: PrintRole;
+  /** The same key is never printed twice. */
+  key: string;
+  /** A receipt, kitchen ticket or note slip. */
+  doc?: Doc;
+  /** Item labels: one per unit, kept in a single job so a roll never gets half an order. */
+  labels?: Label[];
+}
+export interface PrintPlan {
+  jobs: PlannedJob[];
+  /** Lines (and note marks) to remember as sent, so the next change to the order prints only what is new. */
+  marks: Array<{ docType: "kitchen" | "label"; lineId: string }>;
+}
+export interface PlanInput {
+  config: BusinessConfig;
+  print: PrintContext;
+  categoryOf: (productId: string) => string;
+  /** Print the items' modifiers on the receipt. */
+  printModifiers?: boolean;
+  /** What has been sent before, by kind: line ids, and for the kitchen the marks of notes already sent. */
+  sent: { kitchen: ReadonlySet<string>; label: ReadonlySet<string> };
+  /** A short fingerprint of a text, for job keys and note marks. */
+  hash: (text: string) => string;
+}
+
+/**
+ * Receipts go out once the order is fully paid (a round on a Tab has none of its own). Kitchen tickets and labels carry only lines not
+ * sent before, each to the printer for that kind of item; a combo prints as its parts. The order's note rides on every kitchen ticket;
+ * a note changed after the order went out gets one small "note updated" slip.
+ */
+export function planOrderPrints(order: OrderState, targets: readonly PrintTarget[], x: PlanInput): PrintPlan {
+  const jobs: PlannedJob[] = [];
+  const marks: PrintPlan["marks"] = [];
+  if (!targets.length || !order.lines.length) return { jobs, marks };
+
+  if (!order.onTab && isFullyPaid(order, x.config)) {
+    const cash = order.payments.some((p) => p.confirmed && p.method === "cash");
+    for (const p of targets.filter((t) => t.roles.includes("receipt"))) {
+      const doc = receipt(order, x.config, x.print, { showQueue: p.showQueue, printModifiers: x.printModifiers });
+      jobs.push({ printerId: p.id, docType: "receipt", key: `receipt:${order.orderId}:${p.id}`, doc: cash ? withDrawer(doc) : doc });
+    }
+  }
+
+  if (visibleToKitchen(order, x.config) && order.stage !== "completed" && order.stage !== "cancelled") {
+    for (const docType of ["kitchen", "label"] as const) {
+      const mine = targets.filter((t) => t.roles.includes(docType));
+      if (!mine.length) continue;
+      const sent = x.sent[docType];
+      // "Sent" is tracked on the combo's own line id. Lines moved over from a merged table were already sent; a course not yet fired waits.
+      const fresh = order.lines.filter((l) => l.qty > 0 && !sent.has(l.lineId) && !l.carried && lineFired(order, l)).flatMap(splitComboLine);
+      const hadNote = [...sent].some((s) => s.startsWith("note:"));
+      // (Ten characters, as these marks have always been kept.)
+      const noteMark = docType !== "kitchen" ? null : order.note ? `note:${x.hash(order.note).slice(0, 10)}` : hadNote ? "note:cleared" : null;
+      if (!fresh.length) {
+        if (noteMark && !sent.has(noteMark) && order.lines.some((l) => sent.has(l.lineId))) {
+          for (const t of mine) jobs.push({ printerId: t.id, docType: "kitchen", key: `kitchen:${order.orderId}:${t.id}:${noteMark}`, doc: noteSlip(order, x.print, { showQueue: t.showQueue }) });
+          marks.push({ docType, lineId: noteMark });
+        }
+        continue;
+      }
+      const specific = mine.filter((t) => t.categories.length);
+      const share = (t: PrintTarget): OrderLine[] =>
+        t.categories.length
+          ? fresh.filter((l) => t.categories.includes(x.categoryOf(l.productId)))
+          : fresh.filter((l) => !specific.some((s) => s.categories.includes(x.categoryOf(l.productId))));
+      const claimed = new Set<string>();
+      for (const t of mine) {
+        const lines = share(t);
+        if (!lines.length) continue;
+        if (docType === "kitchen") {
+          // One job (one cut) for each cut the printer's setting asks for, in order.
+          const cuts = kitchenCuts(lines, t.cutMode, x.categoryOf);
+          cuts.forEach((cut, n) => jobs.push({
+            printerId: t.id, docType, key: `${docType}:${order.orderId}:${t.id}:${x.hash(cut.lineIds.slice().sort().join(",") + "#" + n)}`,
+            doc: kitchenTicket(order, x.print, { lines: cut.lines, addOn: sent.size > 0, showQueue: t.showQueue }),
+          }));
+        } else {
+          jobs.push({
+            printerId: t.id, docType, key: `${docType}:${order.orderId}:${t.id}:${x.hash(lines.map((l) => l.lineId).sort().join(","))}`,
+            labels: lines.flatMap((l) => Array.from({ length: l.qty }, () => itemLabel(order, l, x.print, { widthMm: t.labelWidthMm ?? 50, heightMm: t.labelHeightMm ?? 30 }))),
+          });
+        }
+        for (const l of lines) claimed.add(l.lineId.split("#")[0]!);
+      }
+      for (const id of claimed) marks.push({ docType, lineId: id });
+      if (noteMark && claimed.size) marks.push({ docType, lineId: noteMark });
+    }
+  }
+  return { jobs, marks };
+}

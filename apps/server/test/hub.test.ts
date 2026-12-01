@@ -41,10 +41,19 @@ const newDevice = async (name: string) => {
   const e = (await enroll(db, "bp", c.code, name))!;
   return { token: e.token, id: e.device.id };
 };
-/** A pretend printer: a TCP port that remembers what it was sent. */
-async function fakePrinter() {
+/**
+ * A pretend printer: a TCP port that remembers what it was sent. Like a real receipt printer it answers status requests: "are you
+ * ready" (DLE EOT 2 and 4) at once, and "tell me when you get here" (GS r 1) after the ticket. `mode` makes it an old printer that
+ * answers nothing ("silent"), one with no paper ("nopaper"), or one that is ready but never confirms the ticket ("noack").
+ */
+async function fakePrinter(mode: "ok" | "silent" | "nopaper" | "noack" = "ok") {
   const got: Buffer[] = [];
-  const srv = createServer((s) => s.on("data", (d) => got.push(d)));
+  const srv = createServer((s) => s.on("data", (d) => {
+    got.push(d);
+    if (mode === "silent") return;
+    if (d.includes(Buffer.from([0x10, 0x04, 0x02]))) s.write(Buffer.from([mode === "nopaper" ? 0x32 : 0x12, mode === "nopaper" ? 0x72 : 0x12]));
+    if (mode !== "noack" && d.includes(Buffer.from([0x1d, 0x72, 0x01]))) s.write(Buffer.from([0x00]));
+  }));
   await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
   listeners.push(srv);
   return { port: (srv.address() as { port: number }).port, text: () => Buffer.concat(got).toString("latin1"), srv };
@@ -52,6 +61,8 @@ async function fakePrinter() {
 const addPrinter = (id: string, port: number) => call(`/api/printers/${id}`, { method: "PUT", body: { name: id, language: "escpos", roles: ["receipt"], connection: { host: "127.0.0.1", port } }, staff: mgr, device: till.token });
 const testPrint = (id: string) => call(`/api/printers/${id}/test`, { method: "POST", body: {}, staff: mgr, device: till.token });
 const run = () => hubMod.runOnce({ baseUrl: base, token: hub.token });
+const lastJob = async (printerId: string) => (await db.query("SELECT status, last_error, acknowledged_at FROM print_jobs WHERE merchant_id='bp' AND printer_id=$1 ORDER BY created_at DESC LIMIT 1", [printerId])).rows[0];
+const inbox = async () => (await call("/api/print/inbox", { staff: mgr, device: till.token })).json.alerts as Array<{ id: string; detail: string; state: string; printerId: string }>;
 
 beforeAll(async () => {
   ({ db, stop } = await startTestDb());
@@ -181,5 +192,158 @@ describe("the print hub (hub.mjs, as shipped)", () => {
     const imports = [...readFileSync(hubFile, "utf8").matchAll(/^import .* from "([^"]+)";$/gm)].map((m) => m[1]);
     expect(imports.length).toBeGreaterThan(0);
     expect(imports.every((i) => i!.startsWith("node:"))).toBe(true);
+  });
+});
+
+describe("handshake: a ticket is printed only when the printer says so (TengSern, 1 Dec 2026)", () => {
+  it("a printer that confirms: the ticket is closed, with the time the printer confirmed it", async () => {
+    const p = await fakePrinter("ok");
+    await addPrinter("hs-ok", p.port);
+    await testPrint("hs-ok");
+    expect(await run()).toEqual({ delivered: 1, failed: 0 });
+    const j = await lastJob("hs-ok");
+    expect(j.status).toBe("done");
+    expect(j.acknowledged_at).toBeTruthy();
+    expect(p.text()).toContain("PRINTER TEST");
+    expect((await inbox()).filter((a) => a.printerId === "hs-ok")).toHaveLength(0);
+  });
+
+  it("a printer that is ready but never confirms the ticket: unconfirmed, and the cashier is asked", async () => {
+    const p = await fakePrinter("noack");
+    await addPrinter("hs-noack", p.port);
+    await testPrint("hs-noack");
+    await hubMod.runOnce({ baseUrl: base, token: hub.token, send: (h: string, pt: number, b: Buffer, o: object) => hubMod.sendRaw(h, pt, b, { ...o, ackMs: 400 }) });
+    const j = await lastJob("hs-noack");
+    expect(j.status).toBe("unconfirmed");
+    expect(j.acknowledged_at).toBeNull();
+    expect(p.text()).toContain("PRINTER TEST"); // it was sent
+    const mine = (await inbox()).filter((a) => a.printerId === "hs-noack");
+    expect(mine).toHaveLength(1);
+    expect(mine[0]).toMatchObject({ state: "unconfirmed" });
+    expect(mine[0]!.detail).toContain("did not confirm it printed");
+    // It is not sent again by itself.
+    await db.query("UPDATE print_jobs SET next_attempt_at = now()");
+    expect(await run()).toEqual({ delivered: 0, failed: 0 });
+  });
+
+  it("an old printer that answers nothing cannot confirm: unconfirmed, unless the shop says this printer does not do handshakes", async () => {
+    const p = await fakePrinter("silent");
+    await addPrinter("hs-old", p.port);
+    await testPrint("hs-old");
+    await run();
+    expect((await lastJob("hs-old")).status).toBe("unconfirmed");
+    expect((await call("/api/printers/hs-old", { method: "PUT", body: { name: "hs-old", language: "escpos", roles: ["receipt"], connection: { host: "127.0.0.1", port: p.port }, handshake: false }, staff: mgr, device: till.token })).status).toBe(200);
+    await testPrint("hs-old");
+    expect(await run()).toEqual({ delivered: 1, failed: 0 });
+    expect(await lastJob("hs-old")).toMatchObject({ status: "done", acknowledged_at: null });
+  });
+
+  it("no paper: nothing is sent, and the cashier is asked at once, without the quiet retries", async () => {
+    const p = await fakePrinter("nopaper");
+    await addPrinter("hs-paper", p.port);
+    await testPrint("hs-paper");
+    expect(await run()).toEqual({ delivered: 0, failed: 1 });
+    const j = await lastJob("hs-paper");
+    expect(j.status).toBe("failed");
+    expect(j.last_error).toBe("the printer is out of paper");
+    expect(p.text()).not.toContain("PRINTER TEST");
+    expect((await inbox()).find((a) => a.printerId === "hs-paper")!.detail).toContain("the printer is out of paper");
+  });
+});
+
+describe("the hub's relay for the shop's own devices (developer package B-3)", () => {
+  const ev = (id: string, orderId = "o1") => ({ id, orderId, type: "ItemAdded", deviceId: "till", ts: 1, seq: 1 });
+  const relayCall = async (port: number, path: string, o: { key?: string; body?: object } = {}) => {
+    const res = await fetch(`http://127.0.0.1:${port}${path}`, { method: o.body ? "POST" : "GET", headers: { ...(o.key ? { "x-relay-key": o.key } : {}), ...(o.body ? { "content-type": "application/json" } : {}) }, body: o.body ? JSON.stringify(o.body) : undefined });
+    return { status: res.status, json: (await res.json().catch(() => null)) as any, headers: res.headers };
+  };
+
+  it("the hub tells the server where its relay is, and the outlet's devices learn the address and one shared key", async () => {
+    expect((await call("/api/hub/relay", { device: till.token })).json).toEqual({ url: null });
+    expect((await call("/api/hub/relay", { body: { lanUrl: "https://evil.example.com:443" }, device: hub.token })).status).toBe(400);
+    const key = await hubMod.announceRelay({ baseUrl: base, token: hub.token, lanUrl: "http://192.168.1.20:8791" });
+    expect(key.length).toBeGreaterThan(20);
+    expect(await hubMod.announceRelay({ baseUrl: base, token: hub.token, lanUrl: "http://192.168.1.20:8791" })).toBe(key); // the same key every time
+    expect((await call("/api/hub/relay", { device: till.token })).json).toMatchObject({ url: "http://192.168.1.20:8791", key, hubName: "Tablet hub" });
+    expect((await call("/api/hub/relay")).status).toBe(401); // not for a device that is not enrolled
+  });
+
+  it("keeps each order event once, hands them to any device with the key, refuses one without, and survives a restart", async () => {
+    const { mkdtempSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const file = join(mkdtempSync(join(tmpdir(), "relay-")), "relay.log");
+    let clock = 1_000_000;
+    let relay = await hubMod.startRelay({ port: 0, host: "127.0.0.1", key: "k1", file, now: () => clock });
+    expect((await relayCall(relay.port, "/relay/hello")).json).toMatchObject({ ok: true, relay: "rezein" });
+    expect((await relayCall(relay.port, "/relay/pull?after=0")).status).toBe(401);
+    expect((await relayCall(relay.port, "/relay/push", { key: "wrong", body: { events: [ev("a")] } })).status).toBe(401);
+    expect((await relayCall(relay.port, "/relay/push", { key: "k1", body: { events: [ev("a"), ev("b"), { nonsense: true }] } })).json).toEqual({ added: 2, latestSeq: 2 });
+    expect((await relayCall(relay.port, "/relay/push", { key: "k1", body: { events: [ev("b"), ev("c")] } })).json).toEqual({ added: 1, latestSeq: 3 });
+    const all = await relayCall(relay.port, "/relay/pull?after=0", { key: "k1" });
+    expect(all.json.events.map((x: any) => x.event.id)).toEqual(["a", "b", "c"]);
+    expect(all.headers.get("access-control-allow-origin")).toBe("*");
+    expect((await relayCall(relay.port, "/relay/pull?after=2", { key: "k1" })).json.events.map((x: any) => x.event.id)).toEqual(["c"]);
+    // The hub restarts: what was handed in is still there, and numbering carries on.
+    await relay.close();
+    relay = await hubMod.startRelay({ port: 0, host: "127.0.0.1", key: "k1", file, now: () => clock });
+    expect((await relayCall(relay.port, "/relay/pull?after=1", { key: "k1" })).json.events.map((x: any) => x.event.id)).toEqual(["b", "c"]);
+    expect((await relayCall(relay.port, "/relay/push", { key: "k1", body: { events: [ev("a"), ev("d")] } })).json).toEqual({ added: 1, latestSeq: 4 });
+    // A device that remembers a number from a relay whose file was lost starts again from the beginning.
+    expect((await relayCall(relay.port, "/relay/pull?after=99", { key: "k1" })).json.events).toHaveLength(4);
+    // Two days on, the old events are gone.
+    clock += 49 * 3600 * 1000;
+    expect((await relayCall(relay.port, "/relay/push", { key: "k1", body: { events: [ev("e")] } })).json).toEqual({ added: 1, latestSeq: 5 });
+    expect((await relayCall(relay.port, "/relay/pull?after=0", { key: "k1" })).json.events.map((x: any) => x.event.id)).toEqual(["e"]);
+    await relay.close();
+  });
+});
+
+describe("printing with no internet: the till makes the ticket, the hub prints it, the server prints nothing twice (B-3)", () => {
+  it("the hub prints a ticket handed to its relay, with the handshake, and only on the shop's own network", async () => {
+    const p = await fakePrinter("ok");
+    const relay = await hubMod.startRelay({ port: 0, host: "127.0.0.1", key: "k1" });
+    const ask = async (body: object, key = "k1") => { const r = await fetch(`http://127.0.0.1:${relay.port}/relay/print`, { method: "POST", headers: { "content-type": "application/json", "x-relay-key": key }, body: JSON.stringify(body) }); return { status: r.status, json: (await r.json()) as any }; };
+    const ticket = Buffer.from("KITCHEN TICKET A009\n").toString("base64");
+    expect((await ask({ host: "127.0.0.1", port: p.port, payloadBase64: ticket, handshake: true }, "wrong")).status).toBe(401);
+    expect((await ask({ host: "8.8.8.8", port: 9100, payloadBase64: ticket })).status).toBe(400); // never a printer on the internet
+    expect((await ask({ host: "127.0.0.1", port: p.port, payloadBase64: ticket, handshake: true })).json).toEqual({ ok: true, acknowledged: true });
+    expect(p.text()).toContain("KITCHEN TICKET A009");
+    const empty = await fakePrinter("nopaper");
+    expect((await ask({ host: "127.0.0.1", port: empty.port, payloadBase64: ticket, handshake: true })).json).toEqual({ ok: false, error: "the printer is out of paper", needsPerson: true });
+    const off = await fakePrinter("ok"); const offPort = off.port; await new Promise((r) => off.srv.close(r));
+    expect((await ask({ host: "127.0.0.1", port: offPort, payloadBase64: ticket, handshake: true })).json).toMatchObject({ ok: false });
+    await relay.close();
+  });
+
+  it("what a till printed by itself comes with its orders, and the server then queues neither the kitchen ticket nor the receipt again", async () => {
+    await db.query("UPDATE printers SET active=false");
+    const p = await fakePrinter("ok");
+    expect((await call("/api/printers/off-both", { method: "PUT", body: { name: "Counter printer", language: "escpos", roles: ["receipt", "kitchen"], connection: { host: "127.0.0.1", port: p.port } }, staff: mgr, device: till.token })).status).toBe(200);
+    // The till learns its printers while online.
+    const local = (await call("/api/print/local", { staff: mgr, device: till.token })).json;
+    expect(local.printers).toMatchObject([{ id: "off-both", host: "127.0.0.1", port: p.port, roles: ["receipt", "kitchen"], handshake: true }]);
+    expect(local.ctx.merchantName).toBe("Bailey & Patch");
+    const order = (n: number, printed?: object[]) => {
+      const orderId = `off-${n}-${Date.now()}`;
+      const mk = (i: number, extra: object) => ({ id: `${orderId}-${i}`, orderId, deviceId: till.id, ts: Date.now(), seq: 9000 + n * 10 + i, ...extra });
+      const events = [mk(1, { type: "OrderOpened", fulfilment: "takeaway", channelId: "take-away", channelName: "Take away", serviceCharge: false, queueNumber: `F00${n}` }), mk(2, { type: "ItemAdded", lineId: `${orderId}-l`, productId: "kopi", name: "Coffee", unitCents: 200, qty: 1 }), mk(3, { type: "PaymentRecorded", paymentId: `${orderId}-p`, method: "cash", amountCents: 200, confirmed: true })];
+      return { orderId, body: { events, ...(printed ? { printed: printed.map((m) => ({ orderId, ...m })) } : {}) } };
+    };
+    const jobsOf = async (orderId: string) => (await db.query("SELECT doc_type, status, title FROM print_jobs WHERE merchant_id='bp' AND order_id=$1 ORDER BY doc_type", [orderId])).rows;
+    // An order that arrives the usual way gets both tickets queued.
+    const usual = order(1);
+    await call("/api/sync/push", { body: usual.body, device: till.token });
+    expect((await jobsOf(usual.orderId)).map((j) => `${j.doc_type}:${j.status}`)).toEqual(["kitchen:queued", "receipt:queued"]);
+    // One the till printed itself: nothing is queued, and the receipt shows as printed at the till.
+    const o = order(3, [{ docType: "kitchen", lineId: "PLACEHOLDER" }, { docType: "receipt", printerId: "off-both" }]);
+    (o.body as any).printed[0].lineId = `${o.orderId}-l`;
+    await call("/api/sync/push", { body: o.body, device: till.token });
+    expect((await jobsOf(o.orderId)).map((j) => `${j.doc_type}:${j.status}:${j.title}`)).toEqual(["receipt:done:Printed at the till (no internet)"]);
+    expect(JSON.stringify((await call(`/api/print/order-status?ids=${o.orderId}`, { staff: mgr, device: till.token })).json)).toContain("printed");
+    // A line added afterwards, online, still prints as an add-on: only what the till printed is skipped.
+    await call("/api/sync/push", { body: { events: [{ id: `${o.orderId}-9`, orderId: o.orderId, deviceId: till.id, ts: Date.now(), seq: 9999, type: "ItemAdded", lineId: `${o.orderId}-l2`, productId: "kopi", name: "Coffee", unitCents: 200, qty: 1 },
+      { id: `${o.orderId}-10`, orderId: o.orderId, deviceId: till.id, ts: Date.now(), seq: 10000, type: "PaymentRecorded", paymentId: `${o.orderId}-p2`, method: "cash", amountCents: 200, confirmed: true }] }, device: till.token }); // (fast serve: the kitchen sees it once it is paid)
+    expect((await jobsOf(o.orderId)).filter((j) => j.doc_type === "kitchen")).toHaveLength(1);
   });
 });

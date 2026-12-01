@@ -13,6 +13,7 @@ export * from "./print/escpos.js";
 export * from "./print/zpl.js";
 export * from "./print/epl.js";
 export * from "./print/templates.js";
+export * from "./print/plan.js";
 export * from "./print/plain.js";
 export * from "./shop.js";
 export * from "./options.js";

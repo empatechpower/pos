@@ -12,12 +12,20 @@
  * (A PayNow alert mailbox is one WE set up, or one a merchant gives us on their own domain for PayNow alerts only. Merchants never enter a mailbox password.)
  * (OUTLET-ID is the short code from Manager > Outlets; left out, the tablet joins the original outlet)
  * prints a one-time code for the very first device. Later codes come from a manager on an enrolled device.
+ *
+ * Several merchants on one server (tenants.ts):
+ *   DATABASE_URL=... npx tsx src/cli.ts add-merchant <id> "<name>" <FIRST-OUTLET-CODE> <web-address> [fastServe|restaurant|delivery]
+ *   DATABASE_URL=... npx tsx src/cli.ts list-merchants
+ * Every other command works on the server's first merchant unless MERCHANT=<id> is set, e.g.
+ *   DATABASE_URL=... MERCHANT=soi19 npx tsx src/cli.ts create-staff OWN "Owner Name" owner <pin>
+ *   DATABASE_URL=... MERCHANT=soi19 npx tsx src/cli.ts enrollment-code
  */
 import { PRESETS } from "@pos/core";
 import { createStaff, setStaffPhone, type Role } from "./auth.js";
 import { activeDevices, createEnrollmentCode, deviceLimit, revokeEnrollmentCodes, setDeviceLimit } from "./devices.js";
 import { createPool, migrate } from "./db/pool.js";
 import { ensureDefaultOutlet } from "./tenant.js";
+import { getMerchant, listMerchants, saveMerchant } from "./tenants.js";
 
 const [cmd, code, name, role, pin] = process.argv.slice(2);
 const extra = process.argv.slice(3);
@@ -27,13 +35,32 @@ const usage = () => {
 };
 if (!process.env.DATABASE_URL) usage();
 const mode = (process.env.POS_MODE ?? "fastServe") as keyof typeof PRESETS;
-const config = PRESETS[mode]("bailey-patch", "Bailey & Patch", "Enabling Village");
+const FIRST = "bailey-patch";
 const db = createPool(process.env.DATABASE_URL!);
 await migrate(db);
+// Which merchant the command is for: the server's first one, or MERCHANT=<id> for another (it must have been added).
+const chosen = process.env.MERCHANT?.trim() && process.env.MERCHANT.trim() !== FIRST ? await getMerchant(db, process.env.MERCHANT.trim()) : null;
+if (process.env.MERCHANT?.trim() && process.env.MERCHANT.trim() !== FIRST && !chosen) { console.error(`No merchant "${process.env.MERCHANT}". See: list-merchants`); await db.end(); process.exit(1); }
+const config = chosen ? PRESETS[chosen.mode](chosen.id, chosen.name, chosen.outletName) : PRESETS[mode](FIRST, "Bailey & Patch", "Enabling Village");
 await ensureDefaultOutlet(db, config.businessId, config.outletName, config.outletName);
 const phoneSaid = (r: "ok" | "invalid" | "taken" | "unknown", who: string, phone: string | null) =>
   r === "ok" ? (phone ? `${who} now signs in with ${phone}` : `${who} no longer has a sign-in phone number`) : r === "taken" ? `that number already belongs to someone else: ${who} was left without it` : r === "invalid" ? "that is not a phone number: give it with the country code, like +6591234567" : `no staff member has the code ${who}`;
-if (cmd === "set-device-limit" && code) {
+if (cmd === "add-merchant") {
+  // code = id, name = name, role = first outlet's code, pin = web address, then the mode
+  const problems = code && name && role && pin ? await saveMerchant(db, { id: code, name, outletName: role, host: pin, mode: process.argv[7] }, FIRST) : ["usage: add-merchant <id> \"<name>\" <FIRST-OUTLET-CODE> <web-address> [fastServe|restaurant|delivery]"];
+  if (problems.length) console.error(`not added: ${problems.join("; ")}`);
+  else {
+    await ensureDefaultOutlet(db, code!, role!, role!);
+    console.log(`added merchant "${name}" (${code}) at ${pin}, first outlet ${role}.`);
+    console.log(`Next: point ${pin} at this server, then make its owner and its first device:`);
+    console.log(`  MERCHANT=${code} npx tsx src/cli.ts create-staff OWN "Owner Name" owner <pin>`);
+    console.log(`  MERCHANT=${code} npx tsx src/cli.ts enrollment-code`);
+    console.log("The server starts the new merchant by itself within a minute when it already runs several; the first added merchant needs one restart.");
+  }
+} else if (cmd === "list-merchants") {
+  console.log(`${FIRST}  (this server's first merchant: every address not listed below)`);
+  for (const m of await listMerchants(db)) console.log(`${m.id}  "${m.name}"  ${m.host}  ${m.mode}  first outlet ${m.outletName}${m.active ? "" : "  (switched off)"}`);
+} else if (cmd === "set-device-limit" && code) {
   const n = code === "none" ? null : Number(code);
   if (n !== null && (!Number.isInteger(n) || n < 1)) usage();
   await setDeviceLimit(db, config.businessId, n);

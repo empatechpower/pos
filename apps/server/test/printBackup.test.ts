@@ -11,6 +11,7 @@ import { MAX_ATTEMPTS, PrintStore } from "../src/print.js";
 import { runAgentOnce, sendRaw, type Sender } from "../src/printAgent.js";
 import { canvasRenderer } from "../src/rasterFont.js";
 import { startTestDb } from "./pg.js";
+import { migrate } from "../src/db/pool.js";
 import type { Db } from "../src/db/pool.js";
 
 let db: Db;
@@ -96,10 +97,10 @@ const due = () => db.query("UPDATE print_jobs SET next_attempt_at = now() WHERE 
 const jobsOf = async (orderId: string) => (await db.query("SELECT printer_id, status, attempts, rerouted_to, last_error FROM print_jobs WHERE merchant_id='bp' AND order_id=$1 AND doc_type='kitchen' ORDER BY created_at", [orderId])).rows;
 const place = async (queueNo: string) => { const o = orderEvents([{ id: "kopi", name: "Coffee", qty: 1 }], { queue: queueNo, pay: "cash" }); await push(o.events); return o.orderId; };
 
-describe("kitchen printer backup (developer package C-4)", () => {
+describe("a ticket that cannot print waits for the cashier (TengSern, 1 Dec 2026; replaces the automatic backup of C-4)", () => {
   beforeAll(async () => {
     await db.query("UPDATE printers SET active=false");
-    // The backup only takes what is rerouted to it: it is limited to a category nothing normally uses.
+    // The second printer only takes what the cashier sends to it: it is limited to a category nothing normally uses.
     await setPrinter("k2", kitchen({ name: "Bar printer", connection: { host: "10.0.0.2", port: 9100 }, categories: ["Backup only"] }));
   });
 
@@ -114,48 +115,92 @@ describe("kitchen printer backup (developer package C-4)", () => {
     await db.query("UPDATE printers SET active=false WHERE id IN ('k3','rc')");
   });
 
-  it("after a few quick tries the ticket moves to the backup, prints there once, and staff are told where it went", async () => {
+  const inbox = async (staff = cashier) => (await call("/api/print/inbox", { staff, device: till.token })).json.alerts as Array<{ id: string; jobId: string; detail: string; state: string; printerName: string; snoozeUntil: number | null; destinations: Array<{ id: string; name: string; backup: boolean }> }>;
+  const decide = (id: string, action: string, body: object = {}) => call(`/api/print/inbox/${id}/${action}`, { body, staff: cashier, device: till.token });
+  const auditOf = async (action: string) => (await db.query("SELECT detail FROM audit_log WHERE merchant_id='bp' AND action=$1 ORDER BY id", [action])).rows.map((r) => r.detail);
+
+  it("after a few quick tries the ticket stops and waits for the cashier: nothing moves to the backup by itself", async () => {
     const orderId = await place("B101");
     const got: string[] = [];
-    for (let i = 0; i < 3; i++) { await due(); await agent(brokenK1(got)); }
+    alerts.length = 0;
+    for (let i = 0; i < 2; i++) { await due(); await agent(brokenK1(got)); }
+    expect((await jobsOf(orderId)).find((x) => x.printer_id === "k1")!.status).toBe("queued"); // still trying by itself
+    expect(await inbox()).toHaveLength(0);
+    await due(); await agent(brokenK1(got));
     let j = await jobsOf(orderId);
-    expect(j.find((x) => x.printer_id === "k1")).toMatchObject({ status: "rerouted", rerouted_to: "k2" });
-    expect(j.find((x) => x.printer_id === "k2")!.status).toBe("queued");
-    expect(alerts.some((a) => a.includes("Bar printer") && a.includes("Kitchen printer"))).toBe(true);
-    await due(); await agent(brokenK1(got));
-    j = await jobsOf(orderId);
-    expect(j.find((x) => x.printer_id === "k2")!.status).toBe("done");
-    expect(got.filter((g) => g.startsWith("10.0.0.2")).length).toBe(1); // printed once, on the backup
-    await due(); await agent(brokenK1(got));
-    expect(got.filter((g) => g.startsWith("10.0.0.2")).length).toBe(1); // and never again
-    const status = (await call(`/api/print/order-status?ids=${orderId}`, { staff: mgr, device: till.token })).json;
-    expect(JSON.stringify(status)).toContain("printed");
+    expect(j).toHaveLength(1);
+    expect(j[0]).toMatchObject({ printer_id: "k1", status: "failed", attempts: 3 });
+    expect(got).toHaveLength(0); // nothing printed anywhere
+    for (let i = 0; i < 3; i++) { await due(); await agent(brokenK1(got)); }
+    expect((await jobsOf(orderId))[0]).toMatchObject({ status: "failed", attempts: 3 }); // and no more tries until a person decides
+    const box = await inbox();
+    expect(box).toHaveLength(1);
+    expect(box[0]).toMatchObject({ state: "failed", printerName: "Kitchen printer", snoozeUntil: null });
+    expect(box[0]!.detail).toBe("Kitchen ticket B101 did not print on Kitchen printer: the printer could not be reached (is it switched on and on the network?).");
+    expect(box[0]!.destinations).toEqual([{ id: "k2", name: "Bar printer", backup: true }]); // the named backup is offered, not used
+    expect(alerts.filter((a) => a.includes("B101"))).toHaveLength(1); // managers are told once
+    expect(alerts[0]).toContain("The till is asking the cashier what to do");
   });
 
-  it("when the same printer keeps failing, staff are asked to make the backup its permanent route, once", async () => {
+  it("Retry prints it again on the same printer; if that fails the alert comes back; when the printer takes it the alert closes itself", async () => {
     const got: string[] = [];
-    for (const q of ["B102", "B103"]) {
-      const id = await place(q);
-      for (let i = 0; i < 4; i++) { await due(); await agent(brokenK1(got)); }
-      expect((await jobsOf(id)).find((x) => x.printer_id === "k1")!.status).toBe("rerouted");
-    }
-    const open = (await call("/api/print/alerts", { staff: mgr, device: till.token })).json.alerts as Array<{ kind: string; detail: string }>;
-    expect(open.filter((a) => a.kind === "rerouted").length).toBe(3);
-    expect(open.filter((a) => a.kind === "repeated_reroute").length).toBe(1);
-    expect(open.find((a) => a.kind === "repeated_reroute")!.detail).toContain("permanent");
+    const [a] = await inbox();
+    expect((await decide(a!.id, "retry")).status).toBe(200);
+    expect((await inbox())[0]!.snoozeUntil).toBeGreaterThan(Date.now()); // not interrupting while it tries
+    await due(); await agent(brokenK1(got)); await due(); await agent(brokenK1(got)); await due(); await agent(brokenK1(got));
+    let box = await inbox();
+    expect(box).toHaveLength(1); // the same alert, not a second one
+    expect(box[0]).toMatchObject({ id: a!.id, state: "failed", snoozeUntil: null });
+    await decide(a!.id, "retry");
+    await due(); await agent(async (host, _p, bytes) => void got.push(`${host}:${bytes.length}`)); // the printer is back
+    expect(await inbox()).toHaveLength(0);
+    expect(got.filter((g) => g.startsWith("10.0.0.1"))).toHaveLength(1);
+    expect((await auditOf("print.decision_retry")).length).toBe(2);
   });
 
-  it("with no backup, a ticket that runs out of tries raises an alert, but not over and over", async () => {
-    await db.query("UPDATE printers SET active=false WHERE id IN ('k1','k2')");
-    await setPrinter("k4", kitchen({ name: "Lonely", connection: { host: "10.0.0.9", port: 9100 } }));
-    const failing: Sender = async () => { throw new Error("paper jam"); };
-    for (const q of ["B104", "B105"]) {
-      await place(q);
-      for (let i = 0; i < MAX_ATTEMPTS; i++) { await due(); await agent(failing); }
-    }
-    const open = (await call("/api/print/alerts", { staff: mgr, device: till.token })).json.alerts as Array<{ kind: string; printerId: string }>;
-    expect(open.filter((a) => a.kind === "no_backup" && a.printerId === "k4").length).toBe(1);
-    expect(alerts.some((a) => a.includes("no backup printer"))).toBe(true);
+  it("Ignore keeps it in the inbox without interrupting for a few minutes; Send prints the same ticket on the printer the cashier chose, once", async () => {
+    const orderId = await place("B102");
+    const got: string[] = [];
+    for (let i = 0; i < 3; i++) { await due(); await agent(brokenK1(got)); }
+    const [a] = await inbox();
+    const ig = await decide(a!.id, "ignore");
+    expect(ig.json).toMatchObject({ ok: true, minutes: 5 });
+    const snoozed = (await inbox())[0]!;
+    expect(snoozed.snoozeUntil! - Date.now()).toBeGreaterThan(4 * 60_000);
+    expect((await jobsOf(orderId))[0]!.status).toBe("failed"); // ignoring changes nothing about the ticket
+    expect((await decide(a!.id, "send", { printerId: "nowhere" })).status).toBe(404);
+    alerts.length = 0;
+    expect((await decide(a!.id, "send", { printerId: "k2" })).json).toEqual({ ok: true, to: "Bar printer" });
+    expect(await inbox()).toHaveLength(0);
+    await due(); await agent(brokenK1(got)); await due(); await agent(brokenK1(got));
+    const j = await jobsOf(orderId);
+    expect(j.find((x) => x.printer_id === "k1")).toMatchObject({ status: "rerouted", rerouted_to: "k2" });
+    expect(j.find((x) => x.printer_id === "k2")!.status).toBe("done");
+    expect(got.filter((g) => g.startsWith("10.0.0.2"))).toHaveLength(1);
+    expect((await auditOf("print.decision_send")).at(-1)).toMatchObject({ printer: "Kitchen printer", to: "Bar printer" });
+    expect(alerts.join(" ")).toMatch(/Cat sent it to Bar printer/);
+    expect(JSON.stringify((await call(`/api/print/order-status?ids=${orderId}`, { staff: mgr, device: till.token })).json)).toContain("printed");
+  });
+
+  it("a ticket the printer may already have is never tried again by itself, and Clear closes it for good", async () => {
+    const orderId = await place("B103");
+    const broke: Sender = async () => { throw Object.assign(new Error("connection reset"), { ambiguous: true }); };
+    await due(); await agent(Object.assign(async (...a: Parameters<Sender>) => { const { AmbiguousDelivery } = await import("../src/printAgent.js"); void a; throw new AmbiguousDelivery("connection reset"); }) as Sender);
+    void broke;
+    expect((await jobsOf(orderId))[0]).toMatchObject({ status: "unconfirmed", attempts: 1 });
+    const [a] = await inbox();
+    expect(a).toMatchObject({ state: "unconfirmed" });
+    expect((await decide(a!.id, "clear")).status).toBe(200);
+    expect(await inbox()).toHaveLength(0);
+    expect((await jobsOf(orderId))[0]!.status).toBe("dismissed");
+    expect((await decide(a!.id, "clear")).status).toBe(404); // already closed
+    expect((await auditOf("print.decision_clear")).at(-1)).toMatchObject({ printer: "Kitchen printer" });
+    // The decision alerts also show to managers on the Printers page until dealt with.
+    await place("B104");
+    const got: string[] = [];
+    for (let i = 0; i < 3; i++) { await due(); await agent(brokenK1(got)); }
+    const open = (await call("/api/print/alerts", { staff: mgr, device: till.token })).json.alerts as Array<{ kind: string }>;
+    expect(open.filter((x) => x.kind === "needs_decision")).toHaveLength(1);
   });
 
   it("an alert can be marked as dealt with, and only managers can see them", async () => {
@@ -163,5 +208,11 @@ describe("kitchen printer backup (developer package C-4)", () => {
     const list = (await call("/api/print/alerts", { staff: mgr, device: till.token })).json.alerts as Array<{ id: string }>;
     expect((await call(`/api/print/alerts/${list[0]!.id}/resolve`, { method: "POST", body: {}, staff: mgr, device: till.token })).status).toBe(200);
     expect(((await call("/api/print/alerts", { staff: mgr, device: till.token })).json.alerts as unknown[]).length).toBe(list.length - 1);
+  });
+
+  it("the server starts again with tickets in every state on record (the migrations all run at each start)", async () => {
+    const states = (await db.query("SELECT DISTINCT status FROM print_jobs")).rows.map((r) => r.status as string);
+    expect(states).toEqual(expect.arrayContaining(["rerouted", "dismissed"]));
+    await expect(migrate(db)).resolves.toBeUndefined();
   });
 });

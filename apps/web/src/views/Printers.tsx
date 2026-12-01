@@ -22,6 +22,7 @@ interface Printer {
   cutMode?: "grouped" | "unit" | "category";
   showQueue?: boolean;
   backupPrinterId?: string | null;
+  handshake?: boolean;
 }
 interface Job {
   id: string;
@@ -238,6 +239,11 @@ export function Printers({ catalog }: { catalog: Catalog }) {
               <input type="checkbox" checked={editing.showQueue === true} onChange={(e) => set({ showQueue: e.target.checked })} /> Print the queue number (off by default)
             </label>
           )}
+          {(kind === "kitchen" || kind === "receipt" || kind === "both") && (
+            <label className="inline" title="A ticket counts as printed only when the printer itself confirms it. Without that, the till asks the cashier what to do.">
+              <input type="checkbox" checked={editing.handshake !== false} onChange={(e) => set({ handshake: e.target.checked })} /> The printer confirms each ticket (handshake). Untick only for an old printer that cannot answer: its tickets are then taken as printed once sent.
+            </label>
+          )}
           {(kind === "kitchen" || kind === "both") && (
             <label className="field">
               How tickets are cut
@@ -256,7 +262,7 @@ export function Printers({ catalog }: { catalog: Catalog }) {
                 <option value="">None</option>
                 {printers.filter((x) => x.id !== editing.id && x.outletId === editing.outletId && x.roles.includes("kitchen") && x.widthChars === editing.widthChars && x.raster === editing.raster).map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
               </select>
-              <span className="muted" style={{ fontSize: 12 }}>If this printer cannot be reached after a few tries, its tickets go to the backup and staff are told. The backup needs the same paper width and print mode, and should be limited to a category nothing else uses, so it only prints what is sent to it.</span>
+              <span className="muted" style={{ fontSize: 12 }}>If this printer cannot print, the till asks the cashier what to do, and offers this backup first. Nothing is sent there by itself. The backup needs the same paper width and print mode, and should be limited to a category nothing else uses, so it only prints what is sent to it.</span>
             </label>
           )}
           <label className="field">

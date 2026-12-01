@@ -756,3 +756,13 @@ html.training-on body { box-shadow: inset 0 0 0 5px #c62828; }
 .kdswatch .choices { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 6px; }
 .kdswatch .choices label { display: inline-flex; align-items: center; gap: 8px; margin-right: 14px; font-weight: 600; }
 .kdswatch .choices label input { width: 22px; height: 22px; margin: 0; flex: 0 0 auto; }
+
+/* The till's alert inbox: tickets waiting for a decision stay here until they are cleared. */
+.alertpill { position: fixed; left: 12px; bottom: 12px; z-index: 80; border: 0; border-radius: 999px; padding: 10px 16px; font-weight: 700; font-size: 1rem; background: #b00020; color: #fff; box-shadow: 0 6px 20px rgba(0,0,0,.3); cursor: pointer; }
+.alertpill.quiet { background: #8a5200; }
+.printwatch p { margin: 0 0 10px; }
+.printwatch h3 { margin: 12px 0 6px; }
+.printwatch .choices { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 6px; }
+.printwatch .inboxrow { border-top: 1px solid rgba(0,0,0,.12); padding: 10px 0; }
+.printwatch .inboxrow:first-of-type { border-top: 0; }
+.printwatch .inboxrow .choices { margin-top: 6px; }

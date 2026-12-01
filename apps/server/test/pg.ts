@@ -14,6 +14,9 @@ export async function startTestDb(): Promise<{ db: Db; stop: () => Promise<void>
   await pgServer.start();
   await pgServer.createDatabase("pos");
   const db = createPool(`postgres://pos:pos@localhost:${port}/pos`);
+  // A connection still open when the throwaway database is stopped reports "terminating connection due to administrator command".
+  // That is the test's own teardown, not a fault: without a listener it was reported as an unhandled error after the tests had passed.
+  db.on("error", () => undefined);
   await migrate(db);
   return {
     db,
