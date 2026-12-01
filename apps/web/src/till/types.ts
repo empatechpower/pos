@@ -1,4 +1,4 @@
-import type { ChosenOption, ChosenOptionInput, MenuEntry } from "@pos/core";
+import type { BuildInput, ChosenOption, ChosenOptionInput, MenuEntry, StoredBuild } from "@pos/core";
 
 export interface BagLine {
   /** The item and its chosen options: the same item with different options is a different line. */
@@ -7,6 +7,12 @@ export interface BagLine {
   qty: number;
   selection: ChosenOptionInput[];
   options: ChosenOption[];
+  /**
+   * Build-your-own: what was picked (ids and quantities, in the order picked) and the priced, frozen result that goes on the order.
+   * `options` then holds the same picks as lines for the ticket only; the order records the build, not those lines.
+   */
+  build?: BuildInput;
+  stored?: StoredBuild;
   /** One unit, options included. */
   unitCents: number;
   /** Priced at the item's member price, because a member is attached to the order. */

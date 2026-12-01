@@ -237,3 +237,16 @@
   .proto .paypanel .payfigures strong { margin-top: calc(0.125 * var(--u)); font-size: calc(1.375 * var(--u)); }
   .proto .paypanel .donepay { width: calc(4 * var(--u)); height: calc(4 * var(--u)); min-width: calc(4 * var(--u)) !important; }
 }
+
+/* Split modifiers (ours: the prototype has none): the item as a round diagram of its parts, beside a Whole button and a line saying what to do next. */
+.proto .partspicker { display: flex; align-items: center; gap: calc(1 * var(--u)); margin: calc(0.5 * var(--u)) 0; }
+.proto .partspicker svg { width: calc(9.5 * var(--u)); height: calc(9.5 * var(--u)); flex: 0 0 auto; }
+.proto .partspicker .part { cursor: pointer; outline: none; }
+.proto .partspicker .part path { stroke: #fff; stroke-width: 1.2; }
+.proto .partspicker .part.on path { stroke: #0b4f6c; stroke-width: 3.2; }
+.proto .partspicker .part:focus-visible path { stroke: #0b4f6c; stroke-width: 2.2; stroke-dasharray: 3 2; }
+.proto .partspicker .part text { font-size: 9px; font-weight: 700; fill: #23323a; pointer-events: none; paint-order: stroke; stroke: #ffffffcc; stroke-width: 2.4px; }
+.proto .partspicker .partsside { display: grid; gap: calc(0.5 * var(--u)); }
+.proto .partspicker .partsside button { justify-self: start; min-width: calc(6 * var(--u)); }
+.proto .partspicker .partsside p { margin: 0; font-size: calc(0.8125 * var(--u)); color: #4d6d80; }
+.proto .partdot { display: inline-block; width: calc(0.75 * var(--u)); height: calc(0.75 * var(--u)); border-radius: 50%; margin-right: calc(0.375 * var(--u)); vertical-align: baseline; border: 1px solid #ffffffaa; }

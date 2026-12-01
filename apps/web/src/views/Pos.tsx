@@ -71,6 +71,8 @@ import { TableMap } from "../till/TableMap";
 import { ChecksBoard, SplitDialog } from "../till/Split";
 import { askForBill, courseProgress, fireNextCourse, isSeatedOrder, mergeTables, tableInfo, transferTable } from "../till/tableOps";
 import { RefundPanel } from "./RefundPanel";
+import { BuilderSheet } from "./BuilderSheet";
+import { groupedBuild, hasBuilder, priceBuild, type BuildInput, type StoredBuild } from "@pos/core";
 import { simulatePayment, usePaySound } from "../paySound";
 
 const startOfDay = () => new Date().setHours(0, 0, 0, 0);
@@ -83,6 +85,16 @@ interface PosProps {
   setCustomerId: (id: string) => void;
   /** The till header (the bare <header>), which the order screen places inside the prototype's ".app". */
   header?: ReactNode;
+}
+
+/**
+ * A build as the ticket's detail lines: the size first, then each pick under its group with what it was charged (nothing when the allowance
+ * covered it). Written so the ticket's own arithmetic (price x paid units) shows exactly the charged amount.
+ */
+function builtLines(b: Pick<StoredBuild, "selections" | "variantName">): ChosenOption[] {
+  const out: ChosenOption[] = b.variantName ? [{ group: "Size", name: b.variantName, qty: 1, priceCents: 0 }] : [];
+  for (const g of groupedBuild(b)) for (const i of g.items) out.push({ group: g.group, name: i.name, qty: i.qty, priceCents: i.chargedCents, ...(i.qty > 1 ? { freeQty: i.qty - 1 } : {}) });
+  return out;
 }
 
 export function Pos({ config, catalog, online, customerId, setCustomerId, header }: PosProps) {
@@ -227,6 +239,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       const next = cur.flatMap((l) => {
         if (l.sent || l.extra) return [l];
         const e = (l.channelId ? menuFor(catalog, { outletId: config.outletName, channelId: l.channelId }) : menu).find((m) => m.id === l.item.id);
+        if (l.build) { const b = e && hasBuilder(e.builder) ? priceBuild(e.builder, l.build, e.priceCents, { ruleVersion: catalog.version }) : null; return e && b?.ok ? [{ ...l, item: e, stored: b, options: builtLines(b), unitCents: b.unitCents }] : []; }
         const r = e ? resolveOptions(e.options, l.selection) : null;
         return e && r?.ok ? [{ ...l, item: e, options: r.options, unitCents: e.priceCents + r.extraCents }] : [];
       });
@@ -293,6 +306,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       let touched = false;
       const next = cur.map((l) => {
         if (l.sent || l.extra || l.item.memberPriceCents === undefined) return l;
+        if (l.build) { const f = builtFields(l.item, l.build); if (!f || (f.unitCents === l.unitCents && !!f.memberPriced === !!l.memberPriced)) return l; touched = true; return { ...l, ...f }; }
         const r = resolveOptions(l.item.options, l.selection);
         if (!r.ok) return l;
         const u = unitOf(l.item, r.extraCents);
@@ -306,10 +320,17 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   /** Sell one line through another dining channel: it takes that channel's price (options included). A price set by hand is dropped. */
   const setLineChannel = (old: BagLine, chId: string) => {
     const e = menuFor(catalog, { outletId: config.outletName, channelId: chId }).find((x) => x.id === old.item.id);
-    const r = e ? resolveOptions(e.options, old.selection) : null;
-    if (!e || !r?.ok) return;
     const back = chId === channelId;
     const name = channels.find((c) => c.id === chId)?.name;
+    if (old.build) {
+      const f = e ? builtFields(e, old.build) : null;
+      if (!e || !f) return;
+      setBag((cur) => cur.map((x) => (x.key === old.key ? { ...x, item: e, ...f, override: undefined, ...(back ? { channelId: undefined, channelName: undefined } : { channelId: chId, channelName: name }) } : x)));
+      if (old.override) notify("The price you set was taken off, because the channel changed.");
+      return;
+    }
+    const r = e ? resolveOptions(e.options, old.selection) : null;
+    if (!e || !r?.ok) return;
     setBag((cur) => cur.map((x) => (x.key === old.key ? { ...x, item: e, options: r.options, ...unitOf(e, r.extraCents), override: undefined, ...(back ? { channelId: undefined, channelName: undefined } : { channelId: chId, channelName: name }) } : x)));
     if (old.override) notify("The price you set was taken off, because the channel changed.");
   };
@@ -353,7 +374,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       const r = resolveOptions(hit.options, found.variant);
       if (r.ok) { addWith(hit, found.variant); return `Added ${hit.name} (${r.options.filter((o) => o.variant).map((o) => o.name).join(" ")}).`; }
     }
-    if (hit.options?.length) { setDialog(null); setPicking(hit); return ""; }
+    if (hit.options?.length || hasBuilder(hit.builder)) { setDialog(null); setPicking(hit); return ""; }
     addWith(hit, []);
     return `Added ${hit.name}.`;
   };
@@ -444,8 +465,52 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     });
     if (dropped) notify("The price you set no longer fits the new choices, so it was taken off.");
   };
-  // An item with options (hot or cold, extras...) asks first; a plain one goes straight in.
-  const add = (item: MenuEntry) => (splitLocked() ? notify(SPLIT_LOCKED) : item.options?.length ? setPicking(item) : addWith(item, []));
+  /**
+   * Build-your-own (a bowl with groups, allowances and sizes): the same screen and the same pricing as the kiosk and the phone shop (event handout 1.8:
+   * one flow for customer and cashier). The priced build is frozen onto the line; the order records it as the kiosk's orders do.
+   */
+  const priceBuilt = (item: MenuEntry, build: BuildInput): (StoredBuild & { memberPriced?: boolean }) | null => {
+    if (!hasBuilder(item.builder)) return null;
+    const r = priceBuild(item.builder, build, basePriceFor(item, isMember), { ruleVersion: catalog.version });
+    return r.ok ? { ...r, ...(isMember && item.memberPriceCents !== undefined ? { memberPriced: true } : {}) } : null;
+  };
+  const builtKey = (item: MenuEntry, build: BuildInput, note: string) => `${item.id}#b:${JSON.stringify(build)}${note ? `#${note}` : ""}`;
+  const builtFields = (item: MenuEntry, build: BuildInput) => {
+    const r = priceBuilt(item, build);
+    if (!r) return null;
+    const { memberPriced, ...stored } = r;
+    return { build, stored: stored as StoredBuild, options: builtLines(stored as StoredBuild), unitCents: stored.unitCents, memberPriced: memberPriced ? true : undefined };
+  };
+  const addBuilt = (item: MenuEntry, build: BuildInput, rawNote: string) => {
+    if (splitLocked()) return notify(SPLIT_LOCKED);
+    const f = builtFields(item, build);
+    if (!f) return notify(`${item.name} could not be added: a choice is missing or sold out.`);
+    const note = rawNote.trim().slice(0, 140);
+    const key = builtKey(item, build, note);
+    const q = pendingQty;
+    setPendingQty(1);
+    setBag((cur) => {
+      const found = cur.find((l) => l.key === key);
+      return found ? cur.map((l) => (l === found ? { ...l, qty: l.qty + q } : l)) : [...cur, { key, item, qty: q, selection: [], ...f, ...(note ? { note } : {}) }];
+    });
+  };
+  /** Change a built line already on the ticket: same line, new picks and price; it joins another line if it now matches one. A price set by hand is dropped. */
+  const changeBuilt = (old: BagLine, build: BuildInput, rawNote: string) => {
+    const f = builtFields(old.item, build);
+    if (!f) return notify(`${old.item.name} could not be changed: a choice is missing or sold out.`);
+    const note = rawNote.trim().slice(0, 140);
+    const key = builtKey(old.item, build, note);
+    const dropped = !!old.override && JSON.stringify(build) !== JSON.stringify(old.build);
+    setBag((cur) => {
+      const rest = cur.filter((x) => x.key !== old.key);
+      const same = rest.find((x) => x.key === key);
+      if (same) return rest.map((x) => (x.key === key ? { ...x, qty: x.qty + old.qty } : x));
+      return cur.map((x) => (x.key === old.key ? { ...x, key, ...f, note: note || undefined, ...(dropped ? { override: undefined } : {}) } : x));
+    });
+    if (dropped) notify("The price you set no longer fits the new choices, so it was taken off.");
+  };
+  // An item with options (hot or cold, extras...) or a build-your-own item asks first; a plain one goes straight in.
+  const add = (item: MenuEntry) => (splitLocked() ? notify(SPLIT_LOCKED) : item.options?.length || hasBuilder(item.builder) ? setPicking(item) : addWith(item, []));
   const change = (key: string, d: number) => splitLocked() ? notify(SPLIT_LOCKED) : setBag((cur) => cur.map((l) => (l.key === key ? { ...l, qty: l.qty + d } : l)).filter((l) => l.qty > 0));
 
   /** The open order on screen, as the log knows it, and what is still owed on it (nothing has been paid on a new order). */
@@ -502,7 +567,9 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
         ...(l.seat ? { seat: l.seat } : {}),
         ...(l.channelId && l.channelId !== channelId ? { channelId: l.channelId, ...(l.channelName ? { channelName: l.channelName } : {}), ...lineService(l) } : {}),
         ...(l.hold ? { hold: true } : {}),
-        options: l.options.length || l.note ? [...l.options, ...(l.note ? [{ group: "Special request", name: `Note: ${l.note}`, qty: 1, priceCents: 0 }] : [])] : undefined,
+        // A built item records its build (as the kiosk's orders do); the ticket's own lines for it are not written a second time.
+        ...(l.stored ? { build: l.stored } : {}),
+        options: (l.stored ? false : l.options.length) || l.note ? [...(l.stored ? [] : l.options), ...(l.note ? [{ group: "Special request", name: `Note: ${l.note}`, qty: 1, priceCents: 0 }] : [])] : undefined,
       });
     }
     const note = orderNote.trim();
@@ -670,7 +737,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       const m = menu.find((x) => x.id === l.productId);
       const item = { ...(m ?? ({ id: l.productId, name: l.name, priceCents: l.unitCents, pricebookId: "" } as unknown as MenuEntry)), name: l.name, bcrs: l.bcrs, pointsExempt: l.pointsExempt, taxInclusive: l.taxInclusive, taxGroup: l.taxGroup } as MenuEntry;
       return {
-        key: `sent:${l.lineId}`, item, qty: l.qty, selection: [], options: l.options ?? [], unitCents: l.unitCents, sent: { lineId: l.lineId },
+        key: `sent:${l.lineId}`, item, qty: l.qty, selection: [], options: l.build ? [...builtLines(l.build), ...(l.options ?? [])] : l.options ?? [], unitCents: l.unitCents, sent: { lineId: l.lineId },
         ...(l.course ? { course: l.course } : {}), ...(l.seat ? { seat: l.seat } : {}), ...(l.channelId ? { channelId: l.channelId, ...(l.channelName ? { channelName: l.channelName } : {}) } : {}), ...(l.held ? { hold: true } : {}),
         discounts: (o.discounts ?? []).filter((d) => d.scope === "line" && d.lineId === l.lineId).map((d) => ({ id: d.id, kind: d.kind, value: d.value, reason: d.reason, existing: true })),
       };
@@ -1163,7 +1230,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
             <div className="choices" style={{ marginTop: ".8em" }}><button onClick={() => void record(linked.orderId, { type: "LineFired", lineId: line.sent!.lineId, ...(staff ? { byName: staff.name } : {}) }).then(() => { patch((x) => ({ ...x, hold: undefined })); notify(`${line.item.name} sent to the kitchen.`); setDialog(null); })}>Fire this item to the kitchen now</button></div>
           )}
           <div className="settingsgroup" style={{ marginTop: ".8em" }}>
-            {!line.sent && line.item.options?.length ? <button onClick={() => { setDialog(null); setEditing(line); }}>Edit modifiers</button> : null}
+            {!line.sent && (line.item.options?.length || line.build) ? <button onClick={() => { setDialog(null); setEditing(line); }}>Edit modifiers</button> : null}
             {!line.sent && <button onClick={() => { setDialog(null); setNoteFor({ scope: "line", key: line.key }); }}>{line.note ? "Edit note" : "Add a note for the kitchen"}</button>}
             {staff && <button onClick={() => { setDialog(null); setSheet({ scope: "line", key: line.key }); }}>Discount or change the price</button>}
             {line.discounts?.map((d) => <button key={d.id} onClick={() => patch((x) => ({ ...x, discounts: (x.discounts ?? []).filter((y) => y.id !== d.id) }))}>Remove discount · {d.kind === "percent" ? `${d.value}%` : formatMoney(d.value)} ({d.reason})</button>)}
@@ -1324,7 +1391,13 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
           </div>
         );
       })()}
-      {editing && (
+      {editing && editing.build && hasBuilder(editing.item.builder) && (
+        <div className="tillbuilder">
+          <BuilderSheet kiosk cta="Save changes" name={editing.item.name} description={editing.item.description} baseCents={basePriceFor(editing.item, isMember)} spec={editing.item.builder} initial={editing.build} initialNote={editing.note ?? ""}
+            onClose={() => setEditing(null)} onAdd={(build, note) => { changeBuilt(editing, build, note); setEditing(null); }} />
+        </div>
+      )}
+      {editing && !editing.build && (
         <TillOptions
           name={editing.item.name}
           description={editing.item.description}
@@ -1338,7 +1411,13 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
           }}
         />
       )}
-      {picking && (
+      {picking && hasBuilder(picking.builder) && (
+        <div className="tillbuilder">
+          <BuilderSheet kiosk cta="Add to order" name={picking.name} description={picking.description} baseCents={basePriceFor(picking, isMember)} spec={picking.builder}
+            onClose={() => setPicking(null)} onAdd={(build, note) => { addBuilt(picking, build, note); setPicking(null); }} />
+        </div>
+      )}
+      {picking && !hasBuilder(picking.builder) && (
         <TillOptions
           name={picking.name}
           description={picking.description}

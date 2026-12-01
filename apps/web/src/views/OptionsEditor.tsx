@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { OPTION_PREFIXES, PREFIX_LABEL, comboSaving, formatMoney, isCombo, validateOptions, type Catalog, type OptionChoice, type OptionGroup, type Product } from "@pos/core";
+import { OPTION_PREFIXES, PREFIX_LABEL, SPLIT_MAX_PARTS, SPLIT_MIN_PARTS, comboSaving, formatMoney, isCombo, validateOptions, type Catalog, type OptionChoice, type OptionGroup, type Product } from "@pos/core";
 
 const uid = (p: string) => `${p}${Math.random().toString(36).slice(2, 7)}`;
 const toCents = (t: string): number | null => {
@@ -50,6 +50,7 @@ export function OptionsEditor({ product, catalog, onSave, onClose }: Props) {
     patch(gi, (g) => (g.choices.some((c) => c.productId === productId) ? g : { ...g, choices: [...g.choices, { id: productId, name: part.name, priceCents: 0, productId, ...(g.choices.length ? {} : { default: true }) }] }));
   };
 
+  const anySplit = groups.some((g) => g.split);
   const clean = (): OptionGroup[] =>
     groups.map((g) => {
       const { _slot, ...rest } = g as OptionGroup & { _slot?: boolean };
@@ -59,7 +60,9 @@ export function OptionsEditor({ product, catalog, onSave, onClose }: Props) {
         name: rest.name.trim(),
         required: rest.kind === "single" ? rest.required : false,
         variant: rest.kind === "single" && rest.required && rest.variant ? true : undefined,
-        choices: rest.choices.map((c) => ({ ...c, name: c.name.trim(), default: rest.kind === "single" && rest.required ? c.default : undefined })),
+        // Splitting into parts is for choose-one and choose-any groups that are not the item's size; only a size sets its own number of parts.
+        split: rest.split && rest.kind !== "qty" && !(rest.kind === "single" && rest.required && rest.variant) && !rest.choices.some((c) => c.productId) ? rest.split : undefined,
+        choices: rest.choices.map((c) => ({ ...c, name: c.name.trim(), default: rest.kind === "single" && rest.required ? c.default : undefined, splitParts: rest.kind === "single" && rest.required && rest.variant && anySplit ? c.splitParts : undefined })),
       };
     });
 
@@ -114,6 +117,22 @@ export function OptionsEditor({ product, catalog, onSave, onClose }: Props) {
                   {g.kind === "single" && g.required && (
                     <label title="Each choice is its own line in the bag, e.g. Hot and Iced coffee."><input type="checkbox" checked={!!g.variant} onChange={(e) => patch(gi, (x) => ({ ...x, variant: e.target.checked || undefined }))} /> Variant</label>
                   )}
+                  {g.kind !== "qty" && !g.variant && (
+                    <>
+                      <label title="For a pizza or cake: a choice can go on some parts of the item instead of all of it. Choose one = each part takes one (flavours). Choose any = a choice goes on any parts (toppings).">
+                        <input type="checkbox" aria-label="Can be split into parts" checked={!!g.split} onChange={(e) => patch(gi, (x) => ({ ...x, split: e.target.checked ? { parts: groups.find((o) => o.split)?.split?.parts ?? 2 } : undefined }))} /> Split into parts
+                      </label>
+                      {g.split && (
+                        <>
+                          <label title={`How many equal parts the item is cut into: 2 for halves, 8 for eight slices (${SPLIT_MIN_PARTS} to ${SPLIT_MAX_PARTS}). Every group that splits on this item uses the same number.`}>Parts <input style={{ width: 52 }} inputMode="numeric" aria-label="Number of parts" value={g.split.parts || ""}
+                            onChange={(e) => { const n = Math.floor(Number(e.target.value.replace(/\D/g, "")) || 0); setGroups((cur) => cur.map((x) => (x.split ? { ...x, split: { ...x.split, parts: n } } : x))); }} /></label>
+                          <label title="Off: a choice on some parts costs that share of its price (half the pizza = half the price). On: it costs its full price however it is split.">
+                            <input type="checkbox" aria-label="Charge full price on a part" checked={!!g.split.fullPrice} onChange={(e) => patch(gi, (x) => ({ ...x, split: { parts: x.split!.parts, ...(e.target.checked ? { fullPrice: true } : {}) } }))} /> Full price on a part
+                          </label>
+                        </>
+                      )}
+                    </>
+                  )}
                 </div>
               )}
               {slot && <div className="muted oe-note">Customer picks one. The ● part is what they get unless they change it. One part only = a fixed part.</div>}
@@ -131,6 +150,10 @@ export function OptionsEditor({ product, catalog, onSave, onClose }: Props) {
                   <span className="oe-plus">+<input inputMode="decimal" placeholder="0.00" aria-label="Top-up price" value={prices[`${g.id}/${c.id}`] ?? (c.priceCents ? (c.priceCents / 100).toFixed(2) : "")}
                     onChange={(e) => { setPrices((p) => ({ ...p, [`${g.id}/${c.id}`]: e.target.value })); const v = toCents(e.target.value); if (v !== null) patchChoice(gi, ci, (x) => ({ ...x, priceCents: v })); }} /></span>
                   {g.variant && <input className="oe-code" style={{ width: 130 }} placeholder="Barcode / SKU" maxLength={40} aria-label={`Barcode for ${c.name || "this choice"}`} title="This variant's own barcode: scanning it adds the item as this variant." value={c.barcode ?? ""} onChange={(e) => patchChoice(gi, ci, (x) => { const v = e.target.value.trim(); const { barcode: _b, ...rest } = x; return v ? { ...rest, barcode: v } : rest; })} />}
+                  {g.variant && anySplit && (
+                    <input style={{ width: 74 }} inputMode="numeric" placeholder="Parts" aria-label={`Parts for ${c.name || "this size"}`} title="How many parts an item of this size is cut into, when it differs from the number set on the split group (a small cake in 4, a large one in 8). Leave empty to use that number."
+                      value={c.splitParts ?? ""} onChange={(e) => patchChoice(gi, ci, (x) => { const n = Math.floor(Number(e.target.value.replace(/\D/g, "")) || 0); const { splitParts: _p, ...rest } = x; void _p; return n ? { ...rest, splitParts: n } : rest; })} />
+                  )}
                   {!slot && g.kind !== "single" && (
                     <select aria-label="Kitchen instruction" title="An instruction about the item's usual ingredients: No onion, Side sauce, Only, Lite. It changes the ticket, not the price or stock." value={c.prefix ?? ""} onChange={(e) => patchChoice(gi, ci, (x) => ({ ...x, prefix: (e.target.value || undefined) as OptionChoice["prefix"] }))}>
                       <option value="">No instruction</option>

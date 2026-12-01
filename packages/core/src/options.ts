@@ -18,6 +18,8 @@ export interface OptionChoice {
   productId?: string;
   /** An instruction about the item's standard ingredients (14 Nov handout 1.3): No = leave it out, Side = serve it separately, Only = only this one, Lite = less of it. Preparation only: it never changes stock unless mapped in setup. */
   prefix?: OptionPrefix;
+  /** In a variant group (a size): how many parts an item of this size is cut into, when it differs from the split group's own number (a small cake in 4, a large one in 8). */
+  splitParts?: number;
 }
 
 export type OptionPrefix = "no" | "side" | "only" | "lite";
@@ -41,14 +43,29 @@ export interface OptionGroup {
   min?: number;
   /** multi / qty groups: the first N units picked, in the order they were picked, are free; every later unit pays its own price (handout 1.3). Live: remove a free unit and the earliest paid one becomes free. */
   free?: number;
+  /**
+   * Split modifiers (Revel's "Allow Split Modifiers", taken past halves): the item is cut into `parts` equal parts (2 = halves, 8 = eight slices) and
+   * a choice in this group can go on some of them instead of the whole item. One order line then carries several flavours or toppings.
+   *  - a choose-one group: each part takes exactly one choice (flavours of a cake). Required = every part must be given one.
+   *  - a choose-any group: a choice goes on the whole item or on any parts (toppings of a pizza); two choices may share a part.
+   * Price: a choice on k of n parts costs k/n of its price, unless `fullPrice` (Revel's "Charge Full Price for Split Modifiers") is set.
+   * Not for quantity groups or variant groups.
+   */
+  split?: { parts: number; fullPrice?: boolean };
   choices: OptionChoice[];
 }
+
+/** The fewest and most parts an item can be cut into. */
+export const SPLIT_MIN_PARTS = 2;
+export const SPLIT_MAX_PARTS = 16;
 
 /** What the customer or till picks. Only ids and counts: names and prices are filled in by whoever prices the order. */
 export interface ChosenOptionInput {
   groupId: string;
   choiceId: string;
   qty?: number;
+  /** Split modifiers: the parts this choice is on, numbered from 1 (first half = [1] of 2; slices 1 to 3 of 8 = [1,2,3]). Left out = the whole item. */
+  parts?: number[];
 }
 
 /** A chosen option with its name and price frozen, as stored on an order line. */
@@ -64,14 +81,42 @@ export interface ChosenOption {
   prefix?: OptionPrefix;
   /** The item's own variation (Hot / Iced, Small / Large), not an add-on: the receipt prints it under the item's name. */
   variant?: boolean;
+  /** Split modifiers: the parts it is on and how many parts the item has. `priceCents` is then what was charged for that share, already worked out. */
+  parts?: number[];
+  ofParts?: number;
 }
 
-export type OptionError = "unknown_option" | "option_sold_out" | "missing_required" | "too_many_options" | "too_few_options" | "bad_option_quantity";
+/** bad_split: parts given where the group does not split, a part that does not exist, two choose-one choices on the same part, or (required) a part left without a choice. */
+export type OptionError = "unknown_option" | "option_sold_out" | "missing_required" | "too_many_options" | "too_few_options" | "bad_option_quantity" | "bad_split";
 
 export const MAX_EACH_DEFAULT = 5;
 export const QTY_MAX_DEFAULT = 10;
 
 export type Resolved = { ok: true; options: ChosenOption[]; extraCents: Cents; key: string } | { ok: false; error: OptionError; groupId?: string };
+
+/** How many parts a split group's item is cut into for this selection: the chosen size's own number when it has one, else the group's. */
+export function splitPartsFor(groups: readonly OptionGroup[] | undefined, group: OptionGroup, input: readonly ChosenOptionInput[] = []): number {
+  for (const g of groups ?? []) {
+    if (!g.variant) continue;
+    const c = g.choices.find((x) => x.splitParts && input.some((s) => s.groupId === g.id && s.choiceId === x.id));
+    if (c?.splitParts) return c.splitParts;
+  }
+  return group.split?.parts ?? 1;
+}
+
+/**
+ * What each split choice in one group costs: k of n parts is k/n of the price. Shares rarely divide into whole cents, so the group's shares are
+ * rounded together by largest remainder: they add up to the rounded total of the exact shares, and no share is more than a cent from its own.
+ * (The same method as combo allocation: money is whole cents and the parts must add up.) Earlier picks win a tie.
+ */
+export function splitShares(items: ReadonlyArray<{ priceCents: Cents; parts: number; ofParts: number }>): Cents[] {
+  const exact = items.map((i) => (i.priceCents * i.parts) / i.ofParts);
+  const out = exact.map((x) => Math.floor(x + 1e-9));
+  let left = Math.round(exact.reduce((n, x) => n + x, 0)) - out.reduce((n, x) => n + x, 0);
+  const order = exact.map((x, i) => ({ i, frac: x - Math.floor(x + 1e-9) })).filter((x) => x.frac > 1e-9).sort((a, b) => b.frac - a.frac || a.i - b.i);
+  for (const o of order) { if (left <= 0) break; out[o.i]! += 1; left -= 1; }
+  return out;
+}
 
 /**
  * Check a selection against the item's option groups and price it. The same call runs on the server
@@ -81,6 +126,7 @@ export function resolveOptions(groups: readonly OptionGroup[] | undefined, input
   const byGroup = new Map<string, Map<string, number>>();
   const freeBy = new Map<string, Map<string, number>>(); // group -> choice -> units that fell inside the free allowance
   const freeLeft = new Map<string, number>();
+  const partsBy = new Map<string, Map<string, number[]>>(); // group -> choice -> the parts it is on (split choices only)
   for (const sel of input) {
     const group = groups?.find((g) => g.id === sel.groupId);
     const choice = group?.choices.find((c) => c.id === sel.choiceId);
@@ -88,7 +134,20 @@ export function resolveOptions(groups: readonly OptionGroup[] | undefined, input
     const qty = sel.qty ?? 1;
     if (!Number.isInteger(qty) || qty < 1) return { ok: false, error: "bad_option_quantity", groupId: group.id };
     if (choice.soldOut) return { ok: false, error: "option_sold_out", groupId: group.id };
+    if (sel.parts !== undefined) {
+      const n = group.split && group.kind !== "qty" && !group.variant ? splitPartsFor(groups, group, input) : 0;
+      const ps = [...new Set(sel.parts)];
+      if (!n || qty !== 1 || !ps.length || ps.length !== sel.parts.length || ps.some((x) => !Number.isInteger(x) || x < 1 || x > n)) return { ok: false, error: "bad_split", groupId: group.id };
+      const pm = partsBy.get(group.id) ?? new Map<string, number[]>();
+      const have = pm.get(choice.id);
+      // The same choice named twice with different parts is one choice on all of them; naming a part twice is a mistake.
+      if (have?.some((x) => ps.includes(x))) return { ok: false, error: "bad_split", groupId: group.id };
+      pm.set(choice.id, [...(have ?? []), ...ps].sort((a, b) => a - b));
+      partsBy.set(group.id, pm);
+      if (have) continue; // already counted as one unit of this group
+    } else if (partsBy.get(group.id)?.has(choice.id)) return { ok: false, error: "bad_split", groupId: group.id }; // on the whole item AND on some parts
     const m = byGroup.get(group.id) ?? new Map<string, number>();
+    if (sel.parts === undefined && m.has(choice.id) && partsBy.get(group.id)?.has(choice.id)) return { ok: false, error: "bad_split", groupId: group.id };
     m.set(choice.id, (m.get(choice.id) ?? 0) + qty);
     byGroup.set(group.id, m);
     // The free allowance is used up in the order the units were picked, one unit at a time.
@@ -109,10 +168,22 @@ export function resolveOptions(groups: readonly OptionGroup[] | undefined, input
   let extra = 0;
   for (const g of groups ?? []) {
     const picked = byGroup.get(g.id);
-    const total = picked ? [...picked.values()].reduce((n, q) => n + q, 0) : 0;
+    const split = partsBy.get(g.id);
+    const n = split ? splitPartsFor(groups, g, input) : 0;
+    // A choice on every part is simply on the whole item.
+    if (split) for (const [cid, ps] of [...split]) if (ps.length === n) split.delete(cid);
+    const total = picked ? [...picked.values()].reduce((x, q) => x + q, 0) : 0;
     if (g.kind === "single") {
-      if (total > 1) return { ok: false, error: "too_many_options", groupId: g.id };
-      if (total === 0 && g.required) return { ok: false, error: "missing_required", groupId: g.id };
+      if (split?.size) {
+        // Each part takes one choice: nothing on the whole item beside them, no part given twice, and (required) no part left empty.
+        if (total !== split.size) return { ok: false, error: "bad_split", groupId: g.id };
+        const all = [...split.values()].flat();
+        if (new Set(all).size !== all.length) return { ok: false, error: "bad_split", groupId: g.id };
+        if (g.required && all.length !== n) return { ok: false, error: "missing_required", groupId: g.id };
+      } else {
+        if (total > 1) return { ok: false, error: "too_many_options", groupId: g.id };
+        if (total === 0 && g.required) return { ok: false, error: "missing_required", groupId: g.id };
+      }
     } else {
       const max = g.max ?? (g.kind === "multi" ? g.choices.length : QTY_MAX_DEFAULT);
       if (total > max) return { ok: false, error: "too_many_options", groupId: g.id };
@@ -122,16 +193,81 @@ export function resolveOptions(groups: readonly OptionGroup[] | undefined, input
         if (g.kind === "qty" && q > (g.maxEach ?? MAX_EACH_DEFAULT)) return { ok: false, error: "bad_option_quantity", groupId: g.id };
       }
     }
+    // What each split choice is charged: its share of the price, the group's shares rounded together (unless the shop charges the full price).
+    const splitChoices = g.choices.filter((c) => picked?.get(c.id) && split?.has(c.id));
+    const shares = g.split?.fullPrice ? splitChoices.map((c) => c.priceCents) : splitShares(splitChoices.map((c) => ({ priceCents: c.priceCents, parts: split!.get(c.id)!.length, ofParts: n })));
     for (const c of g.choices) {
       const q = picked?.get(c.id);
       if (!q) continue;
       const free = freeBy.get(g.id)?.get(c.id) ?? 0;
-      options.push({ group: g.name, name: c.name, qty: q, priceCents: c.priceCents, ...(c.productId ? { productId: c.productId } : {}), ...(free ? { freeQty: free } : {}), ...(c.prefix ? { prefix: c.prefix } : {}), ...(g.variant ? { variant: true } : {}) });
-      extra += c.priceCents * (q - free);
-      keyParts.push(`${g.id}:${c.id}:${q}`);
+      const ps = split?.get(c.id);
+      const price = ps ? shares[splitChoices.indexOf(c)]! : c.priceCents;
+      options.push({ group: g.name, name: c.name, qty: q, priceCents: price, ...(c.productId ? { productId: c.productId } : {}), ...(free ? { freeQty: free } : {}), ...(c.prefix ? { prefix: c.prefix } : {}), ...(g.variant ? { variant: true } : {}), ...(ps ? { parts: ps, ofParts: n } : {}) });
+      extra += price * (q - free);
+      keyParts.push(`${g.id}:${c.id}:${q}${ps ? `@${ps.join(".")}/${n}` : ""}`);
     }
   }
   return { ok: true, options, extraCents: extra, key: keyParts.join("|") };
+}
+
+const allParts = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
+const tidy = (parts: number[]) => [...new Set(parts)].sort((a, b) => a - b);
+
+/**
+ * A screen's tap on a choice in a split group, with the parts picked on the diagram (`active`; none = the whole item). Returns the new selection.
+ *  - choose-one group (flavours): the choice takes those parts, and whatever was on them gives them up. On the whole item it replaces everything
+ *    (or, already there and not required, comes off).
+ *  - choose-any group (toppings): the choice goes on those parts, or comes off them if it was already on all of them. On the whole item it toggles.
+ * The choice keeps its place in the selection, so a free allowance still follows the order things were first picked.
+ */
+export function pickSplit(groups: readonly OptionGroup[] | undefined, sel: readonly ChosenOptionInput[], group: OptionGroup, choiceId: string, active: readonly number[]): ChosenOptionInput[] {
+  const n = splitPartsFor(groups, group, sel);
+  const want = tidy(active.filter((p) => Number.isInteger(p) && p >= 1 && p <= n));
+  const whole = want.length === 0 || want.length === n;
+  const isMine = (s: ChosenOptionInput) => s.groupId === group.id && s.choiceId === choiceId;
+  const mine = sel.find(isMine);
+  const entry = (parts: number[]): ChosenOptionInput => ({ groupId: group.id, choiceId, ...(parts.length === n ? {} : { parts }) });
+  const place = (list: ChosenOptionInput[], e: ChosenOptionInput | null): ChosenOptionInput[] => {
+    const at = sel.findIndex(isMine);
+    const before = at < 0 ? list.length : sel.slice(0, at).filter((s) => list.includes(s)).length;
+    const out = [...list];
+    if (e) out.splice(Math.min(before, out.length), 0, e);
+    return out;
+  };
+  if (group.kind === "single") {
+    const outside = sel.filter((s) => s.groupId !== group.id);
+    if (whole) return mine && !mine.parts && !group.required ? outside : [...outside, entry(allParts(n))];
+    // The other choices of this group give up the parts being taken; one left with none comes off.
+    const kept = sel.flatMap((s): ChosenOptionInput[] => {
+      if (s.groupId !== group.id) return [s];
+      if (isMine(s)) return [];
+      const left = (s.parts ?? allParts(n)).filter((p) => !want.includes(p));
+      return left.length ? [{ groupId: s.groupId, choiceId: s.choiceId, ...(left.length === n ? {} : { parts: left }) }] : [];
+    });
+    return [...kept, entry(tidy([...(mine ? mine.parts ?? allParts(n) : []), ...want]))];
+  }
+  const others = sel.filter((s) => !isMine(s));
+  if (whole) return mine && !mine.parts ? others : place(others, entry(allParts(n)));
+  const have = mine ? mine.parts ?? allParts(n) : [];
+  const parts = want.every((p) => have.includes(p)) ? have.filter((p) => !want.includes(p)) : tidy([...have, ...want]);
+  return place(others, parts.length ? entry(parts) : null);
+}
+
+/** After the size changes: choices placed on parts are dropped when the new size is cut into a different number of parts (their part numbers no longer mean the same). */
+export function keepValidSplits(groups: readonly OptionGroup[] | undefined, before: readonly ChosenOptionInput[], after: readonly ChosenOptionInput[]): ChosenOptionInput[] {
+  return after.filter((s) => {
+    if (!s.parts) return true;
+    const g = groups?.find((x) => x.id === s.groupId);
+    return !!g && splitPartsFor(groups, g, before) === splitPartsFor(groups, g, after);
+  });
+}
+
+/** Which choice each part of a choose-one split group has so far (part number -> choice id); a part with nothing is left out. */
+export function partsMap(groups: readonly OptionGroup[] | undefined, sel: readonly ChosenOptionInput[], group: OptionGroup): Map<number, string[]> {
+  const n = splitPartsFor(groups, group, sel);
+  const out = new Map<number, string[]>();
+  for (const s of sel) if (s.groupId === group.id) for (const p of s.parts ?? allParts(n)) out.set(p, [...(out.get(p) ?? []), s.choiceId]);
+  return out;
 }
 
 /** The selection a customer starts with: the default (or first available) choice of each required single group. */
@@ -162,9 +298,26 @@ export function priceRange(baseCents: Cents, groups: readonly OptionGroup[] | un
 /** Short lines describing a line's options, for tickets and receipts: "Cold", "Sunny Side Egg x2". */
 export function optionLines(options: readonly ChosenOption[] | undefined): string[] {
   return (options ?? []).map((o) => {
-    const name = o.prefix ? `${PREFIX_LABEL[o.prefix]} ${o.name}` : o.name;
+    const name = `${o.prefix ? `${PREFIX_LABEL[o.prefix]} ${o.name}` : o.name}${o.parts && o.ofParts ? ` (${partsLabel(o.parts, o.ofParts)})` : ""}`;
     return o.qty > 1 ? `${name} x${o.qty}` : name;
   });
+}
+
+/**
+ * Which parts a split choice is on, in words: "1st half" / "2nd half" for an item cut in two (Revel's wording); otherwise the part numbers with
+ * runs joined, out of how many: "1-3 of 8", "1, 3, 5-6 of 8". The kitchen reads this to know where each flavour goes.
+ */
+export function partsLabel(parts: readonly number[], ofParts: number): string {
+  const ps = [...parts].sort((a, b) => a - b);
+  if (ofParts === 2 && ps.length === 1) return ps[0] === 1 ? "1st half" : "2nd half";
+  const runs: string[] = [];
+  for (let i = 0; i < ps.length; i++) {
+    let j = i;
+    while (j + 1 < ps.length && ps[j + 1] === ps[j]! + 1) j++;
+    runs.push(j > i ? `${ps[i]}-${ps[j]}` : `${ps[i]}`);
+    i = j;
+  }
+  return `${runs.join(", ")} of ${ofParts}`;
 }
 
 /** A combo is an item whose choices stand for other menu items (a main, a side, a drink). */

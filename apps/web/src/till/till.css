@@ -483,3 +483,18 @@
 .signin-who > .t-link { display: block; margin: .3em auto; }
 .signin-names button small { color: #7a878c; }
 .signin-alt .t-link, .signin-who > .t-link { text-decoration: none; font-weight: 600; }
+
+/*
+ * Build-your-own on the till: the same builder screen the kiosk and the phone shop use (one flow for customer and cashier), in the till's colours
+ * and as a panel over the till, wide enough for a tablet, so it reads as part of the till and not as the customer's page.
+ */
+.tillbuilder { --shop-max: 760px; --brand: #078dbe; --brand-ink: #fff; --accent: #078dbe; --soft: #e3f3f9; --selected: #e3f3f9; --page: #fafcfd; --line: #d5dde0; --ink: #303b40; }
+.tillbuilder .opt-back { z-index: 60; background: rgba(8, 42, 58, .55); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; align-items: center; }
+.tillbuilder .opt-sheet { height: min(100dvh, 94dvh); background: var(--page); border-radius: 14px; overflow: hidden; box-shadow: 0 18px 50px rgba(0, 0, 0, .35); color: var(--ink); }
+.tillbuilder .opt-body { overflow-y: auto; }
+.tillbuilder .opt-foot { background: #fff; gap: 12px; }
+.tillbuilder .opt-cancel { flex: 0 0 auto; min-height: 52px; padding: 0 22px; border-radius: 12px; border: 1.5px solid var(--line); background: #fff; color: var(--ink); font-size: 17px; font-weight: 600; cursor: pointer; }
+.tillbuilder .opt-cta { min-height: 52px; border-radius: 12px; font-size: 18px; background: linear-gradient(#31b0d0, #0085b6); color: #fff; }
+.tillbuilder .opt-cta:disabled { background: #b9cfd8; }
+@media (max-width: 760px) { .tillbuilder .opt-sheet { height: 100dvh; border-radius: 0; } }
+.tillbuilder .opt-pills button:not(.on) { background: #eef3f5; }

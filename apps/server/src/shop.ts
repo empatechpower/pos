@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { applyOutletMenu, applyStockToMenu, orderConsumption, shortfalls, availabilityOf, menuFor, priceBuild, hasBuilder, type BuildInput, type StoredBuild, isValidSlot, pickupSlots, localParts, lastBoundaryAt, menuState, cleanNote, collectionNumber, confirmedPaid, newId, optionLines, orderTotals, totalsLines, queueView, quoteOrder, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type OrderEvent, type OrderState } from "@pos/core";
+import { type ChosenOptionInput, applyOutletMenu, applyStockToMenu, orderConsumption, shortfalls, availabilityOf, menuFor, priceBuild, hasBuilder, type BuildInput, type StoredBuild, isValidSlot, pickupSlots, localParts, lastBoundaryAt, menuState, cleanNote, collectionNumber, confirmedPaid, newId, optionLines, orderTotals, totalsLines, queueView, quoteOrder, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type OrderEvent, type OrderState } from "@pos/core";
 import { audit, type Permission } from "./auth.js";
 import type { BrandStore } from "./brand.js";
 import type { CatalogStore, PgCatalogStore } from "./catalog.js";
@@ -53,6 +53,12 @@ interface ShopDeps {
   alertWatchMs?: number;
 }
 
+/** One option pick as a client sent it: ids, a count, and (split modifiers) the parts it is on. Whether those are allowed is decided when the order is priced. */
+const cleanPick = (o: { groupId?: unknown; choiceId?: unknown; qty?: unknown; parts?: unknown } | null | undefined): ChosenOptionInput => ({
+  groupId: String(o?.groupId ?? ""), choiceId: String(o?.choiceId ?? ""),
+  ...(o?.qty === undefined ? {} : { qty: Number(o.qty) }),
+  ...(Array.isArray(o?.parts) ? { parts: o!.parts.slice(0, 16).map((x) => Number(x)) } : {}),
+});
 /** Only ids and counts are read from a client's build; names, prices and rules come from the menu. */
 function cleanBuild(raw: unknown): BuildInput | undefined {
   if (!raw || typeof raw !== "object") return undefined;
@@ -582,7 +588,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
 
   interface OrderBody {
     channelId?: string;
-    items?: Array<{ productId?: string; qty?: number; note?: string; build?: BuildInput; options?: Array<{ groupId?: string; choiceId?: string; qty?: number }> }>;
+    items?: Array<{ productId?: string; qty?: number; note?: string; build?: BuildInput; options?: Array<{ groupId?: string; choiceId?: string; qty?: number; parts?: number[] }> }>;
     customerName?: string;
     customerPhone?: string;
     spot?: string;
@@ -618,7 +624,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       note: cleanNote(i?.note),
       build: cleanBuild(i?.build),
       // Only ids and counts are read; any name or price a client sends here is ignored.
-      options: (Array.isArray(i?.options) ? i.options.slice(0, 40) : []).map((o) => ({ groupId: String(o?.groupId ?? ""), choiceId: String(o?.choiceId ?? ""), qty: o?.qty === undefined ? undefined : Number(o.qty) })),
+      options: (Array.isArray(i?.options) ? i.options.slice(0, 40) : []).map(cleanPick),
     }));
 
     // Quick service takes no table. Table service takes dine-in only, at one of the shop's own tables (any table name when it has no list).
@@ -928,7 +934,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     return /^[\w-]{8,64}$/.test(key) ? `a:${key}` : null;
   };
 
-  interface CartLine { lineId: string; productId: string; qty: number; note?: string; build?: BuildInput; options?: Array<{ groupId: string; choiceId: string; qty?: number }>; /** Frozen at add or update: what the customer was shown. */ snapshot?: StoredBuild; unitCents?: number }
+  interface CartLine { lineId: string; productId: string; qty: number; note?: string; build?: BuildInput; options?: ChosenOptionInput[]; /** Frozen at add or update: what the customer was shown. */ snapshot?: StoredBuild; unitCents?: number }
 
   /** One line against the menu as it stands now: still sellable, still valid, with its price split. A problem flags the line; it is never silently dropped or changed. */
   const judgeLine = (v: OutletView, channelId: string, l: CartLine, member = false) => {
@@ -1014,7 +1020,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     const channelId = defaultChannel(v.cat, b.channelId);
     const qty = Number(b.qty ?? 1);
     if (!Number.isInteger(qty) || qty < 1 || qty > MAX_QTY_LINE) return reply.code(400).send({ error: "bad_quantity" });
-    const line: CartLine = { lineId: newId(), productId: String(b.productId ?? ""), qty, note: cleanNote(b.note) || undefined, build: cleanBuild(b.build), options: Array.isArray(b.options) ? b.options.slice(0, 40).map((o) => ({ groupId: String(o?.groupId ?? ""), choiceId: String(o?.choiceId ?? ""), qty: o?.qty === undefined ? undefined : Number(o.qty) })) : undefined };
+    const line: CartLine = { lineId: newId(), productId: String(b.productId ?? ""), qty, note: cleanNote(b.note) || undefined, build: cleanBuild(b.build), options: Array.isArray(b.options) ? b.options.slice(0, 40).map(cleanPick) : undefined };
     const refused = checkNewLine(v, channelId, line, reply);
     if (refused) return refused;
     const lines = await loadCart(owner, v.outlet.id);
@@ -1076,13 +1082,13 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
   });
 
   /** Check a typed code against a cart before ordering: accepted with what it takes off, or rejected with the reason. Never a silent failure. */
-  app.post<{ Body: { outletId?: string; channelId?: string; items?: Array<{ productId?: string; qty?: number; note?: string; build?: BuildInput; options?: Array<{ groupId?: string; choiceId?: string; qty?: number }> }>; code?: string } }>("/api/shop/promo/validate", async (req, reply) => {
+  app.post<{ Body: { outletId?: string; channelId?: string; items?: Array<{ productId?: string; qty?: number; note?: string; build?: BuildInput; options?: Array<{ groupId?: string; choiceId?: string; qty?: number; parts?: number[] }> }>; code?: string } }>("/api/shop/promo/validate", async (req, reply) => {
     if (limited(readLimit, req, reply)) return;
     const b = req.body ?? {};
     if (!Array.isArray(b.items)) return reply.code(400).send({ error: "items are required" });
     const v = await outletView(b.outletId);
     const member = members ? await members.fromToken(bearer(req)) : null;
-    const items = b.items.map((i) => ({ productId: String(i?.productId ?? ""), qty: Number(i?.qty), note: cleanNote(i?.note), build: cleanBuild(i?.build), options: (Array.isArray(i?.options) ? i.options.slice(0, 40) : []).map((o) => ({ groupId: String(o?.groupId ?? ""), choiceId: String(o?.choiceId ?? ""), qty: o?.qty === undefined ? undefined : Number(o.qty) })) }));
+    const items = b.items.map((i) => ({ productId: String(i?.productId ?? ""), qty: Number(i?.qty), note: cleanNote(i?.note), build: cleanBuild(i?.build), options: (Array.isArray(i?.options) ? i.options.slice(0, 40) : []).map(cleanPick) }));
     const base = quoteOrder(v.cat, cfgOf(v.outlet.id), { outletId: v.outlet.id, channelId: defaultChannel(v.cat, b.channelId), member: !!member }, items, null, null);
     if (!base.ok) return reply.code(400).send({ error: base.error, productId: base.productId });
     const verdict = await judgePromo(d.db, merchantId, b.code, { now: v.nowMs, subtotalCents: base.priced.subtotal, memberId: member?.id ?? null });

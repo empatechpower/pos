@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { tx } from "../shopI18n";
-import { MAX_NOTE, PREFIX_LABEL, defaultSelection, formatMoney, resolveOptions, type ChosenOptionInput, type OptionGroup } from "@pos/core";
+import { MAX_NOTE, PREFIX_LABEL, defaultSelection, formatMoney, resolveOptions, type ChosenOptionInput, type OptionGroup, keepValidSplits, partsLabel, partsMap, pickSplit, splitPartsFor } from "@pos/core";
+import { PART_COLOURS, PartsPicker } from "../till/PartsPicker";
 
 interface Props {
   name: string;
@@ -28,6 +29,8 @@ const MAX_EACH = 5;
 const MAX_QTY = 20;
 const countOf = (sel: ChosenOptionInput[], g: string, c: string) => sel.filter((s) => s.groupId === g && s.choiceId === c).reduce((n, s) => n + (s.qty ?? 1), 0);
 
+const colourOf = (g: OptionGroup, choiceId: string) => PART_COLOURS[Math.max(0, g.choices.findIndex((c) => c.id === choiceId)) % PART_COLOURS.length]!;
+
 /**
  * The customise screen: choose-one groups as pills, "pick any" as toggles, extras as steppers. The total and
  * the Add button follow the same rules the server applies, so what is shown is what is charged.
@@ -45,7 +48,19 @@ export function OptionSheet({ name, description, photoUrl, baseCents, groups, in
     const r2 = resolveOptions(groups, [...sel.filter((s) => s.groupId !== g.id), { groupId: g.id, choiceId }]);
     return baseCents + (r2.ok ? r2.extraCents : (g.choices.find((c) => c.id === choiceId)?.priceCents ?? 0));
   };
-  const pickOne = (g: OptionGroup, choiceId: string) => setSel((cur) => [...cur.filter((s) => s.groupId !== g.id), { groupId: g.id, choiceId }]);
+  // Split groups (a pizza's toppings, a cake's flavours): the slices tapped on each group's diagram, which that group's next choice goes on.
+  const [active, setActive] = useState<Record<string, number[]>>({});
+  const pickOne = (g: OptionGroup, choiceId: string) => {
+    if (g.variant) setActive({});
+    setSel((cur) => {
+      const next = [...cur.filter((s) => s.groupId !== g.id), { groupId: g.id, choiceId }];
+      if (!g.variant) return next;
+      // A size cut into a different number of slices drops what was placed on slices, and each such group starts from its usual choice again.
+      const kept = keepValidSplits(groups, cur, next);
+      return [...kept, ...defaultSelection(groups).filter((d) => !kept.some((k) => k.groupId === d.groupId))];
+    });
+  };
+  const pickOnParts = (g: OptionGroup, choiceId: string) => { setSel((cur) => pickSplit(groups, cur, g, choiceId, active[g.id] ?? [])); setActive((a) => ({ ...a, [g.id]: [] })); };
   const toggle = (g: OptionGroup, choiceId: string) =>
     setSel((cur) => (countOf(cur, g.id, choiceId) ? cur.filter((s) => !(s.groupId === g.id && s.choiceId === choiceId)) : [...cur, { groupId: g.id, choiceId }]));
   const step = (g: OptionGroup, choiceId: string, d: number) =>
@@ -78,26 +93,36 @@ export function OptionSheet({ name, description, photoUrl, baseCents, groups, in
           {groups.map((g) => {
             const max = g.max ?? (g.kind === "multi" ? g.choices.length : 10);
             const full = g.kind !== "single" && used(g) >= max;
+            const splitN = g.split && g.kind !== "qty" && !g.variant ? splitPartsFor(groups, g, sel) : 0;
+            const onPart = splitN ? partsMap(groups, sel, g) : null;
             return (
               <section key={g.id} className="opt-group">
                 <div className="opt-gh">
                   <b>{g.name}</b>
                   <span className="muted">{g.kind === "single" ? (g.required ? tx("Choose 1") : tx("Choose up to 1")) : (g.min ?? 0) > 0 ? tx("Choose {a} to {b}", { a: g.min!, b: max }) : g.kind === "multi" ? tx("Choose any") : tx("Up to {n}", { n: max })}{(g.free ?? 0) > 0 ? ` · ${tx("first {n} free", { n: g.free! })}` : ""}</span>
                 </div>
+                {splitN > 0 && onPart && (
+                  <PartsPicker parts={splitN} active={active[g.id] ?? []} label={`${g.name}: ${name}`}
+                    onToggle={(p) => setActive((a) => { const cur = a[g.id] ?? []; return { ...a, [g.id]: cur.includes(p) ? cur.filter((x) => x !== p) : [...cur, p].sort((x, y) => x - y) }; })} onWhole={() => setActive((a) => ({ ...a, [g.id]: [] }))}
+                    fill={(p) => { const ids = onPart.get(p); return ids?.length === 1 || (ids?.length && g.kind === "single") ? colourOf(g, ids[0]!) : undefined; }}
+                    badge={(p) => { const ids = onPart.get(p); return g.kind === "multi" && ids && ids.length > 1 ? `×${ids.length}` : undefined; }} />
+                )}
                 {g.kind === "single" || g.kind === "multi" ? (
                   <div className="opt-pills">
                     {g.choices.map((c) => {
                       const on = countOf(sel, g.id, c.id) > 0;
+                      const mine = splitN ? sel.find((x) => x.groupId === g.id && x.choiceId === c.id) : undefined;
+                      const got = splitN && r.ok ? r.options.find((o) => o.group === g.name && o.name === c.name) : undefined;
                       return (
                         <button
                           key={c.id}
                           className={on ? "on" : ""}
                           disabled={c.soldOut || (g.kind === "multi" && !on && full)}
                           aria-pressed={on}
-                          onClick={() => (g.kind === "single" && (g.required || !on) ? pickOne(g, c.id) : toggle(g, c.id))} // an optional choose-one can be tapped again to clear it
+                          onClick={() => (splitN ? pickOnParts(g, c.id) : g.kind === "single" && (g.required || !on) ? pickOne(g, c.id) : toggle(g, c.id))} // an optional choose-one can be tapped again to clear it
                         >
-                          <span>{c.prefix ? `${PREFIX_LABEL[c.prefix]} ${c.name}` : c.name}</span>
-                          {c.soldOut ? <small>{tx("Sold out")}</small> : g.variant && g.kind === "single" ? <small>{formatMoney(variantPrice(g, c.id))}</small> : c.priceCents > 0 ? <small>+{formatMoney(c.priceCents)}</small> : null}
+                          <span>{splitN > 0 && on && <i className="partdot" style={{ background: colourOf(g, c.id) }} aria-hidden />}{c.prefix ? `${PREFIX_LABEL[c.prefix]} ${c.name}` : c.name}</span>
+                          {splitN > 0 && on && mine?.parts ? <small>{partsLabel(mine.parts, splitN)}{got && got.priceCents > 0 ? ` · +${formatMoney(got.priceCents)}` : ""}</small> : c.soldOut ? <small>{tx("Sold out")}</small> : g.variant && g.kind === "single" ? <small>{formatMoney(variantPrice(g, c.id))}</small> : c.priceCents > 0 ? <small>+{formatMoney(c.priceCents)}</small> : null}
                         </button>
                       );
                     })}

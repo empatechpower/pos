@@ -1,7 +1,7 @@
 import { validateProductStock, type ProductStock } from "./stock.js";
 import type { Cents } from "./money.js";
 import { hasBuilder, validateBuilderSpec, type BuilderSpec } from "./builder.js";
-import { OPTION_PREFIXES, defaultSelection, type ChosenOptionInput, type OptionGroup } from "./options.js";
+import { OPTION_PREFIXES, SPLIT_MAX_PARTS, SPLIT_MIN_PARTS, defaultSelection, type ChosenOptionInput, type OptionGroup } from "./options.js";
 import type { Availability } from "./windows.js";
 
 /**
@@ -343,6 +343,7 @@ export function validateOptions(productId: string, groups: readonly OptionGroup[
   const at = (m: string) => out.push(`${productId}: ${m}`);
   if (groups.length > 6) at("too many option groups (6 at most)");
   if (groups.filter((g) => g.variant).length > 2) at("a product has at most 2 variant axes");
+  if (new Set(groups.filter((g) => g.split).map((g) => g.split!.parts)).size > 1) at("the groups that split must all cut the item into the same number of parts");
   const gids = new Set<string>();
   for (const g of groups) {
     if (!g.id || gids.has(g.id)) at(`option group id "${g.id}" is empty or repeated`);
@@ -358,6 +359,11 @@ export function validateOptions(productId: string, groups: readonly OptionGroup[
       else if (!Number.isInteger(g[k]) || g[k]! < 0) at(`option group "${g.name}": ${k} must be a whole number of 0 or more`);
     }
     if (g.min !== undefined && g.max !== undefined && g.min > g.max) at(`option group "${g.name}": the minimum is above the maximum`);
+    if (g.split) {
+      if (g.kind === "qty" || g.variant) at(`option group "${g.name}": only a choose-one or choose-any group that is not a variant can be split into parts`);
+      if (!Number.isInteger(g.split.parts) || g.split.parts < SPLIT_MIN_PARTS || g.split.parts > SPLIT_MAX_PARTS) at(`option group "${g.name}": an item is split into ${SPLIT_MIN_PARTS} to ${SPLIT_MAX_PARTS} parts`);
+    }
+    for (const c of g.choices ?? []) if (c.splitParts !== undefined && (!g.variant || !Number.isInteger(c.splitParts) || c.splitParts < SPLIT_MIN_PARTS || c.splitParts > SPLIT_MAX_PARTS)) at(`"${c.name}" in "${g.name}": only a size can set its own number of parts, from ${SPLIT_MIN_PARTS} to ${SPLIT_MAX_PARTS}`);
     for (const k of ["max", "maxEach"] as const) if (g[k] !== undefined && (!Number.isInteger(g[k]) || g[k]! < 1)) at(`option group "${g.name}": ${k} must be a whole number of 1 or more`);
     const cids = new Set<string>();
     let defaults = 0;

@@ -168,3 +168,15 @@ describe("builder details", () => {
     expect(validateBuilderSpec({ groups: [{ id: "g", name: "G", minSelect: 0, maxSelect: 1, options: [{ id: "o", name: "O", priceCents: 0, productId: "gone" }] }] }, "L", () => ({ exists: false, hasOptions: false })).join()).toContain("does not exist");
   });
 });
+
+describe("a built line listed on a screen", () => {
+  it("gives the size, then each pick once with its quantity, then ordinary options and notes", async () => {
+    const { lineChoiceLines } = await import("../src/index.js");
+    const b = priceBuild(spec, { variantId: "regular", picks: [pick("protein", "salmon"), pick("supp", "broccoli", 2), pick("supp", "brussels"), pick("supp", "carrots")] }, BASE);
+    expect(b.ok).toBe(true);
+    if (!b.ok) return;
+    expect(lineChoiceLines({ build: b, options: [{ group: "Special request", name: "Note: no onions", qty: 1, priceCents: 0 }] })).toEqual(["Regular", "Salmon", "Charred Broccoli x2", "Brussels Sprouts", "Roasted Carrots", "Note: no onions"]);
+    expect(lineChoiceLines({ options: [{ group: "Temp", name: "Hot", qty: 1, priceCents: 0 }] })).toEqual(["Hot"]);
+    expect(lineChoiceLines({})).toEqual([]);
+  });
+});

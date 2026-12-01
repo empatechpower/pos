@@ -71,6 +71,22 @@ if (cmd === "set-device-limit" && code) {
 } else if (cmd === "remove-mailbox" && code) {
   const { removeMailbox } = await import("./mailboxes.js");
   console.log((await removeMailbox(db, config.businessId, code)) ? "removed" : "no such mailbox");
+} else if (cmd === "add-sample-bowl") {
+  // A build-your-own bowl to try the builder with (kiosk, phone shop and till). Placeholder choices: see sampleBowl.ts.
+  const { addSampleBowl, SAMPLE_BOWL } = await import("./sampleBowl.js");
+  const problems = await addSampleBowl(db, config.businessId);
+  console.log(problems.length ? `not added: ${problems.join("; ")}` : `added "${SAMPLE_BOWL.name}" in the category "${SAMPLE_BOWL.category}". Take it off again with: remove-sample-bowl`);
+} else if (cmd === "add-sample-split") {
+  // A pizza (toppings on a half) and a cake (a flavour per slice) to try split modifiers with. Placeholder names and prices: see sampleBowl.ts.
+  const { addSampleSplit, SAMPLE_SPLIT } = await import("./sampleBowl.js");
+  const problems = await addSampleSplit(db, config.businessId);
+  console.log(problems.length ? `not added: ${problems.join("; ")}` : `added ${SAMPLE_SPLIT.map((p) => `"${p.name}"`).join(" and ")} in the category "Sample". Take them off again with: remove-sample-split`);
+} else if (cmd === "remove-sample-split") {
+  const { removeSampleSplit } = await import("./sampleBowl.js");
+  console.log(`removed ${await removeSampleSplit(db, config.businessId)} sample item(s)`);
+} else if (cmd === "remove-sample-bowl") {
+  const { removeSampleBowl } = await import("./sampleBowl.js");
+  console.log((await removeSampleBowl(db, config.businessId)) ? "removed the sample bowl" : "there was no sample bowl");
 } else if (cmd === "revoke-enrollment-codes" && code) {
   console.log(`ended ${await revokeEnrollmentCodes(db, config.businessId, code)} open code(s) for outlet ${code}`);
 } else usage();

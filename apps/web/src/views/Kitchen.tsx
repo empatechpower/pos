@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { COURSE_NAMES, kitchenLines, optionLines, visibleToKitchen, type BusinessConfig, type Catalog, type OrderLine, type OrderState } from "@pos/core";
+import { COURSE_NAMES, kitchenLines, lineChoiceLines, visibleToKitchen, type BusinessConfig, type Catalog, type OrderLine, type OrderState } from "@pos/core";
 import { currentStaff, staffFetch } from "../auth";
 import { record } from "../db";
 import { useOrders } from "../hooks";
@@ -112,7 +112,7 @@ function Ticket({ order, since, now, tone, lines, others, doneCount, children }:
             <b>{l.qty}×</b> {l.name}
             {l.course ? <span className={`kds-course c${l.course}`}>{COURSE_NAMES[l.course] ?? `Course ${l.course}`}</span> : null}
             {l.seat ? <span className="kds-seat">Seat {l.seat}</span> : null}
-            {l.options?.length ? <small className="optline">{optionLines(l.options).join(" · ")}</small> : null}
+            {l.options?.length || l.build ? <small className="optline">{lineChoiceLines(l).join(" · ")}</small> : null}
           </li>
         ))}
       </ul>

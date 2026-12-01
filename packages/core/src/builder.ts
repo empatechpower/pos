@@ -1,3 +1,4 @@
+import { optionLines, type ChosenOption } from "./options.js";
 import type { Cents } from "./money.js";
 
 /**
@@ -307,4 +308,13 @@ export function buildTicketLines(b: Pick<StoredBuild, "selections" | "variantNam
 /** The most that can ever be refunded for one selection of a stored build: what the customer was finally charged for it, never its full price. */
 export function selectionRefundCap(b: Pick<StoredBuild, "selections">, groupId: string, optionId: string): Cents {
   return b.selections.filter((s) => s.groupId === groupId && s.optionId === optionId).reduce((n, s) => n + s.chargedCents, 0);
+}
+
+/**
+ * What an order line was made of, one short entry each, for screens that list an item's choices (kitchen display, order details, online orders):
+ * a built item's size and picks, then any ordinary options and notes. Printed tickets use {@link buildTicketLines}, which groups them.
+ */
+export function lineChoiceLines(l: { build?: Pick<StoredBuild, "selections" | "variantName">; options?: readonly ChosenOption[] }): string[] {
+  const built = l.build ? [...(l.build.variantName ? [l.build.variantName] : []), ...groupedBuild(l.build).flatMap((g) => g.items.map((i) => `${i.name}${i.qty > 1 ? ` x${i.qty}` : ""}`))] : [];
+  return [...built, ...optionLines(l.options)];
 }

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { commissionOf, confirmedPaid, formatMoney, optionLines, orderTotals, type BusinessConfig, type Catalog, type OrderState, recordedTender } from "@pos/core";
+import { commissionOf, confirmedPaid, formatMoney, lineChoiceLines, orderTotals, type BusinessConfig, type Catalog, type OrderState, recordedTender } from "@pos/core";
 import { staffFetch } from "../auth";
 import { RefundPanel } from "./RefundPanel";
 import { OrderTrail } from "./OrderTrail";
@@ -94,7 +94,7 @@ export function OrderDetails({ order: o, config }: { order: OrderState; config: 
           {lines.map((l) => (
             <tr key={l.lineId}>
               <td>{l.qty}</td>
-              <td>{l.name}{l.override && <div className="muted">price changed from {formatMoney(l.listUnitCents ?? 0)} · {l.override.reason}{l.override.approvedByName ? ` · ${l.override.approvedByName}` : ""}</div>}{optionLines(l.options).map((x) => <div key={x} className="muted">- {x}</div>)}</td>
+              <td>{l.name}{l.override && <div className="muted">price changed from {formatMoney(l.listUnitCents ?? 0)} · {l.override.reason}{l.override.approvedByName ? ` · ${l.override.approvedByName}` : ""}</div>}{lineChoiceLines(l).map((x) => <div key={x} className="muted">- {x}</div>)}</td>
               <td>{(l.unitCents / 100).toFixed(2)}</td>
               <td>{((l.unitCents * l.qty) / 100).toFixed(2)}</td>
             </tr>
