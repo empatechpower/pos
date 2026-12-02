@@ -473,6 +473,39 @@ export class PgCatalogStore implements CatalogStore {
     });
   }
 
+  /**
+   * Many items in one change (bulk import): each is added, or an existing one is given its new name, category and price. The whole
+   * menu is checked once at the end, not once per item, and either every item goes in or none does. A barcode is set where given;
+   * `tracked` items get a finished-stock link to the stock item of the same id (made by the caller).
+   */
+  importProducts(list: ReadonlyArray<{ id: string; name: string; category: string; priceCents: number; barcode?: string; tracked?: boolean }>) {
+    return this.change(async (c) => {
+      const m = this.merchantId;
+      const def = (await c.query("SELECT default_pricebook_id FROM catalog_meta WHERE merchant_id=$1", [m])).rows[0].default_pricebook_id as string;
+      let created = 0;
+      for (const p of list) {
+        const r = await c.query(
+          `INSERT INTO products (merchant_id,id,name,category,bcrs) VALUES ($1,$2,$3,$4,$5)
+           ON CONFLICT (merchant_id,id) DO UPDATE SET name=EXCLUDED.name, category=EXCLUDED.category RETURNING (xmax = 0) AS fresh`,
+          [m, p.id, p.name, p.category, /bcrs/i.test(p.name)],
+        );
+        if (r.rows[0]?.fresh) created++;
+        await c.query(
+          `INSERT INTO pricebook_prices (merchant_id,pricebook_id,product_id,price_cents) VALUES ($1,$2,$3,$4)
+           ON CONFLICT (merchant_id,pricebook_id,product_id) DO UPDATE SET price_cents=EXCLUDED.price_cents`,
+          [m, def, p.id, p.priceCents],
+        );
+        if (p.barcode) {
+          const other = (await c.query("SELECT name FROM products WHERE merchant_id=$1 AND barcode=$2 AND id<>$3", [m, p.barcode, p.id])).rows[0];
+          if (other) throw new ChangeError(`the barcode ${p.barcode} is already on ${other.name}`);
+          await c.query("UPDATE products SET barcode=$3 WHERE merchant_id=$1 AND id=$2", [m, p.id, p.barcode]);
+        }
+        if (p.tracked) await c.query("UPDATE products SET stock=$3::jsonb WHERE merchant_id=$1 AND id=$2 AND stock IS NULL", [m, p.id, JSON.stringify({ basis: "finished", itemId: p.id })]);
+      }
+      return { count: list.length, created };
+    });
+  }
+
   /** Rename a category: every item in it moves, and printers that list it keep printing it. Naming an existing category merges the two. */
   renameCategory(from: string, to: string, names?: Record<string, string>) {
     return this.change(async (c) => {

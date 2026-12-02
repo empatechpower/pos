@@ -1,0 +1,136 @@
+import { useEffect, useMemo, useState } from "react";
+import { formatMoney, mapItemColumns, parseCsv, parseXlsx, pricesLookLikeCents, rowsToItems, type Catalog, type ImportItem, type ImportProblem, type ItemField } from "@pos/core";
+import { staffFetch } from "../auth";
+
+interface Preview { applied: boolean; counts: { new: number; change: number; same: number; problems: number }; items: Array<{ row: number; name: string; what: "new" | "change"; changes: string[] }>; problems: ImportProblem[] }
+const FIELD: Record<ItemField, string> = { name: "Name", variant: "Variation", category: "Category", price: "Price", barcode: "Barcode", sku: "SKU", cost: "Cost", stock: "In stock", low: "Low-stock level", unit: "Unit" };
+
+/**
+ * Bring a merchant's item list in from a spreadsheet (Excel or CSV), and keep what each item costs beside what it sells for.
+ * The file is read on this device and never uploaded as a file: only the rows it holds are sent. Nothing changes until the
+ * merchant has seen what the import would do and pressed the button; an import never deletes anything.
+ */
+export function ImportPanel({ catalog, outletId, onChanged }: { catalog: Catalog; outletId: string; onChanged?: () => void }) {
+  const [table, setTable] = useState<string[][] | null>(null);
+  const [fileName, setFileName] = useState("");
+  const [cents, setCents] = useState(false);
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const cols = useMemo(() => (table ? mapItemColumns(table[0] ?? []) : {}), [table]);
+  const read = useMemo(() => (table ? rowsToItems(table, cols, { cents }) : { items: [] as ImportItem[], problems: [] as ImportProblem[] }), [table, cols, cents]);
+
+  async function choose(f: File | undefined) {
+    setPreview(null); setMsg(""); setTable(null);
+    if (!f) return;
+    setFileName(f.name);
+    try {
+      const t = /\.(xlsx|xlsm)$/i.test(f.name) ? await parseXlsx(new Uint8Array(await f.arrayBuffer())) : parseCsv(await f.text());
+      if (t.length < 2) return setMsg("That file has no rows under its headings.");
+      setTable(t);
+      setCents(pricesLookLikeCents(t, mapItemColumns(t[0]!).price));
+    } catch (e) {
+      setMsg(/\.xls$/i.test(f.name) ? "That is the old Excel format (.xls). Open it in Excel and save it as .xlsx or CSV." : `That file could not be read (${(e as Error).message}). Save it as .xlsx or CSV and try again.`);
+    }
+  }
+  async function send(apply: boolean) {
+    setBusy(true); setMsg("");
+    const r = await staffFetch("/api/catalog/import", { body: { rows: read.items, apply, outletId } });
+    setBusy(false);
+    if (!("res" in r)) return setMsg(r.problem);
+    const j = (await r.res.json().catch(() => ({}))) as Preview & { error?: string; problems?: unknown };
+    if (!r.res.ok) return setMsg(r.res.status === 403 ? "Only someone who manages the menu can import items." : `Not imported: ${Array.isArray(j.problems) ? (j.problems as unknown as Array<string | ImportProblem>).slice(0, 3).map((x) => (typeof x === "string" ? x : x.text)).join("; ") : j.error ?? "check the file"}.`);
+    setPreview(j);
+    if (apply) { setMsg(`Done: ${j.counts.new} item${j.counts.new === 1 ? "" : "s"} added, ${j.counts.change} changed.`); setTable(null); setFileName(""); onChanged?.(); }
+  }
+  const problems = [...read.problems, ...(preview?.problems ?? [])].sort((a, b) => a.row - b.row);
+  const found = (Object.keys(cols) as ItemField[]).map((f) => `${FIELD[f]} = "${table?.[0]?.[cols[f]!] ?? ""}"`);
+
+  return (
+    <div style={{ marginTop: 24 }}>
+      <h3>Import items from a spreadsheet</h3>
+      <p className="muted">For a long item list. Use an Excel file (.xlsx) or a CSV with a heading row. It needs a <b>Name</b> and a <b>Price</b> column, and may have Category, Barcode or SKU, Cost, In stock and Low stock. An export from Loyverse or Square works as it is. An item already here is recognised by its barcode, or else by its exact name, and is updated; nothing is ever deleted. You will see what will happen before anything changes.</p>
+      <input type="file" accept=".xlsx,.xlsm,.csv,.txt,text/csv" aria-label="Spreadsheet of items" onChange={(e) => { void choose(e.target.files?.[0]); e.target.value = ""; }} />
+      {table && (
+        <>
+          <p><b>{fileName}</b>: {table.length - 1} row{table.length === 2 ? "" : "s"}. Columns found: {found.join(", ") || "none"}.</p>
+          {cols.price !== undefined && (
+            <div className="choices" role="group" aria-label="Prices in the file are in" style={{ margin: "6px 0" }}>
+              <span className="muted">The prices in the file are in </span>
+              <button type="button" className={!cents ? "selected" : ""} aria-pressed={!cents} onClick={() => { setCents(false); setPreview(null); }}>dollars (12.50)</button>
+              <button type="button" className={cents ? "selected" : ""} aria-pressed={cents} onClick={() => { setCents(true); setPreview(null); }}>cents (1250)</button>
+              {read.items[0] && <span className="muted"> so {read.items[0].name} is {formatMoney(read.items[0].priceCents)}.</span>}
+            </div>
+          )}
+          {cols.stock !== undefined && <p className="muted">The "In stock" figures are counted into outlet <b>{outletId}</b>, as a stocktake.</p>}
+          {!preview && <div className="row"><button className="primary sm" disabled={busy || read.items.length === 0} onClick={() => void send(false)}>{busy ? "Checking…" : `Check ${read.items.length} item${read.items.length === 1 ? "" : "s"}`}</button><button className="secondary sm" onClick={() => { setTable(null); setFileName(""); }}>Cancel</button></div>}
+        </>
+      )}
+      {preview && !preview.applied && table && (
+        <div className="editor">
+          <p><b>{preview.counts.new}</b> new, <b>{preview.counts.change}</b> changed, {preview.counts.same} already as in the file{problems.length ? <>, <b style={{ color: "var(--danger, #b00020)" }}>{problems.length} row{problems.length === 1 ? "" : "s"} left out</b></> : ""}.</p>
+          {preview.items.slice(0, 60).map((i) => <div key={i.row} className="muted" style={{ fontSize: 13 }}>Row {i.row}: <b>{i.name}</b> {i.what === "new" ? "is new" : `changes (${i.changes.join("; ")})`}</div>)}
+          {preview.counts.new + preview.counts.change > 60 && <div className="muted" style={{ fontSize: 13 }}>and {preview.counts.new + preview.counts.change - Math.min(60, preview.items.length)} more.</div>}
+          <div className="row" style={{ marginTop: 8 }}>
+            <button className="primary sm" disabled={busy || preview.counts.new + preview.counts.change === 0} onClick={() => void send(true)}>{busy ? "Importing…" : `Import ${preview.counts.new + preview.counts.change} item${preview.counts.new + preview.counts.change === 1 ? "" : "s"}`}</button>
+            <button className="secondary sm" disabled={busy} onClick={() => { setPreview(null); setTable(null); setFileName(""); }}>Cancel</button>
+          </div>
+        </div>
+      )}
+      {table && problems.length > 0 && (
+        <details open={problems.length <= 12}>
+          <summary className="error">{problems.length} row{problems.length === 1 ? "" : "s"} cannot be imported. The others still can.</summary>
+          {problems.slice(0, 200).map((p, n) => <div key={n} className="muted" style={{ fontSize: 13 }}>Row {p.row}: {p.text}</div>)}
+        </details>
+      )}
+      {msg && <div className="flash" role="status">{msg}</div>}
+      <CostsTable catalog={catalog} />
+    </div>
+  );
+}
+
+/** What each item costs the shop, beside its price: the margin on every item at a glance. Only for staff who manage the menu. */
+function CostsTable({ catalog }: { catalog: Catalog }) {
+  const [costs, setCosts] = useState<Record<string, number> | null>(null);
+  const [q, setQ] = useState("");
+  const [typed, setTyped] = useState<Record<string, string>>({});
+  const [msg, setMsg] = useState("");
+  const load = async () => { const r = await staffFetch("/api/catalog/costs"); if ("res" in r && r.res.ok) setCosts(((await r.res.json()) as { costs: Record<string, number> }).costs); };
+  useEffect(() => { void load(); }, [catalog.version]);
+  if (!costs) return null;
+  const prices = catalog.pricebooks.find((b) => b.id === catalog.defaultPricebookId)?.prices ?? {};
+  const list = catalog.products.filter((p) => !q.trim() || `${p.name} ${p.category} ${p.barcode ?? ""}`.toLowerCase().includes(q.trim().toLowerCase())).slice(0, 80);
+  const save = async (id: string, name: string) => {
+    const t = (typed[id] ?? "").trim();
+    const c = t === "" ? null : Math.round(Number(t) * 100);
+    if (c !== null && (!Number.isInteger(c) || c < 0)) return setMsg("A cost is an amount such as 9.80.");
+    const r = await staffFetch(`/api/catalog/products/${encodeURIComponent(id)}/cost`, { method: "PUT", body: { costCents: c } });
+    setMsg("res" in r && r.res.ok ? `${name}: cost ${c === null ? "cleared" : `set to ${formatMoney(c)}`}.` : "Could not save the cost.");
+    setTyped((x) => { const { [id]: _gone, ...rest } = x; return rest; });
+    void load();
+  };
+  const known = catalog.products.filter((p) => costs[p.id] !== undefined).length;
+  return (
+    <>
+      <h4 style={{ marginTop: 16 }}>Cost and margin</h4>
+      <p className="muted">What you pay for one of each item. It is shown only to staff who manage the menu, never to customers. {known} of {catalog.products.length} items have a cost.</p>
+      {catalog.products.length > 12 && <input placeholder="Find an item, category or barcode" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Find an item" style={{ maxWidth: 320 }} />}
+      {list.map((p) => {
+        const price = prices[p.id]; const cost = costs[p.id];
+        const margin = price !== undefined && cost !== undefined && price > 0 ? Math.round(((price - cost) / price) * 1000) / 10 : null;
+        return (
+          <div className="row" key={p.id} style={{ alignItems: "center" }}>
+            <span style={{ flex: 1 }}>{p.name} <span className="muted">· {p.category}</span></span>
+            <span style={{ minWidth: 80, textAlign: "right" }}>{price === undefined ? "no price" : formatMoney(price)}</span>
+            <input style={{ width: 90 }} inputMode="decimal" aria-label={`Cost of ${p.name}`} placeholder="cost" value={typed[p.id] ?? (cost === undefined ? "" : (cost / 100).toFixed(2))} onChange={(e) => setTyped({ ...typed, [p.id]: e.target.value.replace(/[^0-9.]/g, "") })} />
+            <span style={{ minWidth: 110, textAlign: "right", color: margin !== null && margin < 0 ? "var(--danger, #b00020)" : undefined }}>{margin === null ? "" : `${margin}% margin`}</span>
+            <button className="secondary sm" disabled={typed[p.id] === undefined} onClick={() => void save(p.id, p.name)}>Save</button>
+          </div>
+        );
+      })}
+      {catalog.products.length > list.length && <p className="muted">Showing {list.length} of {catalog.products.length}. Type above to find an item.</p>}
+      {msg && <div className="flash" role="status">{msg}</div>}
+    </>
+  );
+}

@@ -4,7 +4,7 @@ import type { Db } from "./db/pool.js";
 import type { Permission } from "./auth.js";
 import { audit } from "./auth.js";
 
-export interface InventoryItem { id: string; name: string; unit: string; active: boolean }
+export interface InventoryItem { id: string; name: string; unit: string; active: boolean; /** Warn when stock is at or below this many; null = never. */ lowLevel: number | null }
 
 const ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const REASONS = ["receive", "count", "waste", "adjust"] as const;
@@ -29,7 +29,7 @@ export async function itemNames(db: Db, merchantId: string): Promise<Map<string,
  * as they stand now, nothing if cancelled) and what its movements already say. Run after every change to the order, so a duplicate delivery adds
  * nothing, a changed quantity adds the difference, and a cancellation puts it all back. Each line deducts exactly once, in one step.
  */
-export async function reconcileOrderStock(db: Db, merchantId: string, outletId: string, order: OrderState, catalog: Pick<Catalog, "products">): Promise<number> {
+export async function reconcileOrderStock(db: Db, merchantId: string, outletId: string, order: OrderState, catalog: Pick<Catalog, "products">, moved?: Set<string>): Promise<number> {
   const tracked = catalog.products.some((p) => p.stock);
   const client = await db.connect();
   let made = 0;
@@ -51,6 +51,7 @@ export async function reconcileOrderStock(db: Db, merchantId: string, outletId: 
       const [lineId, itemId] = key.split("|") as [string, string];
       await client.query("INSERT INTO stock_movements (merchant_id, item_id, outlet_id, delta, reason, order_id, line_id) VALUES ($1,$2,$3,$4,'sale',$5,$6)", [merchantId, itemId, outletId, diff, order.orderId, lineId]);
       made++;
+      moved?.add(itemId);
     }
     await client.query("COMMIT");
   } catch (e) {
@@ -62,8 +63,32 @@ export async function reconcileOrderStock(db: Db, merchantId: string, outletId: 
   return made;
 }
 
+/**
+ * Which stock items have gone low at an outlet, and which have come back. An item is low when it is counted, has a level set, and
+ * the outlet has that many or fewer. Managers are told once each time an item goes low (not at every sale after that); when stock
+ * is received or counted above the level again, the item can warn afresh. `itemIds` narrows the look to the items that just moved.
+ */
+export async function checkLowStock(db: Db, merchantId: string, outletId: string, itemIds: readonly string[] | null, tell: (text: string) => Promise<void>): Promise<string[]> {
+  const items = (await db.query("SELECT id, name, unit, low_level FROM inventory_items WHERE merchant_id=$1 AND active AND low_level IS NOT NULL AND ($2::text[] IS NULL OR id = ANY($2::text[]))", [merchantId, itemIds ? [...itemIds] : null])).rows;
+  if (!items.length) return [];
+  const have = await onHandAt(db, merchantId, outletId);
+  const wentLow: string[] = [];
+  for (const i of items) {
+    const n = have.get(i.id as string) ?? 0;
+    if (n <= Number(i.low_level)) {
+      const fresh = await db.query("INSERT INTO stock_low_alerts (merchant_id, outlet_id, item_id, on_hand) VALUES ($1,$2,$3,$4) ON CONFLICT (merchant_id, outlet_id, item_id) DO UPDATE SET on_hand=EXCLUDED.on_hand RETURNING (xmax = 0) AS fresh", [merchantId, outletId, i.id, n]);
+      if (fresh.rows[0]?.fresh) wentLow.push(`${i.name}: ${n} ${i.unit} left (warns at ${i.low_level})`);
+    } else {
+      await db.query("DELETE FROM stock_low_alerts WHERE merchant_id=$1 AND outlet_id=$2 AND item_id=$3", [merchantId, outletId, i.id]);
+    }
+  }
+  if (wentLow.length) await tell(`Low stock at ${outletId}:\n${wentLow.slice(0, 20).join("\n")}${wentLow.length > 20 ? `\nand ${wentLow.length - 20} more` : ""}`).catch(() => undefined);
+  return wentLow;
+}
+
 /** Staff routes: stock items, receiving, stocktakes, waste, and the movement history. */
-export function registerStock(app: FastifyInstance, d: { db: Db; merchantId: string; needs: (p: Permission) => (req: FastifyRequest, reply: FastifyReply) => Promise<unknown>; outletIds: () => Promise<string[]>; defaultOutlet: string }) {
+export function registerStock(app: FastifyInstance, d: { db: Db; merchantId: string; needs: (p: Permission) => (req: FastifyRequest, reply: FastifyReply) => Promise<unknown>; outletIds: () => Promise<string[]>; defaultOutlet: string; /** Tell managers (Telegram). */ tell?: (text: string) => Promise<void> }) {
+  const tell = d.tell ?? (async () => undefined);
   const manage = { preHandler: d.needs("catalog.manage") };
   const outletOf = async (asked: unknown) => {
     const all = await d.outletIds();
@@ -73,21 +98,25 @@ export function registerStock(app: FastifyInstance, d: { db: Db; merchantId: str
   /** Every stock item with its on-hand at one outlet. */
   app.get<{ Querystring: { outlet?: string } }>("/api/inventory", manage, async (req) => {
     const outlet = await outletOf(req.query.outlet);
-    const items = (await d.db.query("SELECT id, name, unit, active FROM inventory_items WHERE merchant_id=$1 ORDER BY name", [d.merchantId])).rows as InventoryItem[];
+    const items = (await d.db.query("SELECT id, name, unit, active, low_level AS \"lowLevel\" FROM inventory_items WHERE merchant_id=$1 ORDER BY name", [d.merchantId])).rows as InventoryItem[];
     const have = await onHandAt(d.db, d.merchantId, outlet);
-    return { outletId: outlet, items: items.map((i) => ({ ...i, onHand: have.get(i.id) ?? 0 })) };
+    return { outletId: outlet, items: items.map((i) => { const onHand = have.get(i.id) ?? 0; return { ...i, onHand, low: i.active && i.lowLevel !== null && onHand <= i.lowLevel }; }) };
   });
 
-  app.put<{ Params: { id: string }; Body: { name?: string; unit?: string; active?: boolean } }>("/api/inventory/:id", manage, async (req, reply) => {
+  app.put<{ Params: { id: string }; Body: { name?: string; unit?: string; active?: boolean; lowLevel?: number | null; outletId?: string } }>("/api/inventory/:id", manage, async (req, reply) => {
     const id = req.params.id;
     if (!ID.test(id)) return reply.code(400).send({ error: "id is lowercase letters, digits and dashes" });
     const name = String(req.body?.name ?? "").trim().slice(0, 80);
     const unit = String(req.body?.unit ?? "pcs").trim().slice(0, 12) || "pcs";
     if (!name) return reply.code(400).send({ error: "name is required" });
+    // The low-stock level: a whole number sets it, null takes it away, not sent leaves it as it is.
+    const low = req.body?.lowLevel;
+    if (low !== undefined && low !== null && (!Number.isInteger(low) || low < 0 || low > 100_000_000)) return reply.code(400).send({ error: "lowLevel is a whole number of zero or more, or null" });
     await d.db.query(
-      `INSERT INTO inventory_items (merchant_id, id, name, unit, active) VALUES ($1,$2,$3,$4,$5)
-       ON CONFLICT (merchant_id, id) DO UPDATE SET name=EXCLUDED.name, unit=EXCLUDED.unit, active=EXCLUDED.active`,
-      [d.merchantId, id, name, unit, req.body?.active !== false]);
+      `INSERT INTO inventory_items (merchant_id, id, name, unit, active, low_level) VALUES ($1,$2,$3,$4,$5,$6)
+       ON CONFLICT (merchant_id, id) DO UPDATE SET name=EXCLUDED.name, unit=EXCLUDED.unit, active=EXCLUDED.active, low_level = CASE WHEN $7 THEN EXCLUDED.low_level ELSE inventory_items.low_level END`,
+      [d.merchantId, id, name, unit, req.body?.active !== false, low ?? null, low !== undefined]);
+    if (low !== undefined) await checkLowStock(d.db, d.merchantId, await outletOf(req.body?.outletId), [id], tell);
     await audit(d.db, d.merchantId, req.staff!.id, "inventory.item", { id, name, unit });
     return { ok: true, id };
   });
@@ -112,7 +141,17 @@ export function registerStock(app: FastifyInstance, d: { db: Db; merchantId: str
     if (delta === 0) return { ok: true, onHand: before, unchanged: true };
     await d.db.query("INSERT INTO stock_movements (merchant_id, item_id, outlet_id, delta, reason, note, staff_id) VALUES ($1,$2,$3,$4,$5,$6,$7)", [d.merchantId, id, outlet, delta, reason, String(req.body?.note ?? "").trim().slice(0, 200) || null, req.staff!.id]);
     await audit(d.db, d.merchantId, req.staff!.id, `inventory.${reason}`, { item: id, outlet, delta });
+    await checkLowStock(d.db, d.merchantId, outlet, [id], tell);
     return { ok: true, onHand: before + delta, delta };
+  });
+
+  /** What is low at an outlet right now, lowest first: the list a manager reorders from. */
+  app.get<{ Querystring: { outlet?: string } }>("/api/inventory/low", manage, async (req) => {
+    const outlet = await outletOf(req.query.outlet);
+    const r = await d.db.query(
+      "SELECT a.item_id, a.on_hand, a.alerted_at, i.name, i.unit, i.low_level FROM stock_low_alerts a JOIN inventory_items i ON i.merchant_id=a.merchant_id AND i.id=a.item_id WHERE a.merchant_id=$1 AND a.outlet_id=$2 AND i.active ORDER BY a.on_hand, i.name",
+      [d.merchantId, outlet]);
+    return { outletId: outlet, low: r.rows.map((x) => ({ id: x.item_id as string, name: x.name as string, unit: x.unit as string, onHand: Number(x.on_hand), lowLevel: Number(x.low_level), since: new Date(x.alerted_at).getTime() })) };
   });
 
   app.get<{ Params: { id: string }; Querystring: { outlet?: string; limit?: string } }>("/api/inventory/:id/movements", manage, async (req) => {

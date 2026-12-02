@@ -14,7 +14,8 @@ import { registerShop } from "./shop.js";
 import { registerTimeclock } from "./timeclock.js";
 import { registerDisplay } from "./display.js";
 import { registerPromoAdmin, releasePromo } from "./promo.js";
-import { reconcileOrderStock, registerStock } from "./stock.js";
+import { reconcileOrderStock, registerStock, checkLowStock } from "./stock.js";
+import { registerImport } from "./importItems.js";
 import { TabError, TabService } from "./tabs.js";
 import { registerTabRoutes } from "./tabRoutes.js";
 import { allPaynowConfigs, AmountNotAllowed, issueQr, loadPaynow, loadPaynowOverrides, savePaynow, savePaynowOverride } from "./paynow.js";
@@ -293,13 +294,18 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   }
 
   /** Stock follows the orders: after any change to an order, its stock movements are made to match its lines (once each; a cancel puts it back). */
+  const tellManagers = async (text: string) => { await (app as unknown as { notifyManagers?: (t: string) => Promise<void> }).notifyManagers?.(text); };
   async function reconcileStock(orderIds: string[]) {
     try {
       const cat = await catalog.load();
       for (const id of orderIds) {
         const order = reduceOrder(id, await store.eventsForOrder(id));
         const outletId = (await store.outletOfOrder?.(id)) ?? config.outletName;
-        if (order && db) await reconcileOrderStock(db, merchantId, outletId, order, cat);
+        if (!order || !db) continue;
+        const moved = new Set<string>();
+        await reconcileOrderStock(db, merchantId, outletId, order, cat, moved);
+        // A sale that takes an item to its low-stock level tells managers, once.
+        if (moved.size) await checkLowStock(db, merchantId, outletId, [...moved], tellManagers).catch(() => undefined);
       }
     } catch (err) {
       app.log.error({ err }, "could not update stock");
@@ -1094,7 +1100,12 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     };
   }
   registerTabRoutes(app, { db, merchantId, tabs, members, needs, outletIds: async () => (await listOutlets(db, merchantId)).map((o) => o.id) });
-  registerStock(app, { db, merchantId, needs, outletIds: async () => (await listOutlets(db, merchantId)).map((o) => o.id), defaultOutlet: config.outletName });
+  registerStock(app, { db, merchantId, needs, outletIds: async () => (await listOutlets(db, merchantId)).map((o) => o.id), defaultOutlet: config.outletName, tell: tellManagers });
+  if (catalogAdmin) registerImport(app, {
+    db, merchantId, needs, catalog, catalogAdmin,
+    outletOf: async (asked) => { const all = (await listOutlets(db, merchantId)).map((o) => o.id); return typeof asked === "string" && all.includes(asked) ? asked : config.outletName; },
+    stockChanged: async (outletId, ids) => { await checkLowStock(db, merchantId, outletId, ids, tellManagers); },
+  });
   registerShifts(app, { db, merchantId, store, config, needs });
   registerTimeclock(app, { db, merchantId, defaultOutletId: config.outletName, needs, needsDevice });
   registerFloor(app, { db, merchantId, needs });

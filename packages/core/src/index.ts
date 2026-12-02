@@ -30,3 +30,4 @@ export * from "./tabEngine.js";
 export * from "./print/raster.js";
 export * from "./reports.js";
 export * from "./split.js";
+export * from "./sheet.js";

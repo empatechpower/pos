@@ -1,0 +1,169 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { PRESETS, mapItemColumns, newId, parseCsv, rowsToItems } from "@pos/core";
+import { buildApp } from "../src/app.js";
+import { createStaff } from "../src/auth.js";
+import { PgCatalogStore } from "../src/catalog.js";
+import { createEnrollmentCode, enroll } from "../src/devices.js";
+import { PgEventStore } from "../src/pgStore.js";
+import { PrintStore } from "../src/print.js";
+import { emptyCatalog } from "../src/tenants.js";
+import { startTestDb } from "./pg.js";
+import type { Db } from "../src/db/pool.js";
+
+/**
+ * Grocery basics: a merchant's item list brought in from a spreadsheet, what each item cost, and a warning when stock runs low.
+ * The shop here starts with an empty menu, as a newly added merchant does.
+ */
+let db: Db; let stop: () => Promise<void>;
+let app: Awaited<ReturnType<typeof buildApp>>;
+let base = ""; let till = { token: "", id: "" }; let mgr = ""; let cashier = "";
+const told: string[] = [];
+async function call(url: string, o: { method?: string; body?: object; device?: string; staff?: string } = {}) {
+  const res = await fetch(base + url, { method: o.method ?? (o.body ? "POST" : "GET"), headers: { ...(o.body ? { "content-type": "application/json" } : {}), ...(o.device ? { "x-device-token": o.device } : {}), ...(o.staff ? { authorization: `Bearer ${o.staff}` } : {}) }, body: o.body ? JSON.stringify(o.body) : undefined });
+  let json: any = null; try { json = await res.json(); } catch {}
+  return { status: res.status, json };
+}
+const as = (staff: string) => ({ device: till.token, staff });
+/** A spreadsheet as a merchant would have it, read the way the browser reads it. */
+const sheet = (csv: string) => { const t = parseCsv(csv); return rowsToItems(t, mapItemColumns(t[0]!), { cents: false }); };
+const FILE = `Name,Category,Price,Cost,Barcode,In stock,Low stock
+Jasmine Rice 5kg,Rice,12.50,9.80,8888001000017,24,6
+Coriander Seed,Spices,1.50,0.90,8888001000024,3,5
+Soy Sauce 640ml,Sauces,3.20,,8888001000031,,
+Plastic Bag,Other,0.10,,,,`;
+const importRows = (rows: object[], apply = false) => call("/api/catalog/import", { body: { rows, apply }, ...as(mgr) });
+const menu = async () => (await call("/api/catalog")).json;
+const stock = async () => Object.fromEntries(((await call("/api/inventory", as(mgr))).json.items as any[]).map((i) => [i.name, i]));
+let n = 0;
+const sell = async (productId: string, name: string, qty: number) => {
+  const orderId = newId(); const e = (x: object) => ({ id: `g${++n}`, orderId, deviceId: till.id, ts: Date.now(), seq: n, ...x });
+  return call("/api/sync/push", { body: { events: [e({ type: "OrderOpened", fulfilment: "takeaway", channelId: "take-away", channelName: "Take away", serviceCharge: false, queueNumber: `G${n}` }), e({ type: "ItemAdded", lineId: `l${n}`, productId, name, unitCents: 1250, qty }), e({ type: "PaymentRecorded", paymentId: `p${n}`, method: "cash", amountCents: 1250 * qty, confirmed: true })] }, device: till.token });
+};
+
+beforeAll(async () => {
+  ({ db, stop } = await startTestDb());
+  const cat = new PgCatalogStore(db, "mart");
+  await cat.ensureSeeded(emptyCatalog());
+  app = await buildApp({ config: PRESETS.fastServe("mart", "HM Mart", "HQ"), db, logger: false, store: new PgEventStore(db, "mart", "HQ"), catalog: cat, catalogAdmin: cat, print: new PrintStore(db, "mart"), env: {} as NodeJS.ProcessEnv });
+  (app as any).notifyManagers = async (t: string) => void told.push(t);
+  await app.listen({ port: 0, host: "127.0.0.1" });
+  base = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`;
+  const c = await createEnrollmentCode(db, { merchantId: "mart", outletId: "HQ", createdBy: null });
+  const e = (await enroll(db, "mart", c.code, "Till"))!; till = { token: e.token, id: e.device.id };
+  await createStaff(db, { merchantId: "mart", code: "MGR", name: "Max", role: "manager", pin: "222222" });
+  await createStaff(db, { merchantId: "mart", code: "C1", name: "Cat", role: "cashier", pin: "3333" });
+  mgr = (await call("/api/auth/login", { body: { code: "MGR", pin: "222222" }, device: till.token })).json.token;
+  cashier = (await call("/api/auth/login", { body: { code: "C1", pin: "3333" }, device: till.token })).json.token;
+}, 120_000);
+afterAll(async () => { await app?.close(); await stop?.(); });
+
+describe("bringing in a merchant's item list", () => {
+  it("shows what it would do first, and writes nothing until told to", async () => {
+    const { items, problems } = sheet(FILE);
+    expect(problems).toEqual([]);
+    const preview = (await importRows(items)).json;
+    expect(preview).toMatchObject({ applied: false, counts: { new: 4, change: 0, same: 0, problems: 0 } });
+    expect(preview.items.map((i: any) => `${i.name}:${i.what}`)).toEqual(["Jasmine Rice 5kg:new", "Coriander Seed:new", "Soy Sauce 640ml:new", "Plastic Bag:new"]);
+    expect((await menu()).products).toEqual([]);
+    expect((await call("/api/catalog/import", { body: { rows: items }, ...as(cashier) })).status).toBe(403); // not a cashier's job
+  });
+
+  it("brings in every item with its price, barcode, cost, stock count and low-stock level", async () => {
+    const { items } = sheet(FILE);
+    const done = (await importRows(items, true)).json;
+    expect(done).toMatchObject({ applied: true, counts: { new: 4 } });
+    const m = await menu();
+    expect(m.products.map((p: any) => `${p.name}|${p.category}|${p.barcode ?? ""}`)).toEqual(["Jasmine Rice 5kg|Rice|8888001000017", "Coriander Seed|Spices|8888001000024", "Soy Sauce 640ml|Sauces|8888001000031", "Plastic Bag|Other|"]);
+    const id = (name: string) => m.products.find((p: any) => p.name === name).id as string;
+    expect(m.pricebooks[0].prices[id("Jasmine Rice 5kg")]).toBe(1250);
+    expect(m.pricebooks[0].prices[id("Plastic Bag")]).toBe(10);
+    // Counted items are linked to their own stock item; the rest are not counted.
+    expect(m.products.find((p: any) => p.name === "Jasmine Rice 5kg").stock).toEqual({ basis: "finished", itemId: id("Jasmine Rice 5kg") });
+    expect(m.products.find((p: any) => p.name === "Soy Sauce 640ml").stock).toBeUndefined();
+    const s = await stock();
+    expect(s["Jasmine Rice 5kg"]).toMatchObject({ onHand: 24, lowLevel: 6, low: false });
+    expect(s["Coriander Seed"]).toMatchObject({ onHand: 3, lowLevel: 5, low: true }); // already below its level
+    expect(Object.keys(s)).toHaveLength(2);
+    // Cost is for staff who manage the menu, and is nowhere in the menu customers' phones read.
+    expect((await call("/api/catalog/costs", as(mgr))).json.costs).toEqual({ [id("Jasmine Rice 5kg")]: 980, [id("Coriander Seed")]: 90 });
+    expect((await call("/api/catalog/costs", as(cashier))).status).toBe(403);
+    expect((await call("/api/catalog/costs")).status).toBe(401);
+    expect(JSON.stringify(m)).not.toMatch(/cost/i);
+    // Managers were told about the item that came in already low.
+    expect(told.join("\n")).toMatch(/Low stock at HQ:\nCoriander Seed: 3 pcs left \(warns at 5\)/);
+    expect((await db.query("SELECT detail FROM audit_log WHERE merchant_id='mart' AND action='catalog.import'")).rows[0].detail).toMatchObject({ rows: 4, added: 4, changed: 0 });
+  });
+
+  it("the same file a second time changes nothing; a changed price or a new item is the only thing done", async () => {
+    const { items } = sheet(FILE);
+    expect((await importRows(items)).json.counts).toEqual({ new: 0, change: 0, same: 4, problems: 0 });
+    const before = (await menu()).version;
+    expect((await importRows(items, true)).json).toMatchObject({ applied: true, counts: { same: 4 } });
+    expect((await menu()).version).toBe(before);
+    const next = sheet(FILE.replace("12.50,9.80", "13.00,9.80").replace("Plastic Bag,Other,0.10", "Plastic Bag,Bags,0.10") + "\nBrown Sugar 1kg,Sugar,2.80,2.00,8888001000048,10,4");
+    const preview = (await importRows(next.items)).json;
+    expect(preview.counts).toEqual({ new: 1, change: 2, same: 2, problems: 0 });
+    expect(preview.items.find((i: any) => i.name === "Jasmine Rice 5kg").changes).toEqual(["price: S$12.50 to S$13.00"]);
+    expect(preview.items.find((i: any) => i.name === "Plastic Bag").changes).toEqual(["category: Other to Bags"]);
+    await importRows(next.items, true);
+    const m = await menu();
+    expect(m.products).toHaveLength(5);
+    expect(m.pricebooks[0].prices[m.products.find((p: any) => p.name === "Jasmine Rice 5kg").id]).toBe(1300);
+    // An item is recognised by its barcode even when its name has been changed in the file.
+    const renamed = sheet("Name,Category,Price,Barcode\nThai Jasmine Rice 5kg,Rice,13.00,8888001000017");
+    expect((await importRows(renamed.items)).json.items).toMatchObject([{ what: "change", changes: ["name: Jasmine Rice 5kg to Thai Jasmine Rice 5kg"] }]);
+  });
+
+  it("rows that cannot be taken are named, with why, and the rest still go in", async () => {
+    const f = sheet("Name,Category,Price,Barcode\nSalt 500g,Salt,0.90,8888001000055\nPepper 100g,Spices,2.10,8888001000055\nTea Bags,Tea,3.00,\nTea Bags,Tea,3.50,\nSoy Sauce 640ml,Sauces,3.20,7777000000001");
+    const p = (await importRows(f.items)).json;
+    expect(p.problems.map((x: any) => `${x.row}: ${x.text}`)).toEqual([
+      "3: Pepper 100g: the barcode 8888001000055 is also on row 2. One barcode belongs to one item.",
+      "5: Tea Bags: this name is also on row 4, and neither has a barcode to tell them apart.",
+    ]);
+    // Soy Sauce is on the menu under another barcode: a row with a different barcode is a different item, not a takeover.
+    expect(p.items.map((i: any) => `${i.name}:${i.what}`)).toEqual(["Salt 500g:new", "Tea Bags:new", "Soy Sauce 640ml:new"]);
+    expect((await call("/api/catalog/import", { body: { rows: [{ name: "X", priceCents: 1.5 }] }, ...as(mgr) })).status).toBe(400);
+    expect((await call("/api/catalog/import", { body: { rows: "nope" }, ...as(mgr) })).status).toBe(400);
+  });
+});
+
+describe("running low", () => {
+  it("a sale that takes an item to its level tells managers once; receiving stock clears it, and it can warn again", async () => {
+    const m = await menu();
+    const rice = m.products.find((p: any) => p.barcode === "8888001000017");
+    told.length = 0;
+    await sell(rice.id, rice.name, 17); // 24 -> 7: still above 6
+    expect(told).toEqual([]);
+    await sell(rice.id, rice.name, 1); // -> 6: at the level
+    expect(told).toHaveLength(1);
+    expect(told[0]).toMatch(/Low stock at HQ:\n.*Rice 5kg: 6 pcs left \(warns at 6\)/);
+    await sell(rice.id, rice.name, 2); // -> 4: already told
+    expect(told).toHaveLength(1);
+    const low = (await call("/api/inventory/low", as(mgr))).json.low;
+    expect(low.map((x: any) => `${x.name.replace("Thai ", "")}:${x.onHand}/${x.lowLevel}`)).toEqual(["Coriander Seed:3/5", "Jasmine Rice 5kg:4/6"]); // lowest first
+    // A delivery arrives.
+    expect((await call(`/api/inventory/${rice.id}/movements`, { body: { reason: "receive", qty: 20 }, ...as(mgr) })).json).toMatchObject({ ok: true, onHand: 24 });
+    expect((await call("/api/inventory/low", as(mgr))).json.low.map((x: any) => x.name)).toEqual(["Coriander Seed"]);
+    await sell(rice.id, rice.name, 18); // -> 6 again: a fresh warning
+    expect(told).toHaveLength(2);
+  });
+
+  it("the level is set, changed or taken away on the stock item; cost is set or cleared on the item", async () => {
+    const s = await stock();
+    const seed = s["Coriander Seed"];
+    expect((await call(`/api/inventory/${seed.id}`, { method: "PUT", body: { name: seed.name, unit: "pcs", lowLevel: 2 }, ...as(mgr) })).status).toBe(200);
+    expect((await stock())["Coriander Seed"]).toMatchObject({ lowLevel: 2, low: false }); // 3 on hand is now above the level
+    expect((await call("/api/inventory/low", as(mgr))).json.low.map((x: any) => x.name)).not.toContain("Coriander Seed");
+    await call(`/api/inventory/${seed.id}`, { method: "PUT", body: { name: seed.name, unit: "pcs" }, ...as(mgr) }); // not sent: left as it is
+    expect((await stock())["Coriander Seed"].lowLevel).toBe(2);
+    await call(`/api/inventory/${seed.id}`, { method: "PUT", body: { name: seed.name, unit: "pcs", lowLevel: null }, ...as(mgr) });
+    expect((await stock())["Coriander Seed"]).toMatchObject({ lowLevel: null, low: false });
+    expect((await call(`/api/inventory/${seed.id}`, { method: "PUT", body: { name: seed.name, lowLevel: -1 }, ...as(mgr) })).status).toBe(400);
+    expect((await call(`/api/catalog/products/${seed.id}/cost`, { method: "PUT", body: { costCents: 95 }, ...as(mgr) })).status).toBe(200);
+    expect((await call("/api/catalog/costs", as(mgr))).json.costs[seed.id]).toBe(95);
+    await call(`/api/catalog/products/${seed.id}/cost`, { method: "PUT", body: { costCents: null }, ...as(mgr) });
+    expect((await call("/api/catalog/costs", as(mgr))).json.costs[seed.id]).toBeUndefined();
+    expect((await call("/api/catalog/products/no-such-item/cost", { method: "PUT", body: { costCents: 1 }, ...as(mgr) })).status).toBe(404);
+  });
+});

@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { brandColoursFromPixels, formatMoney, isCombo, type Catalog, type ChannelKind, type OptionGroup } from "@pos/core";
 import { OptionsEditor } from "./OptionsEditor";
 import { StockPanel } from "./StockPanel";
+import { ImportPanel } from "./ImportPanel";
 import { PromoPanel } from "./PromoPanel";
 import { ZonesPanel } from "./ZonesPanel";
 import { PromoPricesPanel } from "./PromoPricesPanel";
@@ -394,6 +395,7 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
         <input placeholder="e.g. LIDO, Weekend, Grab" value={newBook} onChange={(e) => setNewBook(e.target.value)} />
         <button className="primary sm" disabled={!newBook.trim()} onClick={() => { void send("POST", "pricebooks", { name: newBook }, `${newBook} created. Pick it above and set its prices.`); setNewBook(""); }}>Create</button>
       </div>
+      <ImportPanel catalog={catalog} outletId={outletId} onChanged={() => window.dispatchEvent(new Event("pos:catalog-refresh"))} />
       <StockPanel catalog={catalog} outletId={outletId} />
       <ZonesPanel catalog={catalog} />
       <PromoPricesPanel catalog={catalog} />

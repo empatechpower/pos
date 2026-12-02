@@ -3,7 +3,7 @@ import { askText } from "../proto/confirm";
 import type { Catalog, Product, ProductStock } from "@pos/core";
 import { staffFetch } from "../auth";
 
-interface Item { id: string; name: string; unit: string; onHand: number }
+interface Item { id: string; name: string; unit: string; onHand: number; lowLevel?: number | null; low?: boolean }
 
 /**
  * Stock for managers: the stock items and how many each outlet has, receiving / waste / stocktake (each a movement, never an edit), and which
@@ -21,7 +21,8 @@ export function StockPanel({ catalog, outletId, onChanged }: { catalog: Catalog;
     const r = await staffFetch(`/api/inventory?outlet=${encodeURIComponent(outletId)}`);
     if ("res" in r && r.res.ok) setItems(((await r.res.json()) as { items: Item[] }).items);
   }, [outletId]);
-  useEffect(() => { void load(); }, [load]);
+  // Also when the menu changes (an import adds stock items and counts), so the list never shows what was true before it.
+  useEffect(() => { void load(); }, [load, catalog.version]);
 
   async function addItem() {
     const r = await staffFetch(`/api/inventory/${encodeURIComponent(newId)}`, { method: "PUT", body: { name: newName, unit: newUnit } });
@@ -35,6 +36,15 @@ export function StockPanel({ catalog, outletId, onChanged }: { catalog: Catalog;
     setMsg("res" in r && r.res.ok ? `${i.name} updated.` : "problem" in r ? r.problem : "Could not record that. Use a whole number.");
     void load();
   }
+  /** The level to warn at: a whole number, or blank for no warning. Managers are told once each time an item reaches it. */
+  async function setLow(i: Item) {
+    const ask = await askText({ title: "Low-stock level", message: `Warn when ${i.name} has this many ${i.unit} or fewer at this outlet. Leave blank for no warning.`, label: "Level", initial: i.lowLevel === null || i.lowLevel === undefined ? "" : String(i.lowLevel), ok: "Save", inputMode: "numeric" });
+    if (ask === null) return;
+    const lowLevel = ask.trim() === "" ? null : Number(ask);
+    const r = await staffFetch(`/api/inventory/${encodeURIComponent(i.id)}`, { method: "PUT", body: { name: i.name, unit: i.unit, lowLevel, outletId } });
+    setMsg("res" in r && r.res.ok ? `${i.name}: ${lowLevel === null ? "no low-stock warning" : `warns at ${lowLevel} ${i.unit}`}.` : "problem" in r ? r.problem : "Use a whole number of zero or more.");
+    void load();
+  }
   async function saveStock(p: Product, stock: ProductStock | null) {
     const r = await staffFetch("/api/catalog/products", { method: "POST", body: { id: p.id, name: p.name, category: p.category, soldOut: !!p.soldOut, pointsExempt: !!p.pointsExempt, stock } }); // (the save replaces these two when they are left out, so they are sent as they are)
     setMsg("res" in r && r.res.ok ? `${p.name}: stock set-up saved.` : "problem" in r ? r.problem : "Could not save. Check the items exist and each quantity is a whole number.");
@@ -46,11 +56,17 @@ export function StockPanel({ catalog, outletId, onChanged }: { catalog: Catalog;
       <h3>Stock</h3>
       <p className="muted">Stock for outlet <b>{outletId}</b>. Receiving, waste and counting are recorded as movements and never overwritten. An item that runs out is shown as sold out to customers.</p>
       {msg && <div className="flash">{msg}</div>}
+      {items.some((i) => i.low) && (
+        <div className="error" role="status" style={{ marginBottom: 8 }}>
+          <b>Low stock: </b>{items.filter((i) => i.low).sort((a, b) => a.onHand - b.onHand).slice(0, 12).map((i) => `${i.name} (${i.onHand} ${i.unit})`).join(", ")}{items.filter((i) => i.low).length > 12 ? ` and ${items.filter((i) => i.low).length - 12} more` : ""}
+        </div>
+      )}
       {items.length === 0 && <p className="muted">No stock items yet. Add the things you count (a can of Coke, a loaf of bread, kaya jam in grams).</p>}
       {items.map((i) => (
         <div className="row" key={i.id} style={{ alignItems: "center" }}>
           <span style={{ flex: 1 }}><b>{i.name}</b> <span className="muted">({i.id})</span></span>
-          <span style={{ minWidth: 90, textAlign: "right", color: i.onHand <= 0 ? "var(--danger, #e1523e)" : undefined }}>{i.onHand} {i.unit}</span>
+          <span style={{ minWidth: 90, textAlign: "right", color: i.onHand <= 0 || i.low ? "var(--danger, #e1523e)" : undefined }}>{i.onHand} {i.unit}{i.low ? " · low" : ""}</span>
+          <button className="secondary sm" title="Warn when stock is at or below a level" onClick={() => void setLow(i)}>{i.lowLevel === null || i.lowLevel === undefined ? "Set low level" : `Low at ${i.lowLevel}`}</button>
           <button className="secondary sm" onClick={() => void move(i, "receive")}>Receive</button>
           <button className="secondary sm" onClick={() => void move(i, "waste")}>Waste</button>
           <button className="secondary sm" onClick={() => void move(i, "count")}>Count</button>
