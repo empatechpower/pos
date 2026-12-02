@@ -15,8 +15,8 @@ android {
         // 35, as the Play Store now requires. The background service is declared "specialUse" for that reason: from 35 Android
         // limits "dataSync" services to 6 hours a day.
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.1.3"
+        versionCode = 5
+        versionName = "0.1.4"
     }
 
     // The key the Play Store build is signed with. Kept in keystore.properties and keystore/ (never committed).
@@ -36,7 +36,7 @@ android {
 
     buildFeatures { buildConfig = true }
 
-    // Two editions of the same app. "hub" is the background hub only (what is installed today). "pos" adds the POS on screen 1 and the
+    // Three editions of the same app. "hub" is the background hub only (what is installed today). "pos" adds the POS on screen 1 and the
     // customer's items and total on the till's second screen, and passes scanner reads to the POS. Both run the hub.
     flavorDimensions += "edition"
     productFlavors {
@@ -45,6 +45,13 @@ android {
             dimension = "edition"
             applicationIdSuffix = ".pos"
             versionNameSuffix = "-pos"
+        }
+        // The Rezein Soundbox (Virtual Soundbox handbook v1.0, section 4): the same web app at /soundbox inside a thin shell that gives it
+        // a voice needing no tap, keeps the screen on, and nothing else. It does not run the hub.
+        create("soundbox") {
+            dimension = "edition"
+            applicationIdSuffix = ".soundbox"
+            versionNameSuffix = "-soundbox"
         }
     }
 

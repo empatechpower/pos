@@ -18,9 +18,9 @@ restarts, and shows whether it is connected and what it printed.
 
 Keep the tablet plugged in and on the same Wi-Fi as the printers.
 
-## Two editions
+## Three editions
 
-The same app builds in two editions (Gradle "flavors"):
+The same app builds in three editions (Gradle "flavors"):
 
 - **hub**: the background hub only (what is installed today). Prints and passes sign-in texts. Opens on the hub's own screen.
 - **pos** (Hub plus POS, `-pos` version, package `com.rezein.hub.pos`): runs the same hub, but opens on the shop's POS web app (`/pos`) full screen on screen 1,
@@ -28,6 +28,13 @@ The same app builds in two editions (Gradle "flavors"):
   The POS tells the app what to show by calling `RezeinNative.display(json)` (see `apps/web/src/customerDisplayBus.ts`), and receives scans as a
   `rezein-scan` event on `window`. Scanner broadcasts understood: Sunmi's built-in scanner, and `com.rezein.SCAN` (extra `data`) for any other.
   With no second screen attached, the customer display simply is not shown.
+
+- **soundbox** (Rezein Soundbox, `-soundbox` version, package `com.rezein.hub.soundbox`): a spare phone or tablet at the counter that shows a PayNow QR and
+  says the amount aloud when the money arrives (Virtual Soundbox handbook v1.0). It is only a full-screen shell around the shop's web app at `/soundbox`:
+  on first start it asks for the shop's web address, then opens that page. It gives the page `soundboxNative` (speak, chime, setVolumeToMax, keepAwake,
+  getDeviceInfo), so the announcement needs no tap and the screen stays on. It does not run the hub and asks for no permission beyond the internet and
+  keeping the device awake. Pairing with a till is done on the page itself (it shows a six-digit code). Not in it yet: starting by itself after the
+  device restarts, and locking the device to the app.
 
 ## Building it
 
@@ -37,6 +44,7 @@ Needs JDK 17 or newer and the Android SDK (platform 34, build-tools 34). From th
 ./gradlew testHubDebugUnitTest testPosDebugUnitTest   # the hub logic against a pretend shop and printers, and the POS edition's bridge
 ./gradlew assembleHubRelease       # app/build/outputs/apk/hub/release/app-hub-release.apk (hub only)
 ./gradlew assemblePosRelease       # app/build/outputs/apk/pos/release/app-pos-release.apk (Hub plus POS)
+./gradlew testSoundboxDebugUnitTest assembleSoundboxRelease   # app/build/outputs/apk/soundbox/release/app-soundbox-release.apk (Rezein Soundbox)
 ```
 
 The release APK is signed with the standard Android test key so it can be installed directly. A Play Store build needs a real

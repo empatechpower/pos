@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Rezein Soundbox edition: a spare phone or tablet at the counter that shows a PayNow QR and says the amount aloud.
+     It is only a screen and a voice for the shop's web app at /soundbox. It does not run the hub, read texts or start at boot,
+     so everything of the hub's is taken out here, with the permissions that go with it. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+    <uses-permission android:name="android.permission.RECEIVE_SMS" tools:node="remove" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" tools:node="remove" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" tools:node="remove" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" tools:node="remove" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" tools:node="remove" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" tools:node="remove" />
+
+    <application android:label="Rezein Soundbox" tools:replace="android:label">
+        <activity android:name=".MainActivity" tools:node="remove" />
+        <service android:name=".HubService" tools:node="remove" />
+        <service android:name=".MessageNotificationService" tools:node="remove" />
+        <receiver android:name=".SmsReceiver" tools:node="remove" />
+        <receiver android:name=".BootReceiver" tools:node="remove" />
+        <activity
+            android:name=".SoundboxActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
