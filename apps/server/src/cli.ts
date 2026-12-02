@@ -7,6 +7,8 @@
  *   DATABASE_URL=... npx tsx src/cli.ts revoke-enrollment-codes OUTLET-ID
  *   DATABASE_URL=... npx tsx src/cli.ts set-device-limit <number|none>   (the licence: how many devices this shop may connect; set by Rezein)
  *   DATABASE_URL=... SECRETS_KEY=... MAILBOX_PASSWORD=... npx tsx src/cli.ts add-mailbox "<name>" <imap-server> <email-address> [port]
+ *   DATABASE_URL=... SECRETS_KEY=... OUTLOOK_CLIENT_ID=... npx tsx src/cli.ts add-outlook-mailbox "<name>" <email-address>
+ *     (an Outlook.com mailbox: prints a code; the mailbox's owner types it at microsoft.com/devicelogin and signs in. No password is typed here.)
  *   DATABASE_URL=... npx tsx src/cli.ts list-mailboxes
  *   DATABASE_URL=... npx tsx src/cli.ts remove-mailbox <id>
  * (A PayNow alert mailbox is one WE set up, or one a merchant gives us on their own domain for PayNow alerts only. Merchants never enter a mailbox password.)
@@ -92,6 +94,31 @@ if (cmd === "add-merchant") {
   const { addMailbox } = await import("./mailboxes.js");
   const m = await addMailbox(db, config.businessId, { label: code, kind: "imap", host: name, port: pin ? Number(pin) : 993, username: role, password: process.env.MAILBOX_PASSWORD });
   console.log(`added mailbox ${m.label} <${m.username}> (id ${m.id}). Merchants point their bank alerts at ${m.username} and choose it in Settings, PayNow.`);
+} else if (cmd === "add-outlook-mailbox" && code && name) {
+  // code = a name for the mailbox, name = its email address
+  const { addMailbox, openMailbox, plainProblem } = await import("./mailboxes.js");
+  const { awaitApproval, outlookSettings, startDeviceCode } = await import("./outlookMailbox.js");
+  const s = outlookSettings(process.env);
+  if (!s) console.error("OUTLOOK_CLIENT_ID is not set. It is the id of Rezein's app registration with Microsoft (personal accounts, public client flows, IMAP.AccessAsUser.All).");
+  else {
+    try {
+      const d = await startDeviceCode(s);
+      console.log(`\nOn any phone or computer, open  ${d.verificationUri}\nand type this code:  ${d.userCode}\nThen sign in as ${name} and approve. The code lasts ${Math.round(d.expiresInSeconds / 60)} minutes.\n\nWaiting for the approval...`);
+      const refreshToken = await awaitApproval(s, d);
+      const m = await addMailbox(db, config.businessId, { label: code, kind: "outlook", username: name, outlook: { ...s, refreshToken } });
+      console.log(`Approved. Added mailbox "${m.label}" (${m.username}), id ${m.id}.`);
+      // Prove it can actually be read before anyone relies on it.
+      try {
+        const box = await openMailbox(db, config.businessId, m.id);
+        const got = await box!.fetch({ sender: "@", afterMs: Date.now() - 24 * 3_600_000 });
+        console.log(`Read the mailbox: ${got.length} message(s) in the last day. It is ready; choose it under PayNow settings.`);
+      } catch (e) {
+        console.error(`Microsoft approved the sign-in, but the mailbox could not be read: ${plainProblem(e)}\nThe mailbox is saved. If this keeps failing, the mail server or permission may differ for this account: try OUTLOOK_IMAP_HOST=imap-mail.outlook.com, or OUTLOOK_IMAP_SCOPE="https://graph.microsoft.com/IMAP.AccessAsUser.All offline_access", remove this mailbox and add it again.`);
+      }
+    } catch (e) {
+      console.error(`Not added: ${(e as Error).message}`);
+    }
+  }
 } else if (cmd === "list-mailboxes") {
   const { listMailboxes } = await import("./mailboxes.js");
   for (const m of await listMailboxes(db, config.businessId)) console.log(`${m.id}  ${m.label}  <${m.username}>  ${m.host ?? "gmail"}  ${m.lastError ? `problem: ${m.lastError}` : m.lastOkAt ? "working" : "not tested yet"}`);

@@ -122,6 +122,25 @@ describe("the Soundbox on its own: keypad payments", () => {
   });
 });
 
+describe("the bank alert check a Soundbox depends on", () => {
+  it("warns until a real one-cent alert has arrived for the account; a simulated one does not count", async () => {
+    const { processAlertFor } = await import("../src/paynowMatcher.js");
+    const { loadPaynow } = await import("../src/paynow.js");
+    await call("/api/settings/paynow", { method: "PUT", body: { proxyType: "uen", proxyValue: "201912345K", displayName: "BAILEY TEST", outletCode: "BT", ttlMinutes: 2, receivingAccountEnding: "0915", alertSender: "unialerts@uobgroup.com" }, device: pos.token, staff: mgr });
+    const checks = async () => (await call("/api/settings/soundbox", { device: pos.token, staff: cashier })).json.alertChecks;
+    expect(await checks()).toEqual([{ outletId: null, displayName: "BAILEY TEST", accountEnding: "0915", hasMailbox: true, verifiedAt: null }]);
+    await bank({ amountCents: 1 }); // the demonstration bank: proves nothing about the real one
+    expect((await checks())[0].verifiedAt).toBeNull();
+    const cfg = (await loadPaynow(db, "bp", {} as never, null))!;
+    const at = new Date();
+    await processAlertFor(db, "bp", [cfg], { id: "imap:real:1", from: "UOB <unialerts@uobgroup.com>", subject: "Incoming Funds Received", date: at.toUTCString(), authResults: "mx; dkim=pass; spf=pass; dmarc=pass", body: "Your SGD account ending 0915 received SGD 0.01 on 02 DEC 2026, 10:15. Ref1: - Ref2: - Remarks: -. Do not reply to this email." }, async () => false);
+    const now = (await checks())[0];
+    expect(now).toMatchObject({ accountEnding: "0915", hasMailbox: true });
+    expect(Math.abs(now.verifiedAt - at.getTime())).toBeLessThan(2000);
+    await call("/api/settings/paynow", { method: "PUT", body: { proxyType: "uen", proxyValue: "201912345K", displayName: "BAILEY TEST", outletCode: "BT", ttlMinutes: 2, receivingAccountEnding: "0915" }, device: pos.token, staff: mgr });
+  });
+});
+
 describe("pairing a Soundbox with a till, like any payment terminal", () => {
   it("the Soundbox shows a six-digit code; the till types it; a used or expired code, and a till of another outlet, are refused", async () => {
     const s = (await call("/api/terminal/pairing-session", { body: {}, device: box.token })).json;

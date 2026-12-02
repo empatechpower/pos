@@ -77,3 +77,8 @@ npx tsx src/cli.ts list-merchants
 ```
 
 Then point the address at the server (a custom domain on the host, and its DNS record). The first merchant ever added needs one restart of the server; later ones are picked up within a minute. A new merchant starts with the usual dining options and **no items**.
+
+### From the back office (3 Dec 2026)
+
+The same can be done on screen, by Rezein's own people only. Set `PLATFORM_ADMIN_CODES` on the server to the staff codes of the owners of the first merchant who may do it (for example `OWN,TS`). Those people then see **Merchants (Rezein)** at the foot of the Devices page in the first merchant's back office: add a merchant, add its first owner (the PIN is typed there and kept only as a hash), get a one-time code for its first device, switch a merchant off. Nobody else sees it, it does not exist in any other merchant's shop, and it shows nothing of a merchant's orders, sales or menu. Everything done there is in the first merchant's audit log (`platform.*`). Without `PLATFORM_ADMIN_CODES` there is no such screen.
+

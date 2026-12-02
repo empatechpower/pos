@@ -32,6 +32,12 @@ const trustProxy = process.env.TRUST_PROXY === "1";
 const webDist = fileURLToPath(new URL("../../web/dist", import.meta.url));
 const landingDir = fileURLToPath(new URL("../../landing", import.meta.url));
 
+// Rezein's own people who may add merchants from the back office: staff codes of owners of the first merchant, in PLATFORM_ADMIN_CODES
+// (for example "OWN,TS"). With none named, there is no such screen.
+const runningMerchants = new Set<string>();
+let severalMerchants = false;
+const platform = { adminCodes: (process.env.PLATFORM_ADMIN_CODES ?? "").split(",").map((x) => x.trim().toUpperCase()).filter(Boolean), running: (id: string) => runningMerchants.has(id), several: () => severalMerchants };
+
 /** One merchant's application: its own configuration, order log, menu and routes. Nothing in it can reach another merchant. */
 async function startMerchant(m: Merchant, isFirst: boolean) {
   const config = PRESETS[m.mode](m.id, m.name, m.outletName);
@@ -55,7 +61,7 @@ async function startMerchant(m: Merchant, isFirst: boolean) {
     }
   }
   const integrations = isFirst ? loadIntegrations(process.env) : loadIntegrations({ PUBLIC_URL: `https://${m.host}` } as NodeJS.ProcessEnv);
-  const app = await buildApp({ config, store, db, catalog: pgCatalog ?? new StaticCatalogStore(seedCatalog()), catalogAdmin: pgCatalog ?? undefined, print: db ? new PrintStore(db, m.id) : undefined, trustProxy, integrations, env });
+  const app = await buildApp({ config, store, db, catalog: pgCatalog ?? new StaticCatalogStore(seedCatalog()), catalogAdmin: pgCatalog ?? undefined, print: db ? new PrintStore(db, m.id) : undefined, trustProxy, integrations, env, ...(isFirst ? { platform } : {}) });
   // In production one service serves both the API and the built web app (same address, so sign-in redirects and
   // payment webhooks all land in one place). Skipped in development, where Vite serves the web app.
   if (existsSync(webDist)) {
@@ -86,7 +92,8 @@ if (!others.length) {
   // Several merchants: one server, and each request goes to its merchant's application by the address it came to.
   await firstApp.ready();
   const apps = new Map<string, Handler>();
-  const running = new Set<string>();
+  const running = runningMerchants;
+  severalMerchants = true;
   const bring = async (m: Merchant) => {
     try {
       const a = await startMerchant(m, false);

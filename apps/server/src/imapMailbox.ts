@@ -11,11 +11,12 @@ export interface ImapLike {
   fetch(range: number[], query: { source: true; uid: true }, opts: { uid: true }): AsyncIterable<{ uid: number; source?: Buffer }>;
   logout(): Promise<void>;
 }
-export interface ImapCred { host: string; port: number; user: string; pass: string }
+/** `accessToken`, when given, signs in the newer way (XOAUTH2) in place of the password: what Outlook.com requires. */
+export interface ImapCred { host: string; port: number; user: string; pass: string; accessToken?: string }
 export type ImapFactory = (c: ImapCred) => ImapLike;
 
 export const realImap: ImapFactory = (c) =>
-  new ImapFlow({ host: c.host, port: c.port, secure: c.port === 993, auth: { user: c.user, pass: c.pass }, logger: false, socketTimeout: 20_000, greetingTimeout: 15_000, connectionTimeout: 15_000 }) as unknown as ImapLike;
+  new ImapFlow({ host: c.host, port: c.port, secure: c.port === 993, auth: c.accessToken ? { user: c.user, accessToken: c.accessToken } : { user: c.user, pass: c.pass }, logger: false, socketTimeout: 20_000, greetingTimeout: 15_000, connectionTimeout: 15_000 }) as unknown as ImapLike;
 
 const strip = (h: string) => h.replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
 

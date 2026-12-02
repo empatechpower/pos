@@ -6,8 +6,8 @@ import { MailboxesPanel, useMailboxes } from "./MailboxesPanel";
 
 type Proxy = "uen" | "mobile" | "nric" | "vpa";
 const hint: Record<Proxy, string> = { uen: "e.g. 201912345K", mobile: "e.g. +6591234567", nric: "e.g. S1234567D", vpa: "the PayNow address" };
-const blank = { proxyType: "uen" as Proxy, proxyValue: "", displayName: "", outletCode: "", ttlMinutes: "2", alertSender: "", receivingAccountEnding: "", mailboxId: "", minAmount: "", maxAmount: "" };
-interface Cfg { proxyType: Proxy; proxyValue: string; displayName: string; outletCode: string; ttlMinutes: number; alertSender?: string; receivingAccountEnding?: string; mailboxId?: string; minCents?: number; maxCents?: number }
+const blank = { proxyType: "uen" as Proxy, proxyValue: "", displayName: "", outletCode: "", ttlMinutes: "2", alertSender: "", receivingAccountEnding: "", mailboxId: "", backupMailboxId: "", minAmount: "", maxAmount: "" };
+interface Cfg { proxyType: Proxy; proxyValue: string; displayName: string; outletCode: string; ttlMinutes: number; alertSender?: string; receivingAccountEnding?: string; mailboxId?: string; backupMailboxId?: string; minCents?: number; maxCents?: number }
 interface Outlet { id: string; name: string }
 
 /**
@@ -40,12 +40,12 @@ export function PaynowPanel() {
     const j = (await r.res.json()) as { config: Cfg | null; overrides?: Record<string, unknown> };
     setOwn(!!outlet && !!j.overrides?.[outlet]);
     const c = j.config;
-    if (c) { setF({ proxyType: c.proxyType, proxyValue: c.proxyValue, displayName: c.displayName, outletCode: c.outletCode, ttlMinutes: String(c.ttlMinutes), alertSender: c.alertSender ?? "", receivingAccountEnding: c.receivingAccountEnding ?? "", mailboxId: c.mailboxId ?? "", minAmount: c.minCents ? (c.minCents / 100).toFixed(2) : "", maxAmount: c.maxCents ? (c.maxCents / 100).toFixed(2) : "" }); setSaved(true); }
+    if (c) { setF({ proxyType: c.proxyType, proxyValue: c.proxyValue, displayName: c.displayName, outletCode: c.outletCode, ttlMinutes: String(c.ttlMinutes), alertSender: c.alertSender ?? "", receivingAccountEnding: c.receivingAccountEnding ?? "", mailboxId: c.mailboxId ?? "", backupMailboxId: c.backupMailboxId ?? "", minAmount: c.minCents ? (c.minCents / 100).toFixed(2) : "", maxAmount: c.maxCents ? (c.maxCents / 100).toFixed(2) : "" }); setSaved(true); }
     else { setF(blank); setSaved(false); }
   }, [outlet]);
   useEffect(() => { setMsg(""); setTest(null); void load(); }, [load]);
 
-  const body = () => ({ proxyType: f.proxyType, proxyValue: f.proxyValue, displayName: f.displayName, outletCode: f.outletCode, ttlMinutes: Number(f.ttlMinutes), alertSender: f.alertSender, receivingAccountEnding: f.receivingAccountEnding, mailboxId: f.mailboxId || undefined, minCents: f.minAmount ? Math.round(Number(f.minAmount) * 100) : undefined, maxCents: f.maxAmount ? Math.round(Number(f.maxAmount) * 100) : undefined });
+  const body = () => ({ proxyType: f.proxyType, proxyValue: f.proxyValue, displayName: f.displayName, outletCode: f.outletCode, ttlMinutes: Number(f.ttlMinutes), alertSender: f.alertSender, receivingAccountEnding: f.receivingAccountEnding, mailboxId: f.mailboxId || undefined, backupMailboxId: f.mailboxId ? f.backupMailboxId || undefined : undefined, minCents: f.minAmount ? Math.round(Number(f.minAmount) * 100) : undefined, maxCents: f.maxAmount ? Math.round(Number(f.maxAmount) * 100) : undefined });
   async function save() {
     setMsg(""); setTest(null);
     const r = await staffFetch(`/api/settings/paynow${outlet ? `?outlet=${encodeURIComponent(outlet)}` : ""}`, { method: "PUT", body: body() });
@@ -105,6 +105,7 @@ export function PaynowPanel() {
         <details open={!!f.alertSender || !!f.mailboxId}>
           <summary className="muted">Confirm payments automatically (optional)</summary>
           <p className="muted">The bank emails “funds received” to a mailbox. We read the mailbox only while a QR is open, and mark the order paid. UOB prints the QR’s remarks in its email, so those payments are matched exactly. DBS leaves the remarks out, so its payments are matched by amount and time, which is probable but not certain: staff can always confirm one by hand. Set the bank’s alert to its lowest amount (S$0.01) or small payments send no email. Outlets that pay into the same bank account can share one mailbox; an outlet with its own account says which one below.</p>
+          {f.mailboxId && f.backupMailboxId && <p className="muted">Two mailboxes: the bank must send its alert to both addresses. Both are read all the time, so an outage at one provider does not stop payments being confirmed. A payment that arrives in both is counted once.</p>}
           <div className="row">
             <label className="field">Bank alert sender<input value={f.alertSender} onChange={(e) => setF({ ...f, alertSender: e.target.value })} placeholder="e.g. ibanking.alert@dbs.com" /></label>
             <label className="field">Account ends in<input inputMode="numeric" value={f.receivingAccountEnding} maxLength={6} onChange={(e) => setF({ ...f, receivingAccountEnding: e.target.value.replace(/\D/g, "") })} placeholder="last 3 to 6 digits" /></label>
@@ -112,6 +113,12 @@ export function PaynowPanel() {
               <option value="">The server’s own mailbox</option>
               {mail.rows.map((m) => <option key={m.id} value={m.id}>{m.username} ({m.label})</option>)}
             </select></label>
+            {f.mailboxId && mail.rows.length > 1 && (
+              <label className="field">Second mailbox (optional)<select value={f.backupMailboxId} onChange={(e) => setF({ ...f, backupMailboxId: e.target.value })}>
+                <option value="">None</option>
+                {mail.rows.filter((m) => m.id !== f.mailboxId).map((m) => <option key={m.id} value={m.id}>{m.username} ({m.label})</option>)}
+              </select></label>
+            )}
           </div>
         </details>
         <div className="row"><button className="primary sm" disabled={!ok || !editing} onClick={() => void save()}>Save</button>{saved && <button className="secondary sm" type="button" onClick={() => void showTest()}>Show test QR (S$0.01)</button>}{forOutlet && own && <button className="secondary sm" type="button" onClick={() => void reset()}>Use the shop’s PayNow</button>}</div>

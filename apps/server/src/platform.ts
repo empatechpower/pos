@@ -1,0 +1,95 @@
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { audit, createStaff, type Permission } from "./auth.js";
+import type { Db } from "./db/pool.js";
+import { createEnrollmentCode } from "./devices.js";
+import { ensureDefaultOutlet } from "./tenant.js";
+import { getMerchant, listMerchants, saveMerchant } from "./tenants.js";
+
+/**
+ * Rezein's own screen for putting a merchant in (TengSern asked for multi-tenant on 1 Dec 2026; this replaces doing it from the
+ * server's command line). It exists only in the server's first merchant, which is Rezein's own, and only for the people named in
+ * PLATFORM_ADMIN_CODES (staff codes of owners there). With that not set there is no such screen at all.
+ *
+ * What it can do is what onboarding needs and no more: add a merchant with its web address and first outlet, make its first owner,
+ * give a one-time code for its first device, change its name or address, and switch it off. It cannot look into a merchant: no
+ * orders, sales, members or menu. Everything it does is in the first merchant's audit log, with who did it.
+ */
+export interface PlatformDeps {
+  db: Db;
+  /** The first merchant's id: the audit log everything is written to, and the one id that can never be added again. */
+  firstId: string;
+  needs: (p: Permission) => (req: FastifyRequest, reply: FastifyReply) => Promise<unknown>;
+  /** Staff codes (of owners of the first merchant) who may use this. Upper case. */
+  adminCodes: string[];
+  /** Is this merchant's shop answering right now? And does this server already run several (so a new one starts by itself)? */
+  running: (id: string) => boolean;
+  several: () => boolean;
+}
+
+export function registerPlatform(app: FastifyInstance, d: PlatformDeps) {
+  const { db, firstId } = d;
+  const admin = async (req: FastifyRequest, reply: FastifyReply) => {
+    const denied = await d.needs("staff.manage")(req, reply);
+    if (denied || reply.sent) return denied;
+    if (!d.adminCodes.includes(String(req.staff?.code ?? "").toUpperCase())) return reply.code(403).send({ error: "not_a_platform_admin" });
+  };
+  const who = (req: FastifyRequest) => ({ id: req.staff!.id, name: req.staff!.name });
+  const view = async () => {
+    const counts = new Map((await db.query("SELECT merchant_id, count(*) FILTER (WHERE active)::int AS devices FROM devices GROUP BY 1")).rows.map((r) => [r.merchant_id as string, Number(r.devices)]));
+    const owners = new Map((await db.query("SELECT merchant_id, count(*)::int AS n FROM staff WHERE role='owner' AND active GROUP BY 1")).rows.map((r) => [r.merchant_id as string, Number(r.n)]));
+    return (await listMerchants(db)).map((m) => ({ ...m, devices: counts.get(m.id) ?? 0, owners: owners.get(m.id) ?? 0, running: d.running(m.id) }));
+  };
+
+  app.get("/api/platform/merchants", { preHandler: admin }, async () => ({ first: firstId, merchants: await view(), startsByItself: d.several() }));
+
+  app.post<{ Body: { id?: string; name?: string; outletName?: string; host?: string; mode?: string } | undefined }>("/api/platform/merchants", { preHandler: admin }, async (req, reply) => {
+    const b = req.body ?? {};
+    const id = String(b.id ?? "").trim().toLowerCase();
+    if (await getMerchant(db, id)) return reply.code(409).send({ error: "exists", problems: [`There is already a merchant "${id}".`] });
+    const outletName = String(b.outletName ?? "").trim().toUpperCase();
+    const problems = await saveMerchant(db, { id, name: String(b.name ?? ""), outletName, host: String(b.host ?? ""), mode: b.mode || undefined }, firstId);
+    if (problems.length) return reply.code(400).send({ error: "invalid", problems });
+    await ensureDefaultOutlet(db, id, outletName, outletName);
+    const m = (await getMerchant(db, id))!;
+    await audit(db, firstId, who(req).id, "platform.merchant_added", { merchant: id, name: m.name, host: m.host, firstOutlet: m.outletName, mode: m.mode });
+    return { ok: true, merchant: m, startsByItself: d.several() };
+  });
+
+  app.put<{ Params: { id: string }; Body: { name?: string; host?: string; mode?: string; active?: boolean } | undefined }>("/api/platform/merchants/:id", { preHandler: admin }, async (req, reply) => {
+    const m = await getMerchant(db, req.params.id);
+    if (!m) return reply.code(404).send({ error: "not_found" });
+    const b = req.body ?? {};
+    const problems = await saveMerchant(db, { id: m.id, name: b.name ?? m.name, outletName: m.outletName, host: b.host ?? m.host, mode: b.mode ?? m.mode, rewards: m.rewards, active: b.active ?? m.active }, firstId);
+    if (problems.length) return reply.code(400).send({ error: "invalid", problems });
+    await audit(db, firstId, who(req).id, "platform.merchant_changed", { merchant: m.id, ...b });
+    return { ok: true, merchant: await getMerchant(db, m.id) };
+  });
+
+  // The merchant's first owner. The PIN is typed here by the person setting the merchant up and is kept only as a hash.
+  app.post<{ Params: { id: string }; Body: { code?: string; name?: string; pin?: string } | undefined }>("/api/platform/merchants/:id/owner", { preHandler: admin }, async (req, reply) => {
+    const m = await getMerchant(db, req.params.id);
+    if (!m) return reply.code(404).send({ error: "not_found" });
+    const code = String(req.body?.code ?? "").trim().toUpperCase();
+    const name = String(req.body?.name ?? "").trim();
+    const pin = String(req.body?.pin ?? "");
+    if (!/^[A-Z0-9]{2,12}$/.test(code)) return reply.code(400).send({ error: "invalid", problems: ["The staff code is 2 to 12 letters or digits (for example OWN)."] });
+    if (!name) return reply.code(400).send({ error: "invalid", problems: ["The owner needs a name."] });
+    if (!/^\d{6,8}$/.test(pin)) return reply.code(400).send({ error: "invalid", problems: ["An owner's PIN is 6 to 8 digits."] });
+    try {
+      const s = await createStaff(db, { merchantId: m.id, code, name, role: "owner", pin });
+      await audit(db, firstId, who(req).id, "platform.owner_added", { merchant: m.id, code: s.code, name: s.name });
+      return { ok: true, code: s.code, name: s.name };
+    } catch (e) {
+      return reply.code(409).send({ error: "exists", problems: [/duplicate|unique/i.test(String((e as Error).message)) ? `${m.name} already has someone with the code ${code}.` : "The owner could not be added."] });
+    }
+  });
+
+  // A one-time code for the merchant's first device (later ones are made by its own owner, on a device already set up).
+  app.post<{ Params: { id: string } }>("/api/platform/merchants/:id/enrollment-code", { preHandler: admin }, async (req, reply) => {
+    const m = await getMerchant(db, req.params.id);
+    if (!m) return reply.code(404).send({ error: "not_found" });
+    const c = await createEnrollmentCode(db, { merchantId: m.id, outletId: m.outletName, createdBy: null });
+    await audit(db, firstId, who(req).id, "platform.device_code", { merchant: m.id, outlet: m.outletName });
+    return { code: c.code, expiresAt: c.expiresAt.getTime(), outlet: m.outletName, address: m.host };
+  });
+}

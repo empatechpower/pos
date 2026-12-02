@@ -1,6 +1,8 @@
 import { DisplayLink } from "./DisplayLink";
 import { askConfirm } from "../proto/confirm";
 import { PaynowPanel } from "./PaynowPanel";
+import { SoundboxPanel } from "./SoundboxPanel";
+import { MerchantsPanel } from "./MerchantsPanel";
 import { UnassignedPanel } from "./UnassignedPanel";
 import { ShiftsPanel } from "./ShiftsPanel";
 import { FloorPanel } from "./FloorPanel";
@@ -194,11 +196,13 @@ export function Devices() {
         </>
       )}
       <PaynowPanel />
+      <SoundboxPanel />
       <ShiftsPanel />
       <FloorPanel />
       <DiscountPolicyPanel />
       <TrainingPanel />
       <UnassignedPanel />
+      <MerchantsPanel />
     </div>
   );
 }

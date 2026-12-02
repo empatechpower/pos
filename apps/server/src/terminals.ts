@@ -68,6 +68,11 @@ export interface TerminalDeps {
   /** Add a device to the shop (a Soundbox that paired without being set up first). Null when the shop's licence is full. */
   addDevice: (outletId: string, name: string) => Promise<{ id: string; token: string } | null>;
   outletName: (outletId: string) => Promise<string>;
+  /**
+   * For each PayNow setup in use: the account its money lands in, and when a real one-cent bank alert last proved that alerts for the
+   * smallest payments reach us (null = never). A Soundbox stays silent for any payment the bank does not alert us to.
+   */
+  alertChecks: () => Promise<Array<{ outletId: string | null; displayName: string; accountEnding: string | null; hasMailbox: boolean; verifiedAt: number | null }>>;
 }
 
 export class Terminals {
@@ -346,7 +351,7 @@ export function registerTerminals(app: FastifyInstance, t: Terminals, d: Termina
   });
 
   // ---- settings ----
-  app.get("/api/settings/soundbox", { preHandler: needs("wallet.read") }, async () => ({ config: await t.config() }));
+  app.get("/api/settings/soundbox", { preHandler: needs("wallet.read") }, async () => ({ config: await t.config(), alertChecks: await d.alertChecks() }));
   app.put<{ Body: unknown }>("/api/settings/soundbox", { preHandler: needs("staff.manage") }, async (req, reply) => {
     const r = await t.saveConfig(req.body);
     if (!r.ok) return reply.code(400).send(r);

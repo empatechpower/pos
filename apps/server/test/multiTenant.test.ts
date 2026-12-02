@@ -45,7 +45,8 @@ async function start(id: string, name: string, outlet: string, first: boolean) {
   await cat.ensureSeeded(first ? seedCatalog() : emptyCatalog());
   // The first merchant has the server's settings; the second gets none of them.
   const env = (first ? { GST_REG_NO: "M2-0000001-A", OUTLET_ADDRESS: "1 Demo Road", PAYNOW_SIMULATOR: "1", SHOP_TABLES: "1-5", PAYNOW_PROXY_TYPE: "uen", PAYNOW_PROXY_VALUE: "201912345K", PAYNOW_NAME: "BAILEY DEMO", PAYNOW_OUTLET_CODE: "B1" } : {}) as NodeJS.ProcessEnv;
-  const app = await buildApp({ config, db, logger: false, store: new PgEventStore(db, id, outlet), catalog: cat, catalogAdmin: cat, print: new PrintStore(db, id), integrations: loadIntegrations({ PUBLIC_URL: `https://${first ? A : B}` } as NodeJS.ProcessEnv), env });
+  // Rezein's merchants screen is given to the first merchant only, for the people Rezein names (here, the owner with the code OWN).
+  const app = await buildApp({ config, db, logger: false, store: new PgEventStore(db, id, outlet), catalog: cat, catalogAdmin: cat, print: new PrintStore(db, id), integrations: loadIntegrations({ PUBLIC_URL: `https://${first ? A : B}` } as NodeJS.ProcessEnv), env, ...(first ? { platform: { adminCodes: ["OWN"], running: (m: string) => m === "soi19", several: () => true } } : {}) });
   await app.ready();
   apps.push(app);
   return app;
@@ -178,5 +179,37 @@ describe("several merchants on one server", () => {
     expect(await saveMerchant(db, { id: "mart", name: "HM Mart", outletName: "HQ", host: "mart.shop.test", mode: "restaurant" })).toEqual([]);
     expect((await listMerchants(db)).map((m) => `${m.id}@${m.host}:${m.mode}`)).toEqual([`soi19@${B}:fastServe`, "mart@mart.shop.test:restaurant"]);
     expect(cleanHost("HTTPS://Soi19.Rezein.com:8443/pos")).toBe("soi19.rezein.com");
+  });
+
+  it("Rezein's merchants screen: only Rezein's named people, only in Rezein's own shop, and it adds a merchant end to end", async () => {
+    // In a merchant's shop it does not exist at all, even for that merchant's owner.
+    expect((await call(B, "/api/platform/merchants", { device: b.token, staff: ownerB })).status).toBe(404);
+    // In Rezein's shop, an owner who is not named is refused; so is a manager.
+    await createStaff(db, { merchantId: "bp", code: "OTHER", name: "Another owner", role: "owner", pin: "121212" });
+    const other = await login(A, a.token, "OTHER", "121212");
+    expect((await call(A, "/api/platform/merchants", { device: a.token, staff: other })).json).toEqual({ error: "not_a_platform_admin" });
+    expect((await call(A, "/api/platform/merchants", { device: a.token })).status).toBe(401);
+    // The named owner sees the merchants, with no orders, sales or menu in what comes back.
+    const seen = (await call(A, "/api/platform/merchants", { device: a.token, staff: ownerA })).json;
+    expect(seen.merchants.find((m: any) => m.id === "soi19")).toMatchObject({ name: "Soi19", host: B, running: true, owners: 1, devices: 1 });
+    expect(Object.keys(seen.merchants[0]).sort()).toEqual(["active", "devices", "host", "id", "mode", "name", "outletName", "owners", "rewards", "running"]);
+    // Adding one: checked, then its first outlet exists, an owner can be made, and a code for its first device.
+    expect((await call(A, "/api/platform/merchants", { body: { id: "Bad Id", name: "", outletName: "", host: "x" }, device: a.token, staff: ownerA })).status).toBe(400);
+    expect((await call(A, "/api/platform/merchants", { body: { id: "soi19", name: "Again", outletName: "X", host: "again.shop.test" }, device: a.token, staff: ownerA })).status).toBe(409);
+    expect((await call(A, "/api/platform/merchants", { body: { id: "hm-mart", name: "HM Mart", outletName: "hq", host: "HMMart.shop.test", mode: "fastServe" }, device: a.token, staff: ownerA })).json).toMatchObject({ ok: true, merchant: { id: "hm-mart", host: "hmmart.shop.test", outletName: "HQ" }, startsByItself: true });
+    expect((await db.query("SELECT id FROM outlets WHERE merchant_id='hm-mart'")).rows).toEqual([{ id: "HQ" }]);
+    expect((await call(A, "/api/platform/merchants/hm-mart/owner", { body: { code: "own", name: "Mart Owner", pin: "123" }, device: a.token, staff: ownerA })).status).toBe(400); // too short for an owner
+    expect((await call(A, "/api/platform/merchants/hm-mart/owner", { body: { code: "own", name: "Mart Owner", pin: "654321" }, device: a.token, staff: ownerA })).json).toEqual({ ok: true, code: "OWN", name: "Mart Owner" });
+    expect((await call(A, "/api/platform/merchants/hm-mart/owner", { body: { code: "own", name: "Twice", pin: "654321" }, device: a.token, staff: ownerA })).status).toBe(409);
+    const code = (await call(A, "/api/platform/merchants/hm-mart/enrollment-code", { body: {}, device: a.token, staff: ownerA })).json;
+    expect(code).toMatchObject({ outlet: "HQ", address: "hmmart.shop.test" });
+    // The code is the new merchant's: it does not add a device to Rezein's shop or to Soi19.
+    expect((await call(A, "/api/devices/enroll", { body: { code: code.code, name: "Stray" } })).status).toBe(401);
+    expect((await call(B, "/api/devices/enroll", { body: { code: code.code, name: "Stray" } })).status).toBe(401);
+    // Everything was written down, in Rezein's own audit log.
+    const log = (await db.query("SELECT action FROM audit_log WHERE merchant_id='bp' AND action LIKE 'platform.%' ORDER BY id")).rows.map((r) => r.action);
+    expect(log).toEqual(["platform.merchant_added", "platform.owner_added", "platform.device_code"]);
+    // Switching one off.
+    expect((await call(A, "/api/platform/merchants/hm-mart", { method: "PUT", body: { active: false }, device: a.token, staff: ownerA })).json.merchant.active).toBe(false);
   });
 });

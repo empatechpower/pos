@@ -22,6 +22,11 @@ export interface PaynowConfig {
   alertSender?: string;
   /** Which saved mailbox the bank's alerts for this setup arrive in. Left out = the server's own mailbox (the Gmail set in its environment), when there is one. */
   mailboxId?: string;
+  /**
+   * A second saved mailbox the bank sends the same alerts to (another provider), read alongside the first, so one provider's outage
+   * does not stop payments being confirmed. A payment that arrives in both is counted once (see paynowWatch.ts).
+   */
+  backupMailboxId?: string;
   /** The least and most a QR may ask for, in cents. Left out = no limit. */
   minCents?: number;
   maxCents?: number;
@@ -80,11 +85,15 @@ export function cleanPaynowConfig(raw: unknown): { ok: true; config: PaynowConfi
   if (sender && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(sender)) return { ok: false, error: "alertSender must be an email address" };
   const mailboxId = String(r.mailboxId ?? "").trim();
   if (mailboxId && !/^[0-9a-f-]{36}$/i.test(mailboxId)) return { ok: false, error: "mailboxId is not a saved mailbox" };
+  const backupMailboxId = String(r.backupMailboxId ?? "").trim();
+  if (backupMailboxId && !/^[0-9a-f-]{36}$/i.test(backupMailboxId)) return { ok: false, error: "backupMailboxId is not a saved mailbox" };
+  if (backupMailboxId && !mailboxId) return { ok: false, error: "Choose the main mailbox first; the second one is read alongside it" };
+  if (backupMailboxId && backupMailboxId === mailboxId) return { ok: false, error: "The second mailbox must be a different one" };
   const lim = (v: unknown) => (v === undefined || v === null || v === "" ? undefined : Number(v));
   const minCents = lim(r.minCents), maxCents = lim(r.maxCents);
   if ((minCents !== undefined && (!Number.isInteger(minCents) || minCents < 1)) || (maxCents !== undefined && (!Number.isInteger(maxCents) || maxCents < 1))) return { ok: false, error: "minCents and maxCents are whole cents of 1 or more" };
   if (minCents !== undefined && maxCents !== undefined && minCents > maxCents) return { ok: false, error: "The smallest amount cannot be more than the largest" };
-  return { ok: true, config: { proxyType, proxyValue: proxyType === "vpa" ? String(r.proxyValue).trim() : proxyValue, displayName, outletCode, ttlMinutes: ttl, ...(ending ? { receivingAccountEnding: ending } : {}), ...(sender ? { alertSender: sender } : {}), ...(mailboxId ? { mailboxId } : {}), ...(minCents !== undefined ? { minCents } : {}), ...(maxCents !== undefined ? { maxCents } : {}) } };
+  return { ok: true, config: { proxyType, proxyValue: proxyType === "vpa" ? String(r.proxyValue).trim() : proxyValue, displayName, outletCode, ttlMinutes: ttl, ...(ending ? { receivingAccountEnding: ending } : {}), ...(sender ? { alertSender: sender } : {}), ...(mailboxId ? { mailboxId } : {}), ...(backupMailboxId ? { backupMailboxId } : {}), ...(minCents !== undefined ? { minCents } : {}), ...(maxCents !== undefined ? { maxCents } : {}) } };
 }
 
 const B36 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";

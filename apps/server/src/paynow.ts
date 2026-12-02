@@ -54,7 +54,7 @@ export async function savePaynow(db: Db, merchantId: string, raw: unknown): Prom
   return c;
 }
 
-const FIELDS = ["proxyType", "proxyValue", "displayName", "outletCode", "ttlMinutes", "receivingAccountEnding", "alertSender", "mailboxId", "minCents", "maxCents"];
+const FIELDS = ["proxyType", "proxyValue", "displayName", "outletCode", "ttlMinutes", "receivingAccountEnding", "alertSender", "mailboxId", "backupMailboxId", "minCents", "maxCents"];
 
 /**
  * Save what one outlet changes (only the fields given), or with null take its own settings away. The result must be a complete, valid setup,

@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import type { Db } from "./db/pool.js";
-import { authenticated, parseAlert, type RawAlert } from "./paynowAlert.js";
+import { authenticated, parseAlert, type ParsedAlert, type RawAlert } from "./paynowAlert.js";
 import type { PaynowConfig } from "./paynowQr.js";
 
 /** Where bank alerts come from. Gmail in production, a plain list in tests. */
@@ -24,16 +25,21 @@ export type AlertOutcome = "claimed" | "unassigned" | "duplicate" | "unauthentic
  * The earliest-issued live QR with the same amount wins; nothing live means the unassigned pool, never a guess.
  * A forged or unreadable email is never stored, so it cannot use up a real bank reference.
  */
-export async function processAlertFor(db: Db, merchantId: string, cfgs: PaynowConfig[], raw: RawAlert, apply: ApplyPayment): Promise<AlertOutcome> {
+export async function processAlertFor(db: Db, merchantId: string, cfgs: PaynowConfig[], raw: RawAlert, apply: ApplyPayment, identify?: (a: ParsedAlert) => Promise<string | null>): Promise<AlertOutcome> {
   if (!cfgs.some((c) => !c.alertSender || raw.from.toLowerCase().includes(c.alertSender))) return "wrong_sender";
   if (!authenticated(raw.authResults)) { console.error(`[paynow] alert ${raw.id} failed DKIM/SPF/DMARC; ignored`); return "unauthenticated"; }
   const a = parseAlert(raw);
   if (!a) return "unparsed";
+  // A mailbox that is one of a pair names the payment itself, so the same alert read from the other mailbox is the same payment.
+  if (identify) { const id = await identify(a); if (id === null) return "duplicate"; a.bankRef = id; }
   const ins = await db.query(
     "INSERT INTO payment_alerts (merchant_id, bank_ref, amount_cents, payer_name, account_ending, email_id, email_date, auth_results, remarks, status) VALUES ($1,$2,$3,$4,$5,$6,to_timestamp($7/1000.0),$8,$9,'UNASSIGNED') ON CONFLICT (bank_ref) DO NOTHING RETURNING bank_ref",
     [merchantId, a.bankRef, a.amountCents, a.payerName, a.accountEnding, a.emailId, a.emailDate, a.authResults, a.remarks],
   );
   if (!ins.rowCount) return "duplicate";
+  // A real alert for one cent proves the bank does send alerts for the smallest payments to a mailbox we read (UOB's own default
+  // threshold is far higher, and then small payments would never be announced). Kept per account, with the date.
+  if (a.amountCents === 1 && !raw.id.startsWith("sim-")) await noteAlertVerified(db, merchantId, a.accountEnding, a.emailDate).catch(() => undefined);
   // Which setups can this alert be for: the ones whose account it landed in, else the ones that name no account.
   const mine = cfgs.filter((c) => c.receivingAccountEnding === a.accountEnding);
   if (!mine.length && !cfgs.some((c) => !c.receivingAccountEnding)) {
@@ -153,7 +159,54 @@ export function startAlertWatch(o: { db: Db; merchantId: string; mailbox: AlertM
 }
 
 /** A mailbox to read, and every PayNow setup whose alerts arrive in it. */
-export interface WatchTarget { key: string; mailbox: AlertMailbox; configs: PaynowConfig[] }
+export interface WatchTarget {
+  key: string; mailbox: AlertMailbox; configs: PaynowConfig[];
+  /** Set when this mailbox is one of a pair: since when (ms), and whether it is only ever a second mailbox. */
+  pair?: { since: number; backupOnly: boolean };
+}
+
+const VERIFIED_KEY = "paynow_alert_verified";
+/** Which receiving accounts have had a real one-cent alert reach us, and when (ms). */
+export async function alertVerified(db: Db, merchantId: string): Promise<Record<string, number>> {
+  const row = (await db.query("SELECT value FROM merchant_settings WHERE merchant_id=$1 AND key=$2", [merchantId, VERIFIED_KEY])).rows[0];
+  return (row?.value as Record<string, number> | undefined) ?? {};
+}
+async function noteAlertVerified(db: Db, merchantId: string, accountEnding: string, at: number): Promise<void> {
+  const all = await alertVerified(db, merchantId);
+  if (all[accountEnding]) return;
+  all[accountEnding] = at;
+  await db.query("INSERT INTO merchant_settings (merchant_id, key, value) VALUES ($1,$2,$3::jsonb) ON CONFLICT (merchant_id, key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()", [merchantId, VERIFIED_KEY, JSON.stringify(all)]);
+}
+
+/**
+ * What to call a payment read from a mailbox that is one of a pair. An alert with the bank's own transaction number keeps it. One
+ * without (UOB) is known by what it says and by which one of those it is in this mailbox: the first alert reading "account 0915
+ * received S$12.50 on 02 DEC 2026, 14:05, remarks X" in the Gmail and the first in the Outlook are one payment; a second in each is a
+ * second payment. Alerts from before the pair was made keep their old name from the main mailbox and are passed over in the second,
+ * so nothing already counted is counted again. Null = pass it over.
+ */
+export async function pairedIdentity(db: Db, merchantId: string, mailboxId: string, pair: { since: number; backupOnly: boolean }, a: ParsedAlert): Promise<string | null> {
+  if (!a.noBankNumber) return a.bankRef;
+  if (a.emailDate < pair.since) return pair.backupOnly ? null : a.bankRef;
+  const fp = createHash("sha256").update([merchantId, a.accountEnding, a.amountCents, a.bankTime ?? new Date(Math.floor(a.emailDate / 60_000) * 60_000).toISOString(), (a.remarks ?? "").toUpperCase()].join("|")).digest("hex").slice(0, 32);
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`sighting/${merchantId}/${mailboxId}/${fp}`]);
+    let n = (await client.query("SELECT occurrence FROM alert_sightings WHERE merchant_id=$1 AND mailbox_id=$2 AND email_id=$3", [merchantId, mailboxId, a.emailId])).rows[0]?.occurrence as number | undefined;
+    if (n === undefined) {
+      n = Number((await client.query("SELECT count(*) FROM alert_sightings WHERE merchant_id=$1 AND mailbox_id=$2 AND fingerprint=$3", [merchantId, mailboxId, fp])).rows[0].count) + 1;
+      await client.query("INSERT INTO alert_sightings (merchant_id, mailbox_id, email_id, fingerprint, occurrence) VALUES ($1,$2,$3,$4,$5)", [merchantId, mailboxId, a.emailId, fp, n]);
+    }
+    await client.query("COMMIT");
+    return `UOB:x:${fp}#${n}`;
+  } catch (e) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
 
 /**
  * Watches every mailbox in use, each as `startAlertWatch` does one: every few seconds while any QR is live (or just expired), once a minute
@@ -186,7 +239,7 @@ export function startAlertWatchMulti(o: { db: Db; merchantId: string; targets: (
         for (const m of mails.sort((x, y) => Date.parse(x.date) - Date.parse(y.date))) {
           if (done.has(m.id)) continue;
           done.add(m.id);
-          await processAlertFor(o.db, o.merchantId, t.configs, m, o.apply);
+          await processAlertFor(o.db, o.merchantId, t.configs, m, o.apply, t.pair ? (a) => pairedIdentity(o.db, o.merchantId, t.key, t.pair!, a) : undefined);
         }
       } catch (e) {
         (o.onError ?? ((k, err) => console.error(`[paynow] mailbox ${k} look failed:`, (err as Error)?.message ?? err)))(t.key, e);

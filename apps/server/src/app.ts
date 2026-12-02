@@ -17,7 +17,8 @@ import { registerPromoAdmin, releasePromo } from "./promo.js";
 import { reconcileOrderStock, registerStock } from "./stock.js";
 import { TabError, TabService } from "./tabs.js";
 import { registerTabRoutes } from "./tabRoutes.js";
-import { AmountNotAllowed, issueQr, loadPaynow, loadPaynowOverrides, savePaynow, savePaynowOverride } from "./paynow.js";
+import { allPaynowConfigs, AmountNotAllowed, issueQr, loadPaynow, loadPaynowOverrides, savePaynow, savePaynowOverride } from "./paynow.js";
+import { alertVerified } from "./paynowMatcher.js";
 import { applyOption, cleanSignin, loadKiosk, loadSignin, saveSignin, OPTION_KEYS, optionsOf, saveKiosk, saveSetting , validServiceRatePct } from "./settings.js";
 import { openShiftOf, registerShifts } from "./shifts.js";
 import { registerFloor } from "./floor.js";
@@ -29,6 +30,7 @@ import { registerDiscountPolicy } from "./discountPolicy.js";
 import { registerOrderTrail } from "./orderTrail.js";
 import { Kds, registerKds } from "./kds.js";
 import { registerHubRelay } from "./hubRelay.js";
+import { registerPlatform } from "./platform.js";
 import { registerTerminals, Terminals, type TerminalDeps } from "./terminals.js";
 import { loadTill } from "./tillSettings.js";
 import { refundYeahpay, sendMail, type Integrations } from "./integrations.js";
@@ -77,6 +79,8 @@ interface Deps {
    * another's receipts or pages (see tenants.ts).
    */
   env?: NodeJS.ProcessEnv;
+  /** Rezein's own screen for adding merchants (platform.ts). Given to the server's first merchant only. */
+  platform?: { adminCodes: string[]; running: (id: string) => boolean; several: () => boolean };
 }
 
 const bearer = (req: FastifyRequest) => req.headers.authorization?.replace(/^Bearer\s+/i, "");
@@ -85,7 +89,7 @@ const deviceToken = (req: FastifyRequest) => {
   return Array.isArray(h) ? h[0] : h;
 };
 
-export async function buildApp({ config, store, db, catalog, catalogAdmin, print, logger = true, trustProxy = false, integrations, now, alertMailbox, alertWatchMs, imapFactory, env = process.env }: Deps) {
+export async function buildApp({ config, store, db, catalog, catalogAdmin, print, logger = true, trustProxy = false, integrations, now, alertMailbox, alertWatchMs, imapFactory, env = process.env, platform }: Deps) {
   const app = Fastify({ logger, trustProxy });
   // Logo uploads arrive as raw image bytes.
   app.addContentTypeParser(["image/png", "image/jpeg", "image/webp"], { parseAs: "buffer", bodyLimit: 300 * 1024 + 1 }, (_req, body, done) => done(null, body));
@@ -995,6 +999,13 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     },
     addDevice: (outletId, name) => addPairedDevice(db, merchantId, outletId, name, null),
     outletName: async (outletId) => (await listOutlets(db, merchantId).catch(() => [])).find((o) => o.id === outletId)?.name ?? outletId,
+    alertChecks: async () => {
+      const seen = await alertVerified(db, merchantId);
+      return (await allPaynowConfigs(db, merchantId, env)).map(({ outletId, config: c }) => ({
+        outletId, displayName: c.displayName, accountEnding: c.receivingAccountEnding ?? null, hasMailbox: !!c.alertSender,
+        verifiedAt: c.receivingAccountEnding ? (seen[c.receivingAccountEnding] ?? null) : (Object.values(seen)[0] ?? null),
+      }));
+    },
   } : null;
   const terminals = terminalDeps ? new Terminals(terminalDeps) : null;
 
@@ -1093,6 +1104,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   registerDiscountPolicy(app, { db, merchantId, needs });
   registerOrderTrail(app, { db, merchantId, store, needs, kds, print });
   if (db) registerHubRelay(app, { db, merchantId, needsDevice });
+  if (db && platform?.adminCodes.length) registerPlatform(app, { db, firstId: merchantId, needs, ...platform });
   if (db && terminals) registerTerminals(app, terminals, terminalDeps!);
   if (kds) {
     registerKds(app, {

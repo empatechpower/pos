@@ -20,6 +20,10 @@ export interface ParsedAlert {
   remarks: string | null;
   emailId: string;
   bankRef: string;
+  /** True when the bank gave no transaction number, so `bankRef` is only the email's own id: the same alert in another mailbox would look new. */
+  noBankNumber?: boolean;
+  /** The bank's own date and time for the payment, as printed in the alert (to the minute). */
+  bankTime?: string;
   amountCents: number;
   payerName: string;
   accountEnding: string;
@@ -65,7 +69,8 @@ export function parseUobAlert(raw: RawAlert): ParsedAlert | null {
   const cents = Math.round(Number(amt[1]!.replace(/,/g, "")) * 100);
   if (!Number.isInteger(cents) || cents <= 0) return null;
   const remarks = clean(rem?.[1] ?? "");
-  return { reference: findReference(remarks) ?? findReference(t), remarks: remarks || null, emailId: raw.id, bankRef: `UOB:${raw.id}`, amountCents: cents, payerName: "", accountEnding: acct[1]!, emailDate: when, authResults: raw.authResults.slice(0, 500) };
+  const stamp = /\bon\s+(\d{1,2}\s+[A-Za-z]{3}\s+\d{4},?\s+\d{1,2}:\d{2})/.exec(t)?.[1]?.replace(/\s+/g, " ").toUpperCase();
+  return { reference: findReference(remarks) ?? findReference(t), remarks: remarks || null, emailId: raw.id, bankRef: `UOB:${raw.id}`, noBankNumber: true, ...(stamp ? { bankTime: stamp } : {}), amountCents: cents, payerName: "", accountEnding: acct[1]!, emailDate: when, authResults: raw.authResults.slice(0, 500) };
 }
 
 export function parseAlert(raw: RawAlert): ParsedAlert | null {

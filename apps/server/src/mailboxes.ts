@@ -5,8 +5,9 @@ import { ImapMailbox, realImap, type ImapFactory } from "./imapMailbox.js";
 import { GmailMailbox, type AlertMailbox } from "./paynowMatcher.js";
 import { loadPaynow } from "./paynow.js";
 import { secretKey, seal, unseal } from "./secrets.js";
+import { OutlookMailbox, type OutlookSecret } from "./outlookMailbox.js";
 
-export interface MailboxRow { id: string; label: string; kind: "imap" | "gmail"; host: string | null; port: number | null; username: string | null; lastOkAt: number | null; lastError: string | null }
+export interface MailboxRow { id: string; label: string; kind: "imap" | "gmail" | "outlook"; host: string | null; port: number | null; username: string | null; lastOkAt: number | null; lastError: string | null }
 
 const IMAP_PORTS = [993, 143];
 
@@ -37,6 +38,14 @@ export async function openMailbox(db: Db, merchantId: string, id: string, factor
   const secret = unseal(r.secret_enc, key);
   if (secret === null) return null;
   if (r.kind === "imap") return new ImapMailbox({ host: r.host, port: r.port, user: r.username, pass: secret }, factory);
+  if (r.kind === "outlook") {
+    try {
+      const s = JSON.parse(secret) as OutlookSecret;
+      // Microsoft may hand back a new token each time the old one is used: the stored one is replaced, sealed the same way.
+      // (updated_at is left alone on purpose: the reader holding this mailbox open is still the right one.)
+      return new OutlookMailbox(r.username, s, { factory, onRotate: async (next) => { await db.query("UPDATE mailboxes SET secret_enc=$3 WHERE merchant_id=$1 AND id=$2", [merchantId, id, seal(JSON.stringify(next), key)]); } });
+    } catch { return null; }
+  }
   try { const g = JSON.parse(secret) as { clientId: string; clientSecret: string; refreshToken: string }; return new GmailMailbox(g); } catch { return null; }
 }
 
@@ -51,7 +60,7 @@ export function plainProblem(e: unknown): string {
   return "Could not read the mailbox. Check the details and try again.";
 }
 
-export interface MailboxInput { label: string; kind?: "imap" | "gmail"; host?: string; port?: number; username: string; password?: string; clientId?: string; clientSecret?: string; refreshToken?: string }
+export interface MailboxInput { label: string; kind?: "imap" | "gmail" | "outlook"; host?: string; port?: number; username: string; password?: string; clientId?: string; clientSecret?: string; refreshToken?: string; outlook?: OutlookSecret }
 
 /**
  * Add a PayNow alert mailbox. This is done by us, not by merchants: the mailbox is one we create (Gmail, Outlook or another provider) or one a
@@ -64,7 +73,7 @@ export async function addMailbox(db: Db, merchantId: string, b: MailboxInput, en
   const label = String(b.label ?? "").trim().slice(0, 60);
   const username = String(b.username ?? "").trim().slice(0, 120);
   if (!label || !username) throw new Error("A mailbox needs a name and its email address.");
-  const kind = b.kind === "gmail" ? "gmail" : "imap";
+  const kind = b.kind === "gmail" ? "gmail" : b.kind === "outlook" ? "outlook" : "imap";
   let host: string | null = null, port: number | null = null, secret: string;
   if (kind === "imap") {
     host = String(b.host ?? "").trim().toLowerCase();
@@ -74,6 +83,10 @@ export async function addMailbox(db: Db, merchantId: string, b: MailboxInput, en
     if (!IMAP_PORTS.includes(port)) throw new Error("Use port 993 (or 143).");
     if (!b.password || b.password.length > 200) throw new Error("A password (an app password for Gmail) is needed.");
     secret = b.password;
+  } else if (kind === "outlook") {
+    if (!b.outlook?.clientId || !b.outlook.refreshToken) throw new Error("An Outlook mailbox needs the approval from Microsoft's sign-in (cli.ts add-outlook-mailbox).");
+    host = b.outlook.host; port = 993;
+    secret = JSON.stringify(b.outlook);
   } else {
     if (!b.clientId || !b.clientSecret || !b.refreshToken) throw new Error("A Gmail login needs a client id, client secret and refresh token.");
     secret = JSON.stringify({ clientId: b.clientId, clientSecret: b.clientSecret, refreshToken: b.refreshToken });
