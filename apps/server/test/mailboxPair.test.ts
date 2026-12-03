@@ -36,7 +36,9 @@ beforeAll(async () => {
 afterAll(async () => { await stop?.(); });
 
 describe("one outlet, two alert mailboxes", () => {
-  const since = Date.now() - 3600_000;
+  // On the minute: the two copies of one alert carry the bank's own time, which is the same text in both. Built from a clock that is
+  // mid-minute, a copy made a second later could read as the next minute, which a real pair of emails never does.
+  const since = Math.floor((Date.now() - 3600_000) / 60_000) * 60_000;
   const t = (mins: number, secs = 0) => new Date(since + mins * 60_000 + secs * 1000);
 
   it("UOB's alert has no number of its own and says when, to the minute", () => {

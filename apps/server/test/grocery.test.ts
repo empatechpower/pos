@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { PRESETS, mapItemColumns, newId, parseCsv, rowsToItems } from "@pos/core";
+import { PRESETS, findByBarcode, findPriceColumns, mapItemColumns, newId, parseCsv, rowsToItems } from "@pos/core";
 import { buildApp } from "../src/app.js";
 import { createStaff } from "../src/auth.js";
 import { PgCatalogStore } from "../src/catalog.js";
@@ -25,7 +25,7 @@ async function call(url: string, o: { method?: string; body?: object; device?: s
 }
 const as = (staff: string) => ({ device: till.token, staff });
 /** A spreadsheet as a merchant would have it, read the way the browser reads it. */
-const sheet = (csv: string) => { const t = parseCsv(csv); return rowsToItems(t, mapItemColumns(t[0]!), { cents: false }); };
+const sheet = (csv: string) => { const t = parseCsv(csv); return rowsToItems(t, mapItemColumns(t[0]!), { cents: false, priceColumns: findPriceColumns(t[0]!) }); };
 const FILE = `Name,Category,Price,Cost,Barcode,In stock,Low stock
 Jasmine Rice 5kg,Rice,12.50,9.80,8888001000017,24,6
 Coriander Seed,Spices,1.50,0.90,8888001000024,3,5
@@ -125,6 +125,61 @@ describe("bringing in a merchant's item list", () => {
     expect(p.items.map((i: any) => `${i.name}:${i.what}`)).toEqual(["Salt 500g:new", "Tea Bags:new", "Soy Sauce 640ml:new"]);
     expect((await call("/api/catalog/import", { body: { rows: [{ name: "X", priceCents: 1.5 }] }, ...as(mgr) })).status).toBe(400);
     expect((await call("/api/catalog/import", { body: { rows: "nope" }, ...as(mgr) })).status).toBe(400);
+  });
+});
+
+describe("a restaurant's menu from a spreadsheet", () => {
+  const MENU = `Name,Chinese name,Description,Category,Size,Price,Price [Delivery],Price [Catering],Barcode
+Thai Wanton Mee 泰式云吞面,泰式云吞面,"The original, dry",Signature Dishes,,7.50,8.60,9.00,
+Fried Wanton,炸云吞,,Fave Side Dishes,7 pcs,6.00,6.90,,FW7
+Fried Wanton,,Crispy,Fave Side Dishes,10 pcs,7.90,8.80,,FW10`;
+  let delivery = "";
+  it("brings in a name in any language, the description, sizes as one item, and the price in a named price list", async () => {
+    delivery = (await call("/api/catalog/pricebooks", { body: { name: "Delivery", missing: "hide" }, ...as(mgr) })).json.id;
+    expect(delivery).toBeTruthy();
+    const f = sheet(MENU);
+    expect(f.problems).toEqual([]);
+    const p = (await importRows(f.items)).json;
+    expect(p.items.map((i: any) => `${i.name}:${i.what}`)).toEqual(["Thai Wanton Mee 泰式云吞面:new", "Fried Wanton:new"]);
+    // A price column for a price list the shop does not have is said, and only that column is left out.
+    expect(p.problems.map((x: any) => x.text)).toEqual([expect.stringMatching(/^The column of Catering prices matches none of your price lists \(.*Delivery.*\), so those prices are not imported\./)]);
+    expect((await importRows(f.items, true)).json.applied).toBe(true);
+    const m = await menu();
+    const mee = m.products.find((x: any) => x.name === "Thai Wanton Mee 泰式云吞面"); const fw = m.products.find((x: any) => x.name === "Fried Wanton");
+    // One name, in any language; the separate "Chinese name" column is not read into anything.
+    expect([mee.altName, mee.description, fw.altName, fw.description]).toEqual([undefined, "The original, dry", undefined, "Crispy"]);
+    expect(m.products.filter((x: any) => /Fried Wanton/.test(x.name)).length).toBe(1);
+    expect(fw.options).toEqual([{ id: "size", name: "Size", kind: "single", required: true, variant: true, choices: [{ id: "7-pcs", name: "7 pcs", priceCents: 0, barcode: "FW7", default: true }, { id: "10-pcs", name: "10 pcs", priceCents: 190, barcode: "FW10" }] }]);
+    const main = m.pricebooks.find((b: any) => b.id === m.defaultPricebookId).prices; const del = m.pricebooks.find((b: any) => b.id === delivery).prices;
+    expect([main[mee.id], del[mee.id], main[fw.id], del[fw.id]]).toEqual([750, 860, 600, 690]);
+    // Scanning a size's barcode finds the item as that size.
+    expect(findByBarcode(m.products, "FW10")?.variant).toEqual([{ groupId: "size", choiceId: "10-pcs" }]);
+  });
+
+  it("the same file again changes nothing; a new size or a new price is the only change, and sizes keep their ids", async () => {
+    expect((await importRows(sheet(MENU).items)).json.counts).toMatchObject({ new: 0, change: 0, same: 2 });
+    const f = sheet(MENU.replace("7.90,8.80", "8.20,9.10") + "\nFried Wanton,,,Fave Side Dishes,15 pcs,11.00,11.90,,FW15");
+    const p = (await importRows(f.items)).json;
+    expect(p.items).toEqual([{ row: 3, name: "Fried Wanton", what: "change", changes: ["sizes: 10 pcs S$8.20, 15 pcs S$11.00"] }]);
+    await importRows(f.items, true);
+    const fw = (await menu()).products.find((x: any) => x.name === "Fried Wanton");
+    expect(fw.options[0].choices.map((c: any) => `${c.id}+${c.priceCents}`)).toEqual(["7-pcs+0", "10-pcs+220", "15-pcs+500"]);
+    // Sizes given to an item that was a plain one: it gains the sizes and keeps its id.
+    const before = (await menu()).products.find((x: any) => x.name === "Thai Wanton Mee 泰式云吞面").id;
+    const g = sheet("Name,Size,Price\nThai Wanton Mee 泰式云吞面,Regular bowl,7.50\nThai Wanton Mee 泰式云吞面,Large bowl,9.50");
+    expect((await importRows(g.items)).json.items[0].changes).toEqual(["sizes: Regular bowl S$7.50, Large bowl S$9.50"]);
+    await importRows(g.items, true);
+    const mee = (await menu()).products.find((x: any) => x.name === "Thai Wanton Mee 泰式云吞面");
+    // The file had no category and no description: the item keeps both.
+    expect([mee.id, mee.description, mee.category, mee.options[0].choices.length]).toEqual([before, "The original, dry", "Signature Dishes", 2]);
+  });
+
+  it("a size's barcode that belongs to another item stops that row only", async () => {
+    const f = sheet("Name,Size,Price,Barcode\nSpring Roll,3 pcs,4.00,FW7\nSpring Roll,6 pcs,7.00,SR6\nLime Juice,,2.50,");
+    const p = (await importRows(f.items)).json;
+    expect(p.problems.map((x: any) => x.text)).toEqual(["Spring Roll: the barcode FW7 is already on Fried Wanton."]);
+    expect(p.items.map((i: any) => i.name)).toEqual(["Lime Juice"]);
+    expect((await call("/api/catalog/import", { body: { rows: [{ name: "X", priceCents: 100, sizes: [{ name: "A", priceCents: 100 }] }] }, ...as(mgr) })).status).toBe(400);
   });
 });
 

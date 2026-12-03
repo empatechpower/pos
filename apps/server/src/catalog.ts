@@ -478,7 +478,7 @@ export class PgCatalogStore implements CatalogStore {
    * menu is checked once at the end, not once per item, and either every item goes in or none does. A barcode is set where given;
    * `tracked` items get a finished-stock link to the stock item of the same id (made by the caller).
    */
-  importProducts(list: ReadonlyArray<{ id: string; name: string; category: string; priceCents: number; barcode?: string; tracked?: boolean }>) {
+  importProducts(list: ReadonlyArray<{ id: string; name: string; category: string; priceCents: number; barcode?: string; tracked?: boolean; description?: string; options?: OptionGroup[]; bookPrices?: Record<string, number> }>) {
     return this.change(async (c) => {
       const m = this.merchantId;
       const def = (await c.query("SELECT default_pricebook_id FROM catalog_meta WHERE merchant_id=$1", [m])).rows[0].default_pricebook_id as string;
@@ -499,6 +499,16 @@ export class PgCatalogStore implements CatalogStore {
           const other = (await c.query("SELECT name FROM products WHERE merchant_id=$1 AND barcode=$2 AND id<>$3", [m, p.barcode, p.id])).rows[0];
           if (other) throw new ChangeError(`the barcode ${p.barcode} is already on ${other.name}`);
           await c.query("UPDATE products SET barcode=$3 WHERE merchant_id=$1 AND id=$2", [m, p.id, p.barcode]);
+        }
+        // Given = written; not in the file = left as it is.
+        if (p.description !== undefined) await c.query("UPDATE products SET description=$3 WHERE merchant_id=$1 AND id=$2", [m, p.id, p.description]);
+        if (p.options !== undefined) await c.query("UPDATE products SET options=$3 WHERE merchant_id=$1 AND id=$2", [m, p.id, JSON.stringify(p.options)]);
+        for (const [book, cents] of Object.entries(p.bookPrices ?? {})) {
+          await c.query(
+            `INSERT INTO pricebook_prices (merchant_id,pricebook_id,product_id,price_cents) VALUES ($1,$2,$3,$4)
+             ON CONFLICT (merchant_id,pricebook_id,product_id) DO UPDATE SET price_cents=EXCLUDED.price_cents`,
+            [m, book, p.id, cents],
+          );
         }
         if (p.tracked) await c.query("UPDATE products SET stock=$3::jsonb WHERE merchant_id=$1 AND id=$2 AND stock IS NULL", [m, p.id, JSON.stringify({ basis: "finished", itemId: p.id })]);
       }

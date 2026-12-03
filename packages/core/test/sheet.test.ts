@@ -1,6 +1,6 @@
 import { deflateRawSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { mapItemColumns, parseCsv, parseXlsx, pricesLookLikeCents, rowsToItems } from "../src/index.js";
+import { findPriceColumns, mapItemColumns, parseCsv, parseXlsx, pricesLookLikeCents, rowsToItems } from "../src/index.js";
 
 /** A small real .xlsx, built here: a zip of the workbook's XML files, packed the way Excel packs them. */
 function xlsx(sheet: string, shared: string[] = []): Uint8Array {
@@ -61,7 +61,8 @@ describe("reading a merchant's item list", () => {
     const { items, problems } = rowsToItems(table, mapItemColumns(table[0]!), { cents: false });
     expect(items).toEqual([
       { row: 2, name: "Jasmine Rice 5kg", category: "Rice", priceCents: 1250, costCents: 980, barcode: "8888001000017", stockQty: 24, lowLevel: 6 },
-      { row: 3, name: "Coriander Seed", category: "Other", priceCents: 150 },
+      // No category given: left blank here, so an item already on the menu keeps its own and a new one goes under Other.
+      { row: 3, name: "Coriander Seed", category: "", priceCents: 150 },
     ]);
     expect(problems).toEqual([
       { row: 4, text: 'No price: the price "abc" is not a number.' },
@@ -73,7 +74,48 @@ describe("reading a merchant's item list", () => {
     const sq = [["name", "categories", "variation_name", "variation_price", "variation_sku"], ["Asahi Beer", "Beer", "Half Pint", "1000", "0"], ["Asahi Beer", "Beer", "Full Pint", "1300", "0"], ["Kaya Toast", "Toast", "Default", "280", "KT01"]];
     expect(pricesLookLikeCents(sq, 3)).toBe(true);
     expect(pricesLookLikeCents(table, 2)).toBe(false);
-    expect(rowsToItems(sq, mapItemColumns(sq[0]!), { cents: true }).items.map((i) => `${i.name}=${i.priceCents}${i.barcode ? `#${i.barcode}` : ""}`)).toEqual(["Asahi Beer (Half Pint)=1000", "Asahi Beer (Full Pint)=1300", "Kaya Toast=280#KT01"]);
+    // Two rows of one name, each with its own variation, are one item with two sizes; "Default" is no variation at all.
+    expect(rowsToItems(sq, mapItemColumns(sq[0]!), { cents: true }).items).toEqual([
+      { row: 2, name: "Asahi Beer", category: "Beer", priceCents: 1000, sizes: [{ name: "Half Pint", priceCents: 1000 }, { name: "Full Pint", priceCents: 1300 }] },
+      { row: 4, name: "Kaya Toast", category: "Toast", priceCents: 280, barcode: "KT01" },
+    ]);
     expect(rowsToItems([["Thing", "Cost"]], mapItemColumns(["Thing", "Cost"]), { cents: false }).problems[0]!.text).toMatch(/No column for the item's name/);
+  });
+
+  it("a restaurant's menu: one name in any language, the description, sizes as one item, and a price for each price list", () => {
+    const header = ["Name", "Chinese name", "Description", "Category", "Size", "Price", "Price [Take away]", "Grab price", "Barcode"];
+    // One name per item: a separate "Chinese name" column is not read.
+    expect(mapItemColumns(header)).toEqual({ name: 0, description: 2, category: 3, variant: 4, price: 5, barcode: 8 });
+    expect(findPriceColumns(header)).toEqual([{ col: 6, label: "Take away" }, { col: 7, label: "Grab" }]);
+    expect(findPriceColumns(["Price", "Selling Price", "Cost price", "Price [HM Mart]"])).toEqual([{ col: 3, label: "HM Mart" }]);
+    const table = [header,
+      ["Thai Wanton Mee 泰式云吞面", "泰式云吞面", "The original, dry", "Signature Dishes", "", "7.50", "7.80", "8.60", ""],
+      ["Fried Wanton", "炸云吞", "", "Fave Side Dishes", "7 pcs", "6.00", "6.30", "", "FW7"],
+      ["Fried Wanton", "", "Crispy", "Fave Side Dishes", "10 pcs", "7.90", "8.20", "", "FW10"],
+      ["Thai Pig Trotter", "泰式猪脚", "", "Fave Side Dishes", "S", "8.00", "", "", ""],
+      ["Thai Pig Trotter", "", "", "Fave Side Dishes", "B", "14.00", "", "", ""],
+      ["Chicken Cutlet", "鸡扒", "", "Fave Side Dishes", "Large", "7.50", "", "", ""],
+      ["Twice", "", "", "X", "S", "1", "", "", ""], ["Twice", "", "", "X", "s", "2", "", "", ""],
+      ["Bad", "", "", "X", "", "1", "abc", "", ""]];
+    const { items, problems, notes } = rowsToItems(table, mapItemColumns(header), { cents: false, priceColumns: findPriceColumns(header) });
+    expect(items).toEqual([
+      { row: 2, name: "Thai Wanton Mee 泰式云吞面", description: "The original, dry", category: "Signature Dishes", priceCents: 750, prices: { "Take away": 780, Grab: 860 } },
+      { row: 3, name: "Fried Wanton", description: "Crispy", category: "Fave Side Dishes", priceCents: 600, prices: { "Take away": 630 }, sizes: [{ name: "7 pcs", priceCents: 600, barcode: "FW7" }, { name: "10 pcs", priceCents: 790, barcode: "FW10" }] },
+      { row: 5, name: "Thai Pig Trotter", category: "Fave Side Dishes", priceCents: 800, sizes: [{ name: "S", priceCents: 800 }, { name: "B", priceCents: 1400 }] },
+      // One row with a variation and no sibling is a plain item named with it.
+      { row: 7, name: "Chicken Cutlet (Large)", category: "Fave Side Dishes", priceCents: 750 },
+      // The same variation twice is not two sizes: each row stays its own item (and the server will say they clash).
+      { row: 8, name: "Twice (S)", category: "X", priceCents: 100 }, { row: 9, name: "Twice (s)", category: "X", priceCents: 200 },
+    ]);
+    expect(problems).toEqual([{ row: 10, text: 'Bad: the Take away price "abc" is not a number.' }]);
+    expect(notes).toEqual([]);
+    // Sizes a different amount apart in another price list: said, and the main list's steps are kept.
+    const un = [["Name", "Size", "Price", "Price [Grab]"], ["Soup", "S", "5", "6"], ["Soup", "L", "7", "9"]];
+    const u = rowsToItems(un, mapItemColumns(un[0]!), { cents: false, priceColumns: findPriceColumns(un[0]!) });
+    expect(u.items[0]!.prices).toEqual({ Grab: 600 });
+    expect(u.notes.map((n) => n.text)).toEqual(["Soup: in Grab, the sizes are not the same amount apart as in the main price list. A size adds the same amount in every price list, so Grab follows the main list's steps from 6.00."]);
+    // Stock figures on an item with sizes are said to be skipped, not silently dropped.
+    const st = [["Name", "Size", "Price", "In stock", "Cost"], ["Tea", "Hot", "2", "5", "0.50"], ["Tea", "Iced", "2.50", "", "0.70"]];
+    expect(rowsToItems(st, mapItemColumns(st[0]!), { cents: false }).notes.map((n) => n.text)).toEqual(["Tea: it has sizes, so its stock figures were not imported. Set its stock up on the Stock screen.", "Tea: its sizes have different costs; the cost of Hot was kept for the item."]);
   });
 });

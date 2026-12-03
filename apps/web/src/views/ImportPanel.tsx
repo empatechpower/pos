@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
-import { formatMoney, mapItemColumns, parseCsv, parseXlsx, pricesLookLikeCents, rowsToItems, type Catalog, type ImportItem, type ImportProblem, type ItemField } from "@pos/core";
+import { findPriceColumns, formatMoney, mapItemColumns, parseCsv, parseXlsx, pricesLookLikeCents, rowsToItems, type Catalog, type ImportItem, type ImportProblem, type ItemField } from "@pos/core";
 import { staffFetch } from "../auth";
 
 interface Preview { applied: boolean; counts: { new: number; change: number; same: number; problems: number }; items: Array<{ row: number; name: string; what: "new" | "change"; changes: string[] }>; problems: ImportProblem[] }
-const FIELD: Record<ItemField, string> = { name: "Name", variant: "Variation", category: "Category", price: "Price", barcode: "Barcode", sku: "SKU", cost: "Cost", stock: "In stock", low: "Low-stock level", unit: "Unit" };
+const FIELD: Record<ItemField, string> = { name: "Name", variant: "Size or variation", description: "Description", category: "Category", price: "Price", barcode: "Barcode", sku: "SKU", cost: "Cost", stock: "In stock", low: "Low-stock level", unit: "Unit" };
 
 /**
  * Bring a merchant's item list in from a spreadsheet (Excel or CSV), and keep what each item costs beside what it sells for.
@@ -19,7 +19,10 @@ export function ImportPanel({ catalog, outletId, onChanged }: { catalog: Catalog
   const [busy, setBusy] = useState(false);
 
   const cols = useMemo(() => (table ? mapItemColumns(table[0] ?? []) : {}), [table]);
-  const read = useMemo(() => (table ? rowsToItems(table, cols, { cents }) : { items: [] as ImportItem[], problems: [] as ImportProblem[] }), [table, cols, cents]);
+  // Price columns that name a price list ("Price [Take away]"), apart from the one read as the price.
+  const priceCols = useMemo(() => (table ? findPriceColumns(table[0] ?? []).filter((c) => c.col !== cols.price) : []), [table, cols]);
+  const read = useMemo(() => (table ? rowsToItems(table, cols, { cents, priceColumns: priceCols }) : { items: [] as ImportItem[], problems: [] as ImportProblem[], notes: [] as ImportProblem[] }), [table, cols, cents, priceCols]);
+  const sized = read.items.filter((i) => i.sizes);
 
   async function choose(f: File | undefined) {
     setPreview(null); setMsg(""); setTable(null);
@@ -44,13 +47,16 @@ export function ImportPanel({ catalog, outletId, onChanged }: { catalog: Catalog
     setPreview(j);
     if (apply) { setMsg(`Done: ${j.counts.new} item${j.counts.new === 1 ? "" : "s"} added, ${j.counts.change} changed.`); setTable(null); setFileName(""); onChanged?.(); }
   }
-  const problems = [...read.problems, ...(preview?.problems ?? [])].sort((a, b) => a.row - b.row);
-  const found = (Object.keys(cols) as ItemField[]).map((f) => `${FIELD[f]} = "${table?.[0]?.[cols[f]!] ?? ""}"`);
+  // Row 1 is the heading row: a problem there is about a whole column (a price list that does not exist), not about an item.
+  const columns = (preview?.problems ?? []).filter((x) => x.row === 1);
+  const problems = [...read.problems, ...(preview?.problems ?? []).filter((x) => x.row !== 1)].sort((a, b) => a.row - b.row);
+  const found = [...(Object.keys(cols) as ItemField[]).map((f) => `${FIELD[f]} = "${table?.[0]?.[cols[f]!] ?? ""}"`), ...priceCols.map((c) => `${c.label} price = "${table?.[0]?.[c.col] ?? ""}"`)];
+  const sizesOf = (row: number) => read.items.find((i) => i.row === row)?.sizes;
 
   return (
     <div style={{ marginTop: 24 }}>
       <h3>Import items from a spreadsheet</h3>
-      <p className="muted">For a long item list. Use an Excel file (.xlsx) or a CSV with a heading row. It needs a <b>Name</b> and a <b>Price</b> column, and may have Category, Barcode or SKU, Cost, In stock and Low stock. An export from Loyverse or Square works as it is. An item already here is recognised by its barcode, or else by its exact name, and is updated; nothing is ever deleted. You will see what will happen before anything changes.</p>
+      <p className="muted">For a long item list. Use an Excel file (.xlsx) or a CSV with a heading row. It needs a <b>Name</b> and a <b>Price</b> column, and may have Category, Barcode or SKU, Cost, In stock and Low stock. The name can be in any language, or two together (Thai Wanton Mee 泰式云吞面). For a menu it may also have a <b>Description</b>, a <b>Size</b> column, and a price for each of your price lists in a column named like <b>Price [Take away]</b>. Rows with the same name and different sizes become one item with those sizes. An export from Loyverse or Square works as it is. An item already here is recognised by its barcode, or else by its exact name, and is updated; nothing is ever deleted. You will see what will happen before anything changes.</p>
       <input type="file" accept=".xlsx,.xlsm,.csv,.txt,text/csv" aria-label="Spreadsheet of items" onChange={(e) => { void choose(e.target.files?.[0]); e.target.value = ""; }} />
       {table && (
         <>
@@ -63,6 +69,8 @@ export function ImportPanel({ catalog, outletId, onChanged }: { catalog: Catalog
               {read.items[0] && <span className="muted"> so {read.items[0].name} is {formatMoney(read.items[0].priceCents)}.</span>}
             </div>
           )}
+          {sized.length > 0 && <p className="muted">{sized.length} item{sized.length === 1 ? " has" : "s have"} sizes, for example <b>{sized[0]!.name}</b>: {sized[0]!.sizes!.map((z) => `${z.name} ${formatMoney(z.priceCents)}`).join(", ")}.</p>}
+          {read.notes.slice(0, 20).map((n, k) => <p key={k} className="muted" style={{ fontSize: 13 }}>Row {n.row}: {n.text}</p>)}
           {cols.stock !== undefined && <p className="muted">The "In stock" figures are counted into outlet <b>{outletId}</b>, as a stocktake.</p>}
           {!preview && <div className="row"><button className="primary sm" disabled={busy || read.items.length === 0} onClick={() => void send(false)}>{busy ? "Checking…" : `Check ${read.items.length} item${read.items.length === 1 ? "" : "s"}`}</button><button className="secondary sm" onClick={() => { setTable(null); setFileName(""); }}>Cancel</button></div>}
         </>
@@ -70,7 +78,7 @@ export function ImportPanel({ catalog, outletId, onChanged }: { catalog: Catalog
       {preview && !preview.applied && table && (
         <div className="editor">
           <p><b>{preview.counts.new}</b> new, <b>{preview.counts.change}</b> changed, {preview.counts.same} already as in the file{problems.length ? <>, <b style={{ color: "var(--danger, #b00020)" }}>{problems.length} row{problems.length === 1 ? "" : "s"} left out</b></> : ""}.</p>
-          {preview.items.slice(0, 60).map((i) => <div key={i.row} className="muted" style={{ fontSize: 13 }}>Row {i.row}: <b>{i.name}</b> {i.what === "new" ? "is new" : `changes (${i.changes.join("; ")})`}</div>)}
+          {preview.items.slice(0, 60).map((i) => <div key={i.row} className="muted" style={{ fontSize: 13 }}>Row {i.row}: <b>{i.name}</b> {i.what === "new" ? `is new${sizesOf(i.row) ? `, with ${sizesOf(i.row)!.length} sizes` : ""}` : `changes (${i.changes.join("; ")})`}</div>)}
           {preview.counts.new + preview.counts.change > 60 && <div className="muted" style={{ fontSize: 13 }}>and {preview.counts.new + preview.counts.change - Math.min(60, preview.items.length)} more.</div>}
           <div className="row" style={{ marginTop: 8 }}>
             <button className="primary sm" disabled={busy || preview.counts.new + preview.counts.change === 0} onClick={() => void send(true)}>{busy ? "Importing…" : `Import ${preview.counts.new + preview.counts.change} item${preview.counts.new + preview.counts.change === 1 ? "" : "s"}`}</button>
@@ -78,6 +86,7 @@ export function ImportPanel({ catalog, outletId, onChanged }: { catalog: Catalog
           </div>
         </div>
       )}
+      {table && columns.map((c, k) => <p key={k} className="error" style={{ fontSize: 13 }}>{c.text}</p>)}
       {table && problems.length > 0 && (
         <details open={problems.length <= 12}>
           <summary className="error">{problems.length} row{problems.length === 1 ? "" : "s"} cannot be imported. The others still can.</summary>

@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import type { Catalog, ImportItem, ImportProblem } from "@pos/core";
+import type { Catalog, ImportItem, ImportProblem, OptionGroup } from "@pos/core";
 import { audit, type Permission } from "./auth.js";
 import type { PgCatalogStore } from "./catalog.js";
 import type { Db } from "./db/pool.js";
@@ -14,14 +14,56 @@ import { onHandAt } from "./stock.js";
  * that cannot be taken, with why. Nothing is written until the merchant says so, and then every item goes in or none does. An item
  * already on the menu is recognised by its barcode, else by its exact name, so importing the same file twice changes nothing.
  * Nothing is ever deleted by an import.
+ *
+ * It is for any shop's menu, not only a grocery's: a row may carry a description (the name is one field that takes any language); rows that
+ * share a name and each give a size are one item with those sizes; and a price column that names a price list ("Price [Take
+ * away]") sets the price there. A size is the item's own variation (a required choose-one group): the item's price is its cheapest
+ * size and each size adds the difference, the same in every price list, because that is how the menu holds sizes.
  */
 export const IMPORT_MAX = 10_000;
 
-export interface PlannedItem extends ImportItem { id: string; what: "new" | "change" | "same"; changes: string[] }
+export interface PlannedItem extends ImportItem {
+  id: string; what: "new" | "change" | "same"; changes: string[];
+  /** The item's whole list of option groups after the import, when the row has sizes and they differ from what is there. */
+  options?: OptionGroup[];
+  /** Prices to set in other price lists, by the price list's id. */
+  bookPrices?: Record<string, number>;
+}
 export interface ImportPlan { items: PlannedItem[]; problems: ImportProblem[]; counts: { new: number; change: number; same: number; problems: number } }
 
 const slug = (name: string) => (name.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 26) || "item");
 const money = (c: number) => `S$${(c / 100).toFixed(2)}`;
+const plain = (t: string) => t.toLowerCase().replace(/[^a-z0-9]/g, "");
+type Existing = Catalog["products"][number];
+
+/**
+ * The item's option groups with these sizes in them, or why they cannot go in. Sizes already there keep their ids (orders and
+ * kitchen tickets know them by id) and anything else set on them; a size not in the file stays. Null = already as in the file.
+ */
+function withSizes(existing: Existing | undefined, r: ImportItem): { options: OptionGroup[] | null; text?: string } | { problem: string } {
+  const groups = existing?.options ?? [];
+  const variants = groups.filter((g) => g.variant);
+  const names = new Set(r.sizes!.map((z) => plain(z.name)));
+  let g = variants.find((v) => v.choices.some((c) => names.has(plain(c.name))));
+  if (!g && variants.length === 1 && !existing) g = variants[0];
+  if (!g && variants.length) return { problem: `${r.name}: it already has variations (${variants.map((v) => v.name).join(", ")}) and none of them has these sizes, so it is not clear where the sizes go. Change it on the Prices screen.` };
+  const used = new Set((g?.choices ?? []).map((c) => c.id));
+  const fresh = (name: string) => { const b = slug(name).slice(0, 20); let id = b; for (let n = 2; used.has(id); n++) id = `${b}-${n}`; used.add(id); return id; };
+  const choices = (g?.choices ?? []).map((c) => ({ ...c }));
+  let changed = !g;
+  const said: string[] = [];
+  for (const z of r.sizes!) {
+    const add = z.priceCents - r.priceCents;
+    const c = choices.find((x) => plain(x.name) === plain(z.name));
+    if (!c) { choices.push({ id: fresh(z.name), name: z.name, priceCents: add, ...(z.barcode ? { barcode: z.barcode } : {}), ...(!g && add === 0 && !choices.some((x) => x.default) ? { default: true } : {}) }); changed = true; said.push(`${z.name} ${money(z.priceCents)}`); continue; }
+    if (c.priceCents !== add || (z.barcode && c.barcode !== z.barcode)) { changed = true; said.push(`${z.name} ${money(z.priceCents)}`); }
+    c.priceCents = add;
+    if (z.barcode) c.barcode = z.barcode;
+  }
+  if (!changed) return { options: null };
+  const group: OptionGroup = g ? { ...g, choices } : { id: groups.some((x) => x.id === "size") ? `size-${randomBytes(2).toString("hex")}` : "size", name: "Size", kind: "single", required: true, variant: true, choices };
+  return { options: g ? groups.map((x) => (x === g ? group : x)) : [group, ...groups], text: `sizes: ${said.join(", ")}` };
+}
 
 /** What importing these rows would do to this menu. Pure: nothing is read or written. */
 export function planImport(rows: readonly ImportItem[], catalog: Pick<Catalog, "products" | "pricebooks" | "defaultPricebookId">, have: { costs: Record<string, number>; onHand: Map<string, number>; lowLevels: Map<string, number | null> }, newId: (name: string) => string = (n) => `${slug(n)}-${randomBytes(3).toString("hex")}`): ImportPlan {
@@ -31,26 +73,56 @@ export function planImport(rows: readonly ImportItem[], catalog: Pick<Catalog, "
   const byCode = new Map(catalog.products.filter((p) => p.barcode).map((p) => [p.barcode!, p]));
   const byName = new Map<string, (typeof catalog.products)[number] | null>();
   for (const p of catalog.products) { const k = p.name.trim().toLowerCase(); byName.set(k, byName.has(k) ? null : p); } // null = two items share the name
+  // Which item each size's barcode is on.
+  const bySizeCode = new Map(catalog.products.flatMap((p) => (p.options ?? []).filter((g) => g.variant).flatMap((g) => g.choices.filter((c) => c.barcode).map((c) => [c.barcode!, p] as const))));
+  // The other price lists, by the label a column may carry: the list's name or its id.
+  const books = new Map(catalog.pricebooks.flatMap((b) => [[plain(b.name), b], [plain(b.id), b]] as const));
+  const noBook = new Set<string>();
   const seenCode = new Map<string, number>(); const seenName = new Map<string, number>(); const seenId = new Map<string, number>();
-  for (const r of rows.slice(0, IMPORT_MAX)) {
+  for (const row of rows.slice(0, IMPORT_MAX)) {
+    let r = row;
     const bad = (text: string) => void problems.push({ row: r.row, text });
     const key = r.name.trim().toLowerCase();
-    if (r.barcode && seenCode.has(r.barcode)) { bad(`${r.name}: the barcode ${r.barcode} is also on row ${seenCode.get(r.barcode)}. One barcode belongs to one item.`); continue; }
+    const codes = [...(r.barcode ? [r.barcode] : []), ...(r.sizes ?? []).flatMap((z) => (z.barcode ? [z.barcode] : []))];
+    const twice = codes.find((c, n) => seenCode.has(c) || codes.indexOf(c) !== n);
+    if (twice) { bad(`${r.name}: the barcode ${twice} is also on ${seenCode.has(twice) ? `row ${seenCode.get(twice)}` : "another of its sizes"}. One barcode belongs to one item.`); continue; }
     if (!r.barcode && seenName.has(key)) { bad(`${r.name}: this name is also on row ${seenName.get(key)}, and neither has a barcode to tell them apart.`); continue; }
     let existing = r.barcode ? byCode.get(r.barcode) : undefined;
-    if (!existing) {
+    if (r.sizes) {
+      // Sizes: the item is found by its name only. A barcode that belongs to some other item stops the row, never takes that item over.
+      const n = byName.get(key);
+      if (n === null) { bad(`${r.name}: two items on the menu already have this name, so it is not clear which one this row is.`); continue; }
+      existing = n ?? undefined;
+      const clash = codes.map((c) => [c, byCode.get(c) ?? bySizeCode.get(c)] as const).find(([, p]) => p && p.id !== existing?.id);
+      if (clash) { bad(`${r.name}: the barcode ${clash[0]} is already on ${clash[1]!.name}.`); continue; }
+    } else if (!existing) {
       const n = byName.get(key);
       if (n === null) { bad(`${r.name}: two items on the menu already have this name, so it is not clear which one this row is. Give it a barcode.`); continue; }
       // A row with a barcode never takes over an item that already carries a different barcode.
       if (n && !(r.barcode && n.barcode && n.barcode !== r.barcode)) existing = n;
     }
     if (existing && seenId.has(existing.id)) { bad(`${r.name}: this is the same item as row ${seenId.get(existing.id)}.`); continue; }
-    if (r.barcode) seenCode.set(r.barcode, r.row);
+    for (const c of codes) seenCode.set(c, r.row);
     seenName.set(key, r.row);
     const id = existing?.id ?? newId(r.name);
     seenId.set(id, r.row);
+    // No category in the file: an item already here stays in its category, a new one goes under Other.
+    if (!r.category) r = { ...r, category: existing?.category ?? "Other" };
     const changes: string[] = [];
+    const extra: Pick<PlannedItem, "options" | "bookPrices"> = {};
+    if (r.sizes) {
+      const z = withSizes(existing, r);
+      if ("problem" in z) { bad(z.problem); continue; }
+      if (z.options) { extra.options = z.options; if (existing) changes.push(z.text!); }
+    }
+    for (const [label, cents] of Object.entries(r.prices ?? {})) {
+      const b = books.get(plain(label));
+      if (!b) { noBook.add(label); continue; }
+      if (b.id === catalog.defaultPricebookId) continue; // the Price column is the main list's price
+      if (b.prices[existing?.id ?? ""] !== cents) { (extra.bookPrices ??= {})[b.id] = cents; if (existing) changes.push(`${b.name} price: ${b.prices[existing.id] === undefined ? "none" : money(b.prices[existing.id]!)} to ${money(cents)}`); }
+    }
     if (existing) {
+      if (r.description !== undefined && (existing.description ?? "") !== r.description) changes.push(`description: ${existing.description ? "changed" : "added"}`);
       if (existing.name !== r.name) changes.push(`name: ${existing.name} to ${r.name}`);
       if (existing.category !== r.category) changes.push(`category: ${existing.category} to ${r.category}`);
       if (prices[id] !== r.priceCents) changes.push(`price: ${prices[id] === undefined ? "none" : money(prices[id]!)} to ${money(r.priceCents)}`);
@@ -61,8 +133,10 @@ export function planImport(rows: readonly ImportItem[], catalog: Pick<Catalog, "
       // An item whose stock is a recipe's ingredients is not turned into a counted item by a spreadsheet.
       if ((r.stockQty !== undefined || r.lowLevel !== undefined) && existing.stock && !(existing.stock.basis === "finished" && existing.stock.itemId === id)) { bad(`${r.name}: its stock is already set up another way (a recipe, or another stock item), so the stock figures on this row cannot be used. Leave them blank.`); continue; }
     }
-    items.push({ ...r, id, what: !existing ? "new" : changes.length ? "change" : "same", changes });
+    items.push({ ...r, id, ...extra, what: !existing ? "new" : changes.length ? "change" : "same", changes });
   }
+  const lists = catalog.pricebooks.map((b) => b.name).join(", ");
+  for (const label of noBook) problems.push({ row: 1, text: `The column of ${label} prices matches none of your price lists (${lists}), so those prices are not imported. Name the column "Price [the price list's name]".` });
   if (rows.length > IMPORT_MAX) problems.push({ row: IMPORT_MAX + 2, text: `Only the first ${IMPORT_MAX} rows are read. Import the rest as a second file.` });
   const n = (w: string) => items.filter((i) => i.what === w).length;
   return { items, problems, counts: { new: n("new"), change: n("change"), same: n("same"), problems: problems.length } };
@@ -94,7 +168,29 @@ export function registerImport(app: FastifyInstance, d: ImportDeps) {
       const price = int(x?.priceCents, 0, 10_000_000), cost = int(x?.costCents, 0, 10_000_000), stock = int(x?.stockQty, 0, 100_000_000), low = int(x?.lowLevel, 0, 100_000_000);
       const barcode = x?.barcode === undefined || x.barcode === null || x.barcode === "" ? undefined : String(x.barcode);
       if (!name || price === undefined || [price, cost, stock, low].some((v) => Number.isNaN(v)) || (barcode !== undefined && !/^[A-Za-z0-9._-]{3,40}$/.test(barcode))) return null;
-      out.push({ row: Number(x.row) || out.length + 2, name, category: String(x.category ?? "").replace(/\s+/g, " ").trim().slice(0, 60) || "Other", priceCents: price, ...(barcode ? { barcode } : {}), ...(cost !== undefined ? { costCents: cost } : {}), ...(stock !== undefined ? { stockQty: stock } : {}), ...(low !== undefined ? { lowLevel: low } : {}), ...(x.unit ? { unit: String(x.unit).slice(0, 12) } : {}) });
+      const text = (v: unknown, max: number) => (typeof v === "string" && v.trim() ? v.replace(/\s+/g, " ").trim().slice(0, max) : undefined);
+      const description = text(x.description, 300);
+      // Prices in other price lists: label to whole cents.
+      let prices: Record<string, number> | undefined;
+      if (x.prices !== undefined && x.prices !== null) {
+        if (typeof x.prices !== "object" || Array.isArray(x.prices) || Object.keys(x.prices).length > 20) return null;
+        for (const [k, v] of Object.entries(x.prices as Record<string, unknown>)) { if (!k.trim() || k.length > 60 || Number.isNaN(int(v, 0, 10_000_000)) || v === null) return null; (prices ??= {})[k.trim()] = v as number; }
+      }
+      let sizes: ImportItem["sizes"];
+      if (x.sizes !== undefined && x.sizes !== null) {
+        if (!Array.isArray(x.sizes) || x.sizes.length < 2 || x.sizes.length > 30) return null;
+        sizes = [];
+        for (const z of x.sizes as Array<Record<string, unknown>>) {
+          const zn = text(z?.name, 40), zp = int(z?.priceCents, 0, 10_000_000);
+          const zb = z?.barcode === undefined || z.barcode === null || z.barcode === "" ? undefined : String(z.barcode);
+          if (!zn || zp === undefined || Number.isNaN(zp) || (zb !== undefined && !/^[A-Za-z0-9._-]{3,40}$/.test(zb))) return null;
+          sizes.push({ name: zn, priceCents: zp, ...(zb ? { barcode: zb } : {}) });
+        }
+        if (new Set(sizes.map((z) => z.name.toLowerCase())).size !== sizes.length) return null;
+      }
+      // An item with sizes costs what its cheapest size costs; stock is not counted per size, so it carries no stock figures.
+      const sized = sizes ? { sizes, priceCents: Math.min(...sizes.map((z) => z.priceCents)) } : {};
+      out.push({ row: Number(x.row) || out.length + 2, name, category: String(x.category ?? "").replace(/\s+/g, " ").trim().slice(0, 60), priceCents: price, ...(barcode && !sizes ? { barcode } : {}), ...(cost !== undefined ? { costCents: cost } : {}), ...(stock !== undefined && !sizes ? { stockQty: stock } : {}), ...(low !== undefined && !sizes ? { lowLevel: low } : {}), ...(x.unit ? { unit: String(x.unit).slice(0, 12) } : {}), ...(description ? { description } : {}), ...(prices ? { prices } : {}), ...sized });
     }
     return out;
   };
@@ -124,7 +220,7 @@ export function registerImport(app: FastifyInstance, d: ImportDeps) {
          ON CONFLICT (merchant_id, id) DO UPDATE SET name=EXCLUDED.name, low_level = COALESCE(EXCLUDED.low_level, inventory_items.low_level)`,
         [merchantId, i.id, i.name, i.unit ?? "pcs", i.lowLevel ?? null]);
     }
-    const r = await d.catalogAdmin.importProducts(todo.map((i) => ({ id: i.id, name: i.name, category: i.category, priceCents: i.priceCents, barcode: i.barcode, tracked: tracked.includes(i) })));
+    const r = await d.catalogAdmin.importProducts(todo.map((i) => ({ id: i.id, name: i.name, category: i.category, priceCents: i.priceCents, barcode: i.barcode, tracked: tracked.includes(i), description: i.description, options: i.options, bookPrices: i.bookPrices })));
     if (!r.ok) return reply.code(409).send({ error: "not_imported", problems: r.problems.slice(0, 20) });
     for (const i of todo) if (i.costCents !== undefined) await db.query("INSERT INTO product_costs (merchant_id, product_id, cost_cents) VALUES ($1,$2,$3) ON CONFLICT (merchant_id, product_id) DO UPDATE SET cost_cents=EXCLUDED.cost_cents, updated_at=now()", [merchantId, i.id, i.costCents]);
     // The stock figure in the file is a count: recorded as a movement of the difference, like any stocktake.

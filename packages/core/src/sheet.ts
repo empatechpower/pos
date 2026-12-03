@@ -117,11 +117,16 @@ export async function parseXlsx(bytes: Uint8Array, maxRows = 20_000): Promise<st
 
 // ---- 2. the table as items ----------------------------------------------------------------------
 
-export type ItemField = "name" | "variant" | "category" | "price" | "barcode" | "sku" | "cost" | "stock" | "low" | "unit";
+export type ItemField = "name" | "variant" | "description" | "category" | "price" | "barcode" | "sku" | "cost" | "stock" | "low" | "unit";
+/**
+ * An item has ONE name, and it takes any language (TengSern, 3 Dec 2026): "Thai Wanton Mee 泰式云吞面" is one name. There is no
+ * second-name column; a column such as "Chinese name" is not read.
+ */
 /** What each kind of column is called in the exports merchants have. Compared with spaces, case and punctuation taken out. */
 const HEADINGS: Record<ItemField, RegExp> = {
-  name: /^(name|itemname|item|productname|product|description|title)$/,
+  name: /^(name|itemname|item|productname|product|title|englishname|nameenglish|nameen)$/,
   variant: /^(variationname|variantname|variant|variation|option1value|size)$/,
+  description: /^(description|desc|details|itemdescription|productdescription|blurb|notes)$/,
   category: /^(category|categories|categoryname|department|group|reportingcategory)$/,
   price: /^(price|variationprice|sellingprice|retailprice|defaultprice|unitprice|saleprice|price.*)$/,
   barcode: /^(barcode|ean|upc|gtin|barcodenumber)$/,
@@ -131,7 +136,7 @@ const HEADINGS: Record<ItemField, RegExp> = {
   low: /^(lowstock|lowstockalert|reorderlevel|reorderpoint|minstock|minimumstock|lowstock.*)$/,
   unit: /^(unit|uom|unitofmeasure)$/,
 };
-const ORDER: ItemField[] = ["name", "variant", "category", "low", "stock", "cost", "price", "barcode", "sku", "unit"];
+const ORDER: ItemField[] = ["name", "variant", "description", "category", "low", "stock", "cost", "price", "barcode", "sku", "unit"];
 
 /** Which column holds what, from the heading row. A heading that could be two things goes to the more specific one. Unknown columns are left out. */
 export function mapItemColumns(header: readonly string[]): Partial<Record<ItemField, number>> {
@@ -149,11 +154,30 @@ export function mapItemColumns(header: readonly string[]): Partial<Record<ItemFi
   return out;
 }
 
+/**
+ * Price columns that name whose price they are: "Price [Take away]", "Price - Grab", "Price (Dine in)", "Take away price". Each is
+ * a price list (pricebook) of the shop when its label matches one; the server decides that, since it knows the price lists.
+ */
+export function findPriceColumns(header: readonly string[]): Array<{ col: number; label: string }> {
+  const out: Array<{ col: number; label: string }> = [];
+  header.forEach((h, col) => {
+    const t = String(h ?? "").trim();
+    const m = /^price\s*[\[(:\-–]\s*(.+?)\s*[\])]?$/i.exec(t) ?? /^(.+?)\s+price$/i.exec(t);
+    const label = m?.[1]?.trim();
+    if (label && !/^(variation|selling|retail|default|unit|sale|cost|purchase|buying|member)$/i.test(label)) out.push({ col, label });
+  });
+  return out;
+}
+
+/** One size of an item (Half Pint, Full Pint): its own price, and its own barcode when it has one. */
+export interface ImportSize { name: string; priceCents: number; barcode?: string }
 export interface ImportItem {
   /** The row in the file, counting the heading as row 1, for telling the merchant where a problem is. */
   row: number;
   name: string;
+  /** Blank when the file gives none: a new item then goes under "Other", and an item already on the menu stays where it is. */
   category: string;
+  /** The price in the main price list. For an item with sizes, the lowest of them. */
   priceCents: number;
   barcode?: string;
   costCents?: number;
@@ -162,6 +186,11 @@ export interface ImportItem {
   /** Warn when stock is at or below this. */
   lowLevel?: number;
   unit?: string;
+  description?: string;
+  /** Prices in other price lists, by the label on the column ("Take away"). */
+  prices?: Record<string, number>;
+  /** Rows that share a name and each give a variation are one item with these sizes. */
+  sizes?: ImportSize[];
 }
 export interface ImportProblem { row: number; text: string }
 
@@ -183,40 +212,96 @@ export function pricesLookLikeCents(table: readonly (readonly string[])[], price
   return nums.length > 0 && nums.filter((n) => n >= 100).length / nums.length > 0.8;
 }
 
+const PLAIN_VARIANT = /^(default|regular|standard|normal|none|n\/a|-)?$/i;
+
 /**
- * Each row as an item, or a problem said in plain words. `cents`: the price and cost columns are already in cents. A row with a
- * variation ("Half Pint") becomes its own item, named "Asahi Beer (Half Pint)": this import makes plain items, not items with sizes.
+ * Each row as an item, or a problem said in plain words. `cents`: the price and cost columns are already in cents.
+ *
+ * Sizes: rows that share a name and each give a different variation ("Asahi Beer" with "Half Pint" and "Full Pint") are ONE item
+ * with those sizes. A lone row with a variation is a plain item named "Name (Variation)". `notes` are things the merchant should
+ * know about a row that is still imported.
  */
-export function rowsToItems(table: readonly (readonly string[])[], cols: Partial<Record<ItemField, number>>, o: { cents: boolean }): { items: ImportItem[]; problems: ImportProblem[] } {
-  const items: ImportItem[] = [];
+export function rowsToItems(table: readonly (readonly string[])[], cols: Partial<Record<ItemField, number>>, o: { cents: boolean; priceColumns?: ReadonlyArray<{ col: number; label: string }> }): { items: ImportItem[]; problems: ImportProblem[]; notes: ImportProblem[] } {
   const problems: ImportProblem[] = [];
-  if (cols.name === undefined) return { items, problems: [{ row: 1, text: "No column for the item's name was found. Name the column \"Name\"." }] };
-  if (cols.price === undefined) return { items, problems: [{ row: 1, text: "No column for the price was found. Name the column \"Price\"." }] };
+  const notes: ImportProblem[] = [];
+  if (cols.name === undefined) return { items: [], notes, problems: [{ row: 1, text: "No column for the item's name was found. Name the column \"Name\"." }] };
+  if (cols.price === undefined) return { items: [], notes, problems: [{ row: 1, text: "No column for the price was found. Name the column \"Price\"." }] };
   const money = (v: string | undefined) => { const n = num(v); return n === null ? null : Math.round(o.cents ? n : n * 100); };
   const get = (r: readonly string[], f: ItemField) => (cols[f] === undefined ? "" : String(r[cols[f]!] ?? "").trim());
+  // The other price lists' columns: every labelled price column except the one already taken as the price.
+  const extra = (o.priceColumns ?? []).filter((c) => c.col !== cols.price);
+  interface Raw extends ImportItem { variant: string }
+  const raws: Raw[] = [];
   for (let i = 1; i < table.length; i++) {
     const r = table[i]!;
     const row = i + 1;
     const bad = (text: string) => void problems.push({ row, text });
-    const base = get(r, "name");
+    const base = get(r, "name").replace(/\s+/g, " ");
     if (!base) { if (r.some((c) => String(c ?? "").trim() !== "")) bad("No name."); continue; }
-    const variant = get(r, "variant");
-    const name = (variant && !/^(default|regular|standard|none|-)$/i.test(variant) ? `${base} (${variant})` : base).replace(/\s+/g, " ").slice(0, 80);
+    const variant = get(r, "variant").replace(/\s+/g, " ");
+    const label = variant && !PLAIN_VARIANT.test(variant) ? `${base} (${variant})` : base;
     const priceCents = money(get(r, "price"));
-    if (priceCents === null) { bad(`${name}: the price "${get(r, "price")}" is not a number.`); continue; }
-    if (priceCents < 0 || priceCents > 10_000_000) { bad(`${name}: the price is out of range.`); continue; }
-    const item: ImportItem = { row, name, category: get(r, "category").replace(/\s+/g, " ").slice(0, 60) || "Other", priceCents };
+    if (priceCents === null) { bad(`${label}: the price "${get(r, "price")}" is not a number.`); continue; }
+    if (priceCents < 0 || priceCents > 10_000_000) { bad(`${label}: the price is out of range.`); continue; }
+    const item: Raw = { row, name: base.slice(0, 80), variant: PLAIN_VARIANT.test(variant) ? "" : variant.slice(0, 40), category: get(r, "category").replace(/\s+/g, " ").slice(0, 60), priceCents };
     // A barcode column wins; a SKU is used as the code to scan when there is no barcode.
     const code = (get(r, "barcode") || get(r, "sku")).replace(/\s+/g, "");
     if (code && code !== "0") {
-      if (!/^[A-Za-z0-9._-]{3,40}$/.test(code)) { bad(`${name}: the barcode "${code}" must be 3 to 40 letters, digits, dots or dashes.`); continue; }
+      if (!/^[A-Za-z0-9._-]{3,40}$/.test(code)) { bad(`${label}: the barcode "${code}" must be 3 to 40 letters, digits, dots or dashes.`); continue; }
       item.barcode = code;
     }
-    if (get(r, "cost") !== "") { const c = money(get(r, "cost")); if (c === null || c < 0 || c > 10_000_000) { bad(`${name}: the cost "${get(r, "cost")}" is not a number.`); continue; } item.costCents = c; }
-    if (get(r, "stock") !== "") { const q = num(get(r, "stock")); if (q === null || !Number.isInteger(q) || q < 0 || q > 100_000_000) { bad(`${name}: the stock "${get(r, "stock")}" must be a whole number of zero or more.`); continue; } item.stockQty = q; }
-    if (get(r, "low") !== "") { const q = num(get(r, "low")); if (q === null || !Number.isInteger(q) || q < 0 || q > 100_000_000) { bad(`${name}: the low-stock level "${get(r, "low")}" must be a whole number.`); continue; } item.lowLevel = q; }
+    if (get(r, "cost") !== "") { const c = money(get(r, "cost")); if (c === null || c < 0 || c > 10_000_000) { bad(`${label}: the cost "${get(r, "cost")}" is not a number.`); continue; } item.costCents = c; }
+    if (get(r, "stock") !== "") { const q = num(get(r, "stock")); if (q === null || !Number.isInteger(q) || q < 0 || q > 100_000_000) { bad(`${label}: the stock "${get(r, "stock")}" must be a whole number of zero or more.`); continue; } item.stockQty = q; }
+    if (get(r, "low") !== "") { const q = num(get(r, "low")); if (q === null || !Number.isInteger(q) || q < 0 || q > 100_000_000) { bad(`${label}: the low-stock level "${get(r, "low")}" must be a whole number.`); continue; } item.lowLevel = q; }
     if (get(r, "unit")) item.unit = get(r, "unit").slice(0, 12);
+    if (get(r, "description")) item.description = get(r, "description").replace(/\s+/g, " ").slice(0, 300);
+    let wrong = false;
+    for (const c of extra) {
+      const v = String(r[c.col] ?? "").trim();
+      if (v === "") continue;
+      const cents = money(v);
+      if (cents === null || cents < 0 || cents > 10_000_000) { bad(`${label}: the ${c.label} price "${v}" is not a number.`); wrong = true; break; }
+      (item.prices ??= {})[c.label] = cents;
+    }
+    if (!wrong) raws.push(item);
+  }
+  // Rows that share a name: sizes of one item when every one of them names a different variation.
+  const groups = new Map<string, Raw[]>();
+  for (const r of raws) { const k = r.name.toLowerCase(); groups.set(k, [...(groups.get(k) ?? []), r]); }
+  const items: ImportItem[] = [];
+  const done = new Set<Raw>();
+  for (const r of raws) {
+    if (done.has(r)) continue;
+    const g = groups.get(r.name.toLowerCase())!;
+    const sized = g.length > 1 && g.every((x) => x.variant) && new Set(g.map((x) => x.variant.toLowerCase())).size === g.length && g.length <= 30;
+    if (!sized) {
+      const { variant, ...plain } = r;
+      items.push(variant ? { ...plain, name: `${r.name} (${variant})`.slice(0, 80) } : plain);
+      done.add(r);
+      continue;
+    }
+    for (const x of g) done.add(x);
+    const first = g[0]!;
+    const { variant: _v, barcode: _b, prices: _p, stockQty, lowLevel, unit: _u, ...head } = first;
+    const item: ImportItem = {
+      ...head,
+      priceCents: Math.min(...g.map((x) => x.priceCents)),
+      ...(g.find((x) => x.description) ? { description: g.find((x) => x.description)!.description } : {}),
+      sizes: g.map((x) => ({ name: x.variant, priceCents: x.priceCents, ...(x.barcode ? { barcode: x.barcode } : {}) })),
+    };
+    // Another price list holds one price for the item, and a size adds the same amount everywhere. So the item's price there is
+    // what its cheapest size costs there; a size whose step up is different in that list cannot be kept, and the merchant is told.
+    for (const label of new Set(g.flatMap((x) => Object.keys(x.prices ?? {})))) {
+      const bases = g.filter((x) => x.prices?.[label] !== undefined).map((x) => x.prices![label]! - (x.priceCents - item.priceCents));
+      const base = bases[0]!;
+      if (base < 0) { notes.push({ row: first.row, text: `${first.name}: its ${label} prices do not fit its sizes, so they were not imported.` }); continue; }
+      (item.prices ??= {})[label] = base;
+      if (bases.some((b) => b !== base)) notes.push({ row: first.row, text: `${first.name}: in ${label}, the sizes are not the same amount apart as in the main price list. A size adds the same amount in every price list, so ${label} follows the main list's steps from ${(base / 100).toFixed(2)}.` });
+    }
+    // Stock is counted per item here, not per size, so a sheet's stock figures for sizes cannot be used.
+    if (g.some((x) => x.stockQty !== undefined || x.lowLevel !== undefined) || stockQty !== undefined || lowLevel !== undefined) notes.push({ row: first.row, text: `${first.name}: it has sizes, so its stock figures were not imported. Set its stock up on the Stock screen.` });
+    if (new Set(g.map((x) => x.costCents)).size > 1) notes.push({ row: first.row, text: `${first.name}: its sizes have different costs; the cost of ${first.variant} was kept for the item.` });
     items.push(item);
   }
-  return { items, problems };
+  return { items, problems, notes };
 }
