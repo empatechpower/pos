@@ -18,6 +18,11 @@ export interface OptionChoice {
   productId?: string;
   /** An instruction about the item's standard ingredients (14 Nov handout 1.3): No = leave it out, Side = serve it separately, Only = only this one, Lite = less of it. Preparation only: it never changes stock unless mapped in setup. */
   prefix?: OptionPrefix;
+  /**
+   * "How many" groups: the most of this one choice, when it is fewer than the group's own (Add Noodle once, Add Char Siew twice, in a
+   * group where each may otherwise be taken twice). Absent = the group's.
+   */
+  maxEach?: number;
   /** In a variant group (a size): how many parts an item of this size is cut into, when it differs from the split group's own number (a small cake in 4, a large one in 8). */
   splitParts?: number;
 }
@@ -90,6 +95,8 @@ export interface ChosenOption {
 export type OptionError = "unknown_option" | "option_sold_out" | "missing_required" | "too_many_options" | "too_few_options" | "bad_option_quantity" | "bad_split";
 
 export const MAX_EACH_DEFAULT = 5;
+/** The most of one choice in a "how many" group: its own limit, else the group's, else 5. */
+export const eachLimit = (g: Pick<OptionGroup, "maxEach">, c?: Pick<OptionChoice, "maxEach">): number => c?.maxEach ?? g.maxEach ?? MAX_EACH_DEFAULT;
 export const QTY_MAX_DEFAULT = 10;
 
 export type Resolved = { ok: true; options: ChosenOption[]; extraCents: Cents; key: string } | { ok: false; error: OptionError; groupId?: string };
@@ -188,9 +195,9 @@ export function resolveOptions(groups: readonly OptionGroup[] | undefined, input
       const max = g.max ?? (g.kind === "multi" ? g.choices.length : QTY_MAX_DEFAULT);
       if (total > max) return { ok: false, error: "too_many_options", groupId: g.id };
       if (total < (g.min ?? 0)) return { ok: false, error: "too_few_options", groupId: g.id };
-      for (const q of picked?.values() ?? []) {
+      for (const [cid, q] of picked ?? []) {
         if (g.kind === "multi" && q > 1) return { ok: false, error: "bad_option_quantity", groupId: g.id };
-        if (g.kind === "qty" && q > (g.maxEach ?? MAX_EACH_DEFAULT)) return { ok: false, error: "bad_option_quantity", groupId: g.id };
+        if (g.kind === "qty" && q > eachLimit(g, g.choices.find((c) => c.id === cid))) return { ok: false, error: "bad_option_quantity", groupId: g.id };
       }
     }
     // What each split choice is charged: its share of the price, the group's shares rounded together (unless the shop charges the full price).

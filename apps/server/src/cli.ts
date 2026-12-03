@@ -21,6 +21,7 @@
  * Every other command works on the server's first merchant unless MERCHANT=<id> is set, e.g.
  *   DATABASE_URL=... MERCHANT=soi19 npx tsx src/cli.ts create-staff OWN "Owner Name" owner <pin>
  *   DATABASE_URL=... MERCHANT=soi19 npx tsx src/cli.ts enrollment-code
+ *   DATABASE_URL=... MERCHANT=soi19 npx tsx src/cli.ts import-rewardly MBER=<rewardly outlet id> METRO=<id> [--apply]
  */
 import { PRESETS } from "@pos/core";
 import { createStaff, setStaffPhone, type Role } from "./auth.js";
@@ -143,6 +144,33 @@ if (cmd === "add-merchant") {
 } else if (cmd === "remove-sample-bowl") {
   const { removeSampleBowl } = await import("./sampleBowl.js");
   console.log((await removeSampleBowl(db, config.businessId)) ? "removed the sample bowl" : "there was no sample bowl");
+} else if (cmd === "import-rewardly") {
+  // import-rewardly MBER=<rewardly outlet id> [METRO=<id> ...] [--apply]: the merchant's menu from its Rewardly ordering page (rewardly.ts).
+  const { applyRewardlyPlan, fetchRewardlyMenu, planFromRewardly, REWARDLY_IMAGE } = await import("./rewardly.js");
+  const { PgCatalogStore } = await import("./catalog.js");
+  // Each outlet as CODE=<rewardly outlet id>, or CODE=<id>:<name> to name an outlet that is made by this.
+  const pairs = process.argv.slice(3).filter((a, i, all) => a.includes("=") && all[i - 1] !== "--only").map((a) => { const [k, v = ""] = a.split("="); const [id, ...name] = v.split(":"); return { outlet: k!.trim().toUpperCase(), id: id!.trim(), name: name.join(":").trim() || k!.trim().toUpperCase() }; });
+  if (!pairs.length) { console.error("usage: MERCHANT=<id> npx tsx src/cli.ts import-rewardly <OUTLET>=<rewardly outlet id>[:<name>] [<OUTLET>=<id>[:<name>] ...] [--same-menu] [--only <Category>=<OUTLET>,...] [--apply]"); await db.end(); process.exit(1); }
+  const store = new PgCatalogStore(db, config.businessId);
+  const menus = [];
+  for (const p of pairs) menus.push({ outlet: p.outlet, menu: await fetchRewardlyMenu(p.id) });
+  // --same-menu: every outlet sells everything; --only <Category>=<OUTLET>[,<OUTLET>]: that category at those outlets only.
+  const onlyAt: Record<string, string[]> = {};
+  process.argv.forEach((a, i) => { if (a === "--only" && process.argv[i + 1]?.includes("=")) { const [c, outs = ""] = process.argv[i + 1]!.split("="); onlyAt[c!.trim()] = outs.split(",").map((x) => x.trim().toUpperCase()).filter(Boolean); } });
+  const plan = planFromRewardly(menus, await store.load(), { sameMenu: process.argv.includes("--same-menu"), onlyAt });
+  const by = new Map<string, number>(); for (const p of plan.products) by.set(p.category, (by.get(p.category) ?? 0) + 1);
+  console.log(`${config.name}: ${plan.products.length} items from Rewardly`);
+  for (const [c, n] of by) console.log(`  ${c}: ${n}`);
+  for (const p of pairs) { const not = plan.products.filter((x) => !x.outlets.includes(p.outlet)); console.log(`  ${p.outlet} sells ${plan.products.length - not.length}; switched off there: ${not.map((x) => x.name).join(", ") || "none"}`); }
+  console.log(`  takeaway price differs on ${plan.products.filter((p) => p.takeCents !== undefined && p.takeCents !== p.dineCents).length} items; not sold for takeaway: ${plan.products.filter((p) => p.takeCents === undefined).map((p) => p.name).join(", ") || "none"}`);
+  console.log(`  items with options: ${plan.products.filter((p) => p.options.length).length}; with a photo: ${plan.products.filter((p) => p.imageId).length}`);
+  for (const n of plan.notes) console.log(`  note: ${n}`);
+  if (!process.argv.includes("--apply")) console.log("Nothing was changed. Run again with --apply to load it.");
+  else {
+    const getImage = async (id: string) => { const r = await fetch(REWARDLY_IMAGE(id)); return r.ok ? Buffer.from(await r.arrayBuffer()) : null; };
+    const said = await applyRewardlyPlan(db, config.businessId, store, plan, { outletNames: Object.fromEntries(pairs.map((p) => [p.outlet, p.name])), getImage });
+    console.log(`Done: ${said.join("; ")}.`);
+  }
 } else if (cmd === "revoke-enrollment-codes" && code) {
   console.log(`ended ${await revokeEnrollmentCodes(db, config.businessId, code)} open code(s) for outlet ${code}`);
 } else usage();

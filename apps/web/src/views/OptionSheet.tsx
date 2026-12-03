@@ -65,7 +65,7 @@ export function OptionSheet({ name, description, photoUrl, baseCents, groups, in
     setSel((cur) => (countOf(cur, g.id, choiceId) ? cur.filter((s) => !(s.groupId === g.id && s.choiceId === choiceId)) : [...cur, { groupId: g.id, choiceId }]));
   const step = (g: OptionGroup, choiceId: string, d: number) =>
     setSel((cur) => {
-      const n = Math.max(0, Math.min(g.maxEach ?? MAX_EACH, countOf(cur, g.id, choiceId) + d));
+      const n = Math.max(0, Math.min(g.choices.find((c) => c.id === choiceId)?.maxEach ?? g.maxEach ?? MAX_EACH, countOf(cur, g.id, choiceId) + d));
       const at = cur.findIndex((s) => s.groupId === g.id && s.choiceId === choiceId);
       const rest = cur.filter((s) => !(s.groupId === g.id && s.choiceId === choiceId));
       if (!n) return rest;
@@ -137,7 +137,7 @@ export function OptionSheet({ name, description, photoUrl, baseCents, groups, in
                       <span className="opt-step">
                         <button disabled={!countOf(sel, g.id, c.id)} onClick={() => step(g, c.id, -1)} aria-label={`Fewer ${c.name}`}>−</button>
                         <b>{countOf(sel, g.id, c.id)}</b>
-                        <button disabled={c.soldOut || full || countOf(sel, g.id, c.id) >= (g.maxEach ?? MAX_EACH)} onClick={() => step(g, c.id, 1)} aria-label={`More ${c.name}`}>+</button>
+                        <button disabled={c.soldOut || full || countOf(sel, g.id, c.id) >= (c.maxEach ?? g.maxEach ?? MAX_EACH)} onClick={() => step(g, c.id, 1)} aria-label={`More ${c.name}`}>+</button>
                       </span>
                     </div>
                   ))

@@ -36,7 +36,7 @@ export function TillOptions({ name, description, baseCents, groups, initial, onA
   const toggle = (g: OptionGroup, choiceId: string) => setSel((cur) => (countOf(cur, g.id, choiceId) ? cur.filter((s) => !(s.groupId === g.id && s.choiceId === choiceId)) : [...cur, { groupId: g.id, choiceId }]));
   const step = (g: OptionGroup, choiceId: string, d: number) =>
     setSel((cur) => {
-      const n = Math.max(0, Math.min(g.maxEach ?? MAX_EACH, countOf(cur, g.id, choiceId) + d));
+      const n = Math.max(0, Math.min(g.choices.find((c) => c.id === choiceId)?.maxEach ?? g.maxEach ?? MAX_EACH, countOf(cur, g.id, choiceId) + d));
       const at = cur.findIndex((s) => s.groupId === g.id && s.choiceId === choiceId);
       const rest = cur.filter((s) => !(s.groupId === g.id && s.choiceId === choiceId));
       if (!n) return rest;
@@ -104,7 +104,7 @@ export function TillOptions({ name, description, baseCents, groups, initial, onA
                 const mine = sel.find((x) => x.groupId === g.id && x.choiceId === c.id);
                 const where = !got && mine?.parts && splitN ? ` · ${partsLabel(mine.parts, splitN)}` : "";
                 const price = on && got ? (got.qty - (got.freeQty ?? 0)) * got.priceCents : !on && free > 0 && n < free ? 0 : c.priceCents;
-                const full = g.kind === "qty" ? n >= maxOf(g) || count >= (g.maxEach ?? MAX_EACH) : !on && maxOf(g) > 1 && n >= maxOf(g);
+                const full = g.kind === "qty" ? n >= maxOf(g) || count >= (c.maxEach ?? g.maxEach ?? MAX_EACH) : !on && maxOf(g) > 1 && n >= maxOf(g);
                 return (
                   <div key={c.id} className="optioncell">
                     <button className={on ? "selected" : ""} aria-pressed={on} disabled={c.soldOut || full} onClick={() => tap(g, c, on)}>

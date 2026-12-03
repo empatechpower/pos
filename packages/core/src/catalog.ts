@@ -374,6 +374,7 @@ export function validateOptions(productId: string, groups: readonly OptionGroup[
       if (!Number.isSafeInteger(c.priceCents) || c.priceCents < 0) at(`choice "${c.name}" has an invalid price`);
       if (c.prefix !== undefined && !OPTION_PREFIXES.includes(c.prefix)) at(`choice "${c.name}" has an unknown prefix`);
       if (c.barcode !== undefined && (!g.variant || !/^[A-Za-z0-9._-]{3,40}$/.test(c.barcode))) at(`choice "${c.name}": a barcode is 3 to 40 letters, digits, dots or dashes, and only a variant has one`);
+      if (c.maxEach !== undefined && (g.kind !== "qty" || !Number.isInteger(c.maxEach) || c.maxEach < 1)) at(`choice "${c.name}": its own most is a whole number of 1 or more, in a "how many" group only`);
       if (c.default) defaults++;
     }
     if (defaults > 1 || (defaults && g.kind !== "single")) at(`option group "${g.name}": only a choose-one group can have one default`);

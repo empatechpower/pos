@@ -46,6 +46,10 @@ describe("resolveOptions", () => {
     const ok = resolveOptions(rice, [...base, { groupId: "extras", choiceId: "egg", qty: 2 }, { groupId: "extras", choiceId: "rice", qty: 1 }]);
     expect(ok).toMatchObject({ ok: true, extraCents: 2 * 200 + 160 });
     expect(resolveOptions(rice, [...base, { groupId: "extras", choiceId: "egg", qty: 4 }])).toMatchObject({ ok: false, error: "bad_option_quantity" });
+    // One choice can have a lower most of its own than the group's (Soi19: Add Noodle once, Add Char Siew twice).
+    const once = rice.map((g) => (g.id === "extras" ? { ...g, choices: g.choices.map((c) => (c.id === "rice" ? { ...c, maxEach: 1 } : c)) } : g));
+    expect(resolveOptions(once, [...base, { groupId: "extras", choiceId: "rice", qty: 2 }])).toMatchObject({ ok: false, error: "bad_option_quantity" });
+    expect(resolveOptions(once, [...base, { groupId: "extras", choiceId: "rice", qty: 1 }, { groupId: "extras", choiceId: "egg", qty: 3 }]).ok).toBe(true);
     expect(resolveOptions(rice, [...base, { groupId: "extras", choiceId: "egg", qty: 3 }, { groupId: "extras", choiceId: "rice", qty: 3 }, { groupId: "extras", choiceId: "rice", qty: 1 }])).toMatchObject({ ok: false });
   });
 
