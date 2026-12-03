@@ -212,7 +212,11 @@ export async function pairedIdentity(db: Db, merchantId: string, mailboxId: stri
  * Watches every mailbox in use, each as `startAlertWatch` does one: every few seconds while any QR is live (or just expired), once a minute
  * otherwise. Each mailbox is read once however many outlets share it, and each alert is routed to the outlet whose account it landed in.
  */
-export function startAlertWatchMulti(o: { db: Db; merchantId: string; targets: () => Promise<WatchTarget[]>; apply: ApplyPayment; now: () => number; liveMs?: number; idleMs?: number; graceMs?: number; onError?: (key: string, e: unknown) => void }): () => void {
+export function startAlertWatchMulti(o: { db: Db; merchantId: string; targets: () => Promise<WatchTarget[]>; apply: ApplyPayment; now: () => number; liveMs?: number; idleMs?: number; graceMs?: number; onError?: (key: string, e: unknown) => void;
+  /** Each read of each mailbox, worked or not (mailboxHealth.ts). */
+  onLook?: (key: string, result: { ok: true } | { ok: false; error: string }) => Promise<void>;
+  /** While nothing is read, each mailbox is still signed in to this often (reading no mail), so a broken one is known before a customer pays. */
+  checkEveryMs?: number }): () => void {
   const liveMs = o.liveMs ?? 5_000;
   // Nothing is read while no QR is live: the mailbox is looked at from the moment a QR is made until a short while after it runs out (the bank's email can be a few seconds behind).
   const idleMs = o.idleMs ?? Number.POSITIVE_INFINITY;
@@ -221,11 +225,26 @@ export function startAlertWatchMulti(o: { db: Db; merchantId: string; targets: (
   let busy = false;
   let lastCheck = 0;
   const lastLook = new Map<string, number>();
+  const checkEveryMs = o.checkEveryMs ?? Number.POSITIVE_INFINITY;
+  let lastSignIn = o.now();
+  const noted = (key: string, r: { ok: true } | { ok: false; error: string }) => o.onLook?.(key, r).catch(() => undefined);
   const seen = new Map<string, Set<string>>();
   const look = async () => {
     const now = o.now();
     const live = (await o.db.query("SELECT 1 FROM payment_expectations WHERE merchant_id=$1 AND state='WAITING' AND expires_at > to_timestamp($2/1000.0) LIMIT 1", [o.merchantId, now - graceMs])).rowCount;
-    if (!live && now - lastCheck < idleMs) return;
+    if (!live && now - lastCheck < idleMs) {
+      if (now - lastSignIn < checkEveryMs) return;
+      lastSignIn = now;
+      // A sign-in check: each mailbox is opened and asked for nothing newer than now. Nothing is read, so nothing is matched.
+      for (const t of await o.targets()) {
+        const sender = t.configs.map((c) => c.alertSender).find((x): x is string => !!x);
+        if (!sender) continue;
+        try { await t.mailbox.fetch({ sender, afterMs: now }); await noted(t.key, { ok: true }); }
+        catch (e) { await noted(t.key, { ok: false, error: String((e as Error)?.message ?? e) }); }
+      }
+      return;
+    }
+    lastSignIn = now;
     lastCheck = now;
     for (const t of await o.targets()) {
       try {
@@ -236,6 +255,7 @@ export function startAlertWatchMulti(o: { db: Db; merchantId: string; targets: (
         const mails: RawAlert[] = [];
         for (const sender of senders) mails.push(...(await t.mailbox.fetch({ sender, afterMs: after })));
         lastLook.set(t.key, now);
+        await noted(t.key, { ok: true });
         for (const m of mails.sort((x, y) => Date.parse(x.date) - Date.parse(y.date))) {
           if (done.has(m.id)) continue;
           done.add(m.id);
@@ -243,6 +263,7 @@ export function startAlertWatchMulti(o: { db: Db; merchantId: string; targets: (
         }
       } catch (e) {
         (o.onError ?? ((k, err) => console.error(`[paynow] mailbox ${k} look failed:`, (err as Error)?.message ?? err)))(t.key, e);
+        await noted(t.key, { ok: false, error: String((e as Error)?.message ?? e) });
       }
     }
   };

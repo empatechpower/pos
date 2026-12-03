@@ -6,8 +6,11 @@ import { GmailMailbox, type AlertMailbox } from "./paynowMatcher.js";
 import { loadPaynow } from "./paynow.js";
 import { secretKey, seal, unseal } from "./secrets.js";
 import { OutlookMailbox, type OutlookSecret } from "./outlookMailbox.js";
+import { noteMailboxLook, plainMailboxFault } from "./mailboxHealth.js";
 
-export interface MailboxRow { id: string; label: string; kind: "imap" | "gmail" | "outlook"; host: string | null; port: number | null; username: string | null; lastOkAt: number | null; lastError: string | null }
+export interface MailboxRow { id: string; label: string; kind: "imap" | "gmail" | "outlook"; host: string | null; port: number | null; username: string | null; lastOkAt: number | null; lastError: string | null;
+  /** Failing since (ms), and what is wrong in plain words (mailboxHealth.ts). */
+  failingSince?: number | null; problem?: string | null }
 
 const IMAP_PORTS = [993, 143];
 
@@ -24,10 +27,10 @@ export function hostProblem(host: string): string | null {
   return null;
 }
 
-const toRow = (r: Record<string, any>): MailboxRow => ({ id: r.id, label: r.label, kind: r.kind, host: r.host, port: r.port, username: r.username, lastOkAt: r.last_ok_at ? new Date(r.last_ok_at).getTime() : null, lastError: r.last_error ?? null });
+const toRow = (r: Record<string, any>): MailboxRow => ({ id: r.id, label: r.label, kind: r.kind, host: r.host, port: r.port, username: r.username, lastOkAt: r.last_ok_at ? new Date(r.last_ok_at).getTime() : null, lastError: r.last_error ?? null , failingSince: r.failing_since ? new Date(r.failing_since).getTime() : null, problem: r.last_error ? plainMailboxFault(String(r.last_error)) : null });
 
 export async function listMailboxes(db: Db, merchantId: string): Promise<MailboxRow[]> {
-  return (await db.query("SELECT id, label, kind, host, port, username, last_ok_at, last_error FROM mailboxes WHERE merchant_id=$1 ORDER BY created_at", [merchantId])).rows.map(toRow);
+  return (await db.query("SELECT id, label, kind, host, port, username, last_ok_at, last_error, failing_since FROM mailboxes WHERE merchant_id=$1 ORDER BY created_at", [merchantId])).rows.map(toRow);
 }
 
 /** A working mailbox reader for one saved mailbox, or null when its secret cannot be opened (no key, or the key changed). */
@@ -120,7 +123,8 @@ export function registerMailboxes(app: FastifyInstance, d: { db: Db; merchantId:
     const t = (d.now ?? Date.now)();
     try {
       const found = (await mb.fetch({ sender, afterMs: t - 3 * 86_400_000 })).length;
-      await db.query("UPDATE mailboxes SET last_ok_at=now(), last_error=NULL WHERE merchant_id=$1 AND id=$2", [merchantId, req.params.id]);
+      // Working: any warning about this mailbox ends now (and managers who were told it was down are told it is back).
+      await noteMailboxLook({ db, merchantId, env, notify: async (text) => { await (app as unknown as { notifyManagers?: (t: string) => Promise<void> }).notifyManagers?.(text); } }, req.params.id, { ok: true }, t);
       return { ok: true, found, sender };
     } catch (e) {
       const message = plainProblem(e);

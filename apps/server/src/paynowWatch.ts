@@ -10,7 +10,7 @@ import type { PaynowConfig } from "./paynowQr.js";
  * (the Gmail in its environment), when there is one. Setups that share a mailbox are read together, so it is looked at once. A setup may
  * name a second mailbox at another provider; both are then read, and a payment that arrives in both is counted once.
  */
-export function watchTargets(db: Db, merchantId: string, o: { defaultMailbox: AlertMailbox | null; imapFactory?: ImapFactory; env?: NodeJS.ProcessEnv }): () => Promise<WatchTarget[]> {
+export function watchTargets(db: Db, merchantId: string, o: { defaultMailbox: AlertMailbox | null; imapFactory?: ImapFactory; env?: NodeJS.ProcessEnv; onUnopenable?: (key: string) => Promise<void> }): () => Promise<WatchTarget[]> {
   // A saved mailbox is opened once and reused (a Gmail login keeps its short-lived token), until it is edited.
   const opened = new Map<string, { stamp: string; mailbox: AlertMailbox | null }>();
   return async () => {
@@ -28,7 +28,8 @@ export function watchTargets(db: Db, merchantId: string, o: { defaultMailbox: Al
       let t = groups.get(key);
       if (!t) {
         const mailbox = await open(key);
-        if (!mailbox) return;
+        // A saved mailbox whose password cannot be opened here is a mailbox that cannot be read: said, not skipped in silence.
+        if (!mailbox) { if (key !== "default") await o.onUnopenable?.(key).catch(() => undefined); return; }
         t = { key, mailbox, configs: [] };
         groups.set(key, t);
       }

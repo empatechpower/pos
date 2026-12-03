@@ -13,6 +13,7 @@ import { PROMO_BASIS, claimPromo, judgePromo, promoStacksWithCoupons, releasePro
 import { normaliseEmail, type MemberStore } from "./members.js";
 import { assignUnassigned, dismissUnassigned, GmailMailbox, listUnassigned, processAlertFor, startAlertWatchMulti, type AlertMailbox, type ApplyPayment } from "./paynowMatcher.js";
 import { watchTargets } from "./paynowWatch.js";
+import { CHECK_EVERY_MS, mailboxProblems, noteMailboxLook, problemAtOutlet } from "./mailboxHealth.js";
 import { STANDALONE_ORDER } from "./terminals.js";
 import type { ImapFactory } from "./imapMailbox.js";
 import { AmountNotAllowed, allPaynowConfigs, loadPaynow, issueQr, expectationStatus } from "./paynow.js";
@@ -54,6 +55,8 @@ interface ShopDeps {
   alertMailbox?: AlertMailbox;
   imapFactory?: ImapFactory;
   alertWatchMs?: number;
+  /** How often each alert mailbox is signed in to while no QR shows (tests). Default 15 minutes. */
+  mailboxCheckMs?: number;
 }
 
 /** One option pick as a client sent it: ids, a count, and (split modifiers) the parts it is on. Whether those are allowed is decided when the order is priced. */
@@ -1251,10 +1254,28 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     const mailbox = d.alertMailbox ?? (g.GMAIL_CLIENT_ID && g.GMAIL_CLIENT_SECRET && g.GMAIL_REFRESH_TOKEN ? new GmailMailbox({ clientId: g.GMAIL_CLIENT_ID, clientSecret: g.GMAIL_CLIENT_SECRET, refreshToken: g.GMAIL_REFRESH_TOKEN }) : null);
     // Every mailbox a PayNow setup reads: the server's own (the Gmail in its environment) and the merchant's saved ones, outlet by outlet.
     if (d.db) {
-      const stop = startAlertWatchMulti({ db: d.db, merchantId, targets: watchTargets(d.db, merchantId, { defaultMailbox: mailbox, imapFactory: d.imapFactory, env }), apply: applyPaynow, now: d.now ?? Date.now, liveMs: d.alertWatchMs, idleMs: d.alertWatchMs ? d.alertWatchMs * 4 : undefined });
+      // A mailbox that cannot be read is told to managers once, and shown on the tills it serves (mailboxHealth.ts).
+      const health = { db: d.db, merchantId, env, notify: async (text: string) => { await (app as unknown as { notifyManagers?: (t: string) => Promise<void> }).notifyManagers?.(text); } };
+      const now = d.now ?? Date.now;
+      const onLook = (key: string, r: { ok: true } | { ok: false; error: string }) => noteMailboxLook(health, key, r, now());
+      const targets = watchTargets(d.db, merchantId, { defaultMailbox: mailbox, imapFactory: d.imapFactory, env, onUnopenable: (key) => onLook(key, { ok: false, error: "the saved password cannot be opened on this server (its secret key changed)" }) });
+      const stop = startAlertWatchMulti({ db: d.db, merchantId, targets, apply: applyPaynow, now, liveMs: d.alertWatchMs, idleMs: d.alertWatchMs ? d.alertWatchMs * 4 : undefined, onLook, checkEveryMs: d.mailboxCheckMs ?? CHECK_EVERY_MS });
       app.addHook("onClose", async () => stop());
     }
   }
+
+  /**
+   * PayNow alert mailboxes that cannot be read, as they concern this till's outlet: the till shows a warning while there is one, so the
+   * cashier checks the customer's phone instead of waiting for a confirmation that will not come by itself.
+   */
+  app.get("/api/paynow/mailbox-problems", { preHandler: d.needs("wallet.spend") }, async (req) => {
+    if (!d.db) return { problems: [] };
+    const all = await mailboxProblems(d.db, merchantId, env);
+    const outlet = req.device?.outletId;
+    if (!outlet || !all.length) return { problems: outlet ? [] : all };
+    const own = new Set((await allPaynowConfigs(d.db, merchantId, env)).map((x) => x.outletId).filter((x): x is string => !!x));
+    return { problems: all.filter((p) => problemAtOutlet(p, outlet, own)) };
+  });
 
   /** Bank payments that arrived with no live QR to match. Staff put them on an order or settle them another way; nothing is ever applied by guesswork. */
   app.get("/api/payments/paynow/unassigned", { preHandler: d.needs("wallet.refund") }, async () => ({ payments: await listUnassigned(d.db, merchantId) }));

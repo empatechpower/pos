@@ -22,6 +22,18 @@ export async function loadPaynowOverrides(db: Db | null, merchantId: string): Pr
 }
 
 /**
+ * An outlet's own settings over the shop's, field by field. Except: an outlet that names its own alert mailbox does not borrow the
+ * shop's second mailbox. That one receives the shop's bank account's alerts, never this outlet's (found 4 Dec 2026: Metropolis with its
+ * own Gmail would otherwise count MBER's Outlook as its spare).
+ */
+function overlay(base: Raw, over: Raw | undefined): Raw {
+  if (!over) return base;
+  const merged: Raw = { ...base, ...over };
+  if (over.mailboxId !== undefined && over.mailboxId !== base.mailboxId && over.backupMailboxId === undefined) delete merged.backupMailboxId;
+  return merged;
+}
+
+/**
  * The PayNow settings in force: the shop's saved ones, else the environment (PAYNOW_PROXY_TYPE, PAYNOW_PROXY_VALUE, PAYNOW_NAME, PAYNOW_OUTLET_CODE).
  * For an outlet that has its own, those take the place of the shop's, field by field. Null when direct PayNow is not set up.
  */
@@ -29,7 +41,7 @@ export async function loadPaynow(db: Db | null, merchantId: string, env: NodeJS.
   const base = await baseRaw(db, merchantId, env);
   if (!base) return null;
   const over = outletId ? (await loadPaynowOverrides(db, merchantId))[outletId] : undefined;
-  const c = cleanPaynowConfig(over ? { ...base, ...over } : base);
+  const c = cleanPaynowConfig(overlay(base, over));
   return c.ok ? c.config : null;
 }
 
@@ -41,7 +53,7 @@ export async function allPaynowConfigs(db: Db | null, merchantId: string, env: N
   const b = cleanPaynowConfig(base);
   if (b.ok) out.push({ outletId: null, config: b.config });
   for (const [outletId, over] of Object.entries(await loadPaynowOverrides(db, merchantId))) {
-    const c = cleanPaynowConfig({ ...base, ...over });
+    const c = cleanPaynowConfig(overlay(base, over));
     if (c.ok) out.push({ outletId, config: c.config });
   }
   return out;

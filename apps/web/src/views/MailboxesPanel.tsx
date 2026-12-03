@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { staffFetch } from "../auth";
 
-export interface MailboxRow { id: string; label: string; kind: "imap" | "gmail"; host: string | null; port: number | null; username: string | null; lastOkAt: number | null; lastError: string | null }
+export interface MailboxRow { id: string; label: string; kind: "imap" | "gmail"; host: string | null; port: number | null; username: string | null; lastOkAt: number | null; lastError: string | null; failingSince?: number | null; problem?: string | null }
 
 /** The PayNow alert mailboxes set up for this merchant. They are set up by Rezein, so there is nothing to type here: just where to send the bank's alerts. */
 export function useMailboxes() {
@@ -36,7 +36,7 @@ export function MailboxesPanel({ rows, reload }: { rows: MailboxRow[]; reload: (
       {rows.length === 0 && <p className="muted">No alert mailbox has been set up for you yet. Ask your Rezein contact, or give us a dedicated address on your company domain.</p>}
       {rows.map((m) => (
         <div className="row" key={m.id} style={{ alignItems: "center" }}>
-          <span style={{ flex: 1 }}><b>{m.username}</b> <span className="muted">· {m.label}</span>{m.lastError ? <span className="muted" style={{ color: "#b3261e" }}> · {m.lastError}</span> : m.lastOkAt ? <span className="muted"> · last worked {new Date(m.lastOkAt).toLocaleString("en-GB", { timeZone: "Asia/Singapore" })}</span> : <span className="muted"> · not tested yet</span>}</span>
+          <span style={{ flex: 1 }}><b>{m.username}</b> <span className="muted">· {m.label}</span>{m.lastError ? <span style={{ color: "#b3261e" }}> · {m.failingSince ? `cannot be read since ${new Date(m.failingSince).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}: ` : ""}{m.problem ?? m.lastError}</span> : m.lastOkAt ? <span className="muted"> · last worked {new Date(m.lastOkAt).toLocaleString("en-GB", { timeZone: "Asia/Singapore" })}</span> : <span className="muted"> · not tested yet</span>}</span>
           <button className="secondary sm" disabled={busy === m.id} onClick={() => void test(m.id)}>{busy === m.id ? "Testing…" : "Test connection"}</button>
         </div>
       ))}

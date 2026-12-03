@@ -42,6 +42,7 @@ import { startHealth, useHealth } from "./health";
 import { KdsWatch } from "./till/KdsWatch";
 import { Soundbox } from "./views/Soundbox";
 import { PrintWatch } from "./till/PrintWatch";
+import { MailboxWatch } from "./till/MailboxWatch";
 import { Queue } from "./views/Queue";
 import { CustomerDisplay } from "./views/CustomerDisplay";
 
@@ -174,6 +175,7 @@ export function App() {
       {staff && staffScreen && <PayHeard />}
       {staff && route !== "kitchen" && route !== "login" && <KdsWatch />}
       {staff && route !== "kitchen" && route !== "login" && <PrintWatch />}
+      {staff && route !== "kitchen" && route !== "login" && <MailboxWatch />}
       <HealthWait />
       {tillStyle && route !== "pos" && !(route === "login" && !staff) && <TillHeader route={route} config={config ?? null} connected={connected} pending={pending} newOnline={newOnline} hasTables={hasTables} onSync={() => void syncNow()} syncError={status.error} />}
       {!tillStyle && <header className="top">

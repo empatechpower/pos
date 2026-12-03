@@ -74,6 +74,8 @@ interface Deps {
   imapFactory?: ImapFactory;
   /** How often the mailbox is looked at while a QR is live (ms). Tests make it short. */
   alertWatchMs?: number;
+  /** How often each PayNow alert mailbox is signed in to while no QR shows. Default 15 minutes (tests set it short). */
+  mailboxCheckMs?: number;
   /**
    * This merchant's own fallback settings (GST number, address, tables, PayNow simulator...). The first merchant of a server takes
    * them from the server's environment, as it always has; any other merchant gets none, so one merchant's details can never show on
@@ -90,7 +92,7 @@ const deviceToken = (req: FastifyRequest) => {
   return Array.isArray(h) ? h[0] : h;
 };
 
-export async function buildApp({ config, store, db, catalog, catalogAdmin, print, logger = true, trustProxy = false, integrations, now, alertMailbox, alertWatchMs, imapFactory, env = process.env, platform }: Deps) {
+export async function buildApp({ config, store, db, catalog, catalogAdmin, print, logger = true, trustProxy = false, integrations, now, alertMailbox, alertWatchMs, mailboxCheckMs, imapFactory, env = process.env, platform }: Deps) {
   const app = Fastify({ logger, trustProxy });
   // Logo uploads arrive as raw image bytes.
   app.addContentTypeParser(["image/png", "image/jpeg", "image/webp"], { parseAs: "buffer", bodyLimit: 300 * 1024 + 1 }, (_req, body, done) => done(null, body));
@@ -1132,7 +1134,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       app.addHook("onClose", async () => clearInterval(timer));
     }
   }
-  registerShop(app, { env, db, config, configFor, store, catalog, catalogAdmin, brand: new BrandStore(db, merchantId), ingest, members, needs, integrations, now, tabs, alertMailbox, alertWatchMs, imapFactory });
+  registerShop(app, { env, db, config, configFor, store, catalog, catalogAdmin, brand: new BrandStore(db, merchantId), ingest, members, needs, integrations, now, tabs, alertMailbox, alertWatchMs, mailboxCheckMs, imapFactory });
 
   // ---- the Telegram bot for managing prices ---------------------------------------------------
 
