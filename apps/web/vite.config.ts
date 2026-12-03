@@ -3,6 +3,15 @@ import { defineConfig } from "vite";
 import { VitePWA } from "vite-plugin-pwa";
 
 import { readFileSync } from "node:fs";
+import { ADDRESS_CURRENCIES, APP_PAGES } from "../../packages/core/src/address";
+
+// Which page loads the offline copy of the app with no network: the app's own pages, old-style (/pos) or under a shop's address
+// (/sgd/soi19/mber/pos), and a shop's address itself. Nothing else: on rezein.com the company website's pages ("/", /privacy-policy/)
+// must come from the server even on a browser that has opened a shop before.
+const APP_NAV = [
+  new RegExp(`^/(${APP_PAGES.filter((p) => !["api", "assets", "icons", "about"].includes(p)).join("|")})(/|$)`),
+  new RegExp(`^/(${ADDRESS_CURRENCIES.join("|")})/[a-z0-9][a-z0-9-]{1,39}(/|$)`, "i"),
+];
 
 const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")) as { version: string };
 
@@ -36,7 +45,7 @@ export default defineConfig({
           { src: "/icons/icon-maskable-512.png", sizes: "512x512", type: "image/png", purpose: "maskable" },
         ],
       },
-      workbox: { clientsClaim: true, importScripts: ["/sw-takeover.js"], navigateFallback: "/index.html", navigateFallbackDenylist: [/^\/hub\.mjs$/, /\.apk$/, /^\/api\//, /^\/about(\/|$)/], globPatterns: ["**/*.{js,css,html,svg,png,woff2}"] },
+      workbox: { clientsClaim: true, importScripts: ["/sw-takeover.js"], navigateFallback: "/index.html", navigateFallbackAllowlist: APP_NAV, navigateFallbackDenylist: [/^\/hub\.mjs$/, /\.apk$/, /\/api\//, /^\/about(\/|$)/], globPatterns: ["**/*.{js,css,html,svg,png,woff2}"] },
     }),
   ],
   server: { port: 5173, proxy: { "/api": "http://localhost:8787" } },

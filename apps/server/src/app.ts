@@ -2,7 +2,7 @@ import cors from "@fastify/cors";
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { withTaxPack, isTaxCountry, TAX_PACKS, DEFAULT_COUNTRY, cleanTenderRounding, taxPackFor, type BuilderSpec, guestCheck, plainText, receipt, type OrderState, type PrintContext, commissionOf, tabPaymentReceipt, type ProductStock, validateProductStock, isTimeZone, validCoordinates, validateOutletOverride, validateWindows, type MenuWindows, confirmedPaid, hourly, isFullyPaid, productMix, summarize, menuFor, newId, orderTotals, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type ChannelKind, type OptionGroup, type OrderEvent } from "@pos/core";
+import { outletCodeProblem, withTaxPack, isTaxCountry, TAX_PACKS, DEFAULT_COUNTRY, cleanTenderRounding, taxPackFor, type BuilderSpec, guestCheck, plainText, receipt, type OrderState, type PrintContext, commissionOf, tabPaymentReceipt, type ProductStock, validateProductStock, isTimeZone, validCoordinates, validateOutletOverride, validateWindows, type MenuWindows, confirmedPaid, hourly, isFullyPaid, productMix, summarize, menuFor, newId, orderTotals, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type ChannelKind, type OptionGroup, type OrderEvent } from "@pos/core";
 import { canDo, permissionsOf, PERMISSION_OPTIONS, loadRolePermissions, rolePermissions, saveRolePermissions, setRolePermissions, CASHIER_TOPUP_LIMIT_CENTS, audit, checkStaffPin, authenticate, authenticateAgent, can, createAgent, createConnectCode, redeemConnectCode, createStaff, listAgents, login, loginByPhone, logout, normalisePhone, setStaffPhone, recentAudit, revokeAgent, type Permission, type Role, type Staff, checkStaffBy } from "./auth.js";
 import type { CatalogStore, ChangeResult, PgCatalogStore } from "./catalog.js";
 import type { Db } from "./db/pool.js";
@@ -847,6 +847,8 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     if (!validId(id) || !name) return reply.code(400).send({ error: "a valid id and a name are required" });
     const existing = (await listOutlets(db, merchantId)).find((o) => o.id === id);
     if (!outletAllowed(visible, id)) return reply.code(403).send({ error: "outside_your_scope" });
+    // A new outlet's code is part of its shop address (/sgd/soi19/<code>), so it cannot be the name of one of the app's pages.
+    if (!existing) { const bad = outletCodeProblem(id); if (bad) return reply.code(400).send({ error: bad }); }
     const text = (v: unknown, max: number) => (v == null || String(v).trim() === "" ? null : String(v).trim().slice(0, max));
     let franchiseId = existing?.franchiseId ?? null;
     let active = existing?.active ?? true;

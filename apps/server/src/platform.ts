@@ -3,7 +3,7 @@ import { audit, createStaff, type Permission } from "./auth.js";
 import type { Db } from "./db/pool.js";
 import { createEnrollmentCode } from "./devices.js";
 import { ensureDefaultOutlet } from "./tenant.js";
-import { getMerchant, listMerchants, saveMerchant } from "./tenants.js";
+import { getMerchant, listMerchants, saveMerchant, shopPath } from "./tenants.js";
 
 /**
  * Rezein's own screen for putting a merchant in (TengSern asked for multi-tenant on 1 Dec 2026; this replaces doing it from the
@@ -37,21 +37,21 @@ export function registerPlatform(app: FastifyInstance, d: PlatformDeps) {
   const view = async () => {
     const counts = new Map((await db.query("SELECT merchant_id, count(*) FILTER (WHERE active)::int AS devices FROM devices GROUP BY 1")).rows.map((r) => [r.merchant_id as string, Number(r.devices)]));
     const owners = new Map((await db.query("SELECT merchant_id, count(*)::int AS n FROM staff WHERE role='owner' AND active GROUP BY 1")).rows.map((r) => [r.merchant_id as string, Number(r.n)]));
-    return (await listMerchants(db)).map((m) => ({ ...m, devices: counts.get(m.id) ?? 0, owners: owners.get(m.id) ?? 0, running: d.running(m.id) }));
+    return (await listMerchants(db)).map((m) => ({ ...m, path: shopPath(m), devices: counts.get(m.id) ?? 0, owners: owners.get(m.id) ?? 0, running: d.running(m.id) }));
   };
 
   app.get("/api/platform/merchants", { preHandler: admin }, async () => ({ first: firstId, merchants: await view(), startsByItself: d.several() }));
 
-  app.post<{ Body: { id?: string; name?: string; outletName?: string; host?: string; mode?: string } | undefined }>("/api/platform/merchants", { preHandler: admin }, async (req, reply) => {
+  app.post<{ Body: { id?: string; name?: string; outletName?: string; host?: string; currency?: string; mode?: string } | undefined }>("/api/platform/merchants", { preHandler: admin }, async (req, reply) => {
     const b = req.body ?? {};
     const id = String(b.id ?? "").trim().toLowerCase();
     if (await getMerchant(db, id)) return reply.code(409).send({ error: "exists", problems: [`There is already a merchant "${id}".`] });
     const outletName = String(b.outletName ?? "").trim().toUpperCase();
-    const problems = await saveMerchant(db, { id, name: String(b.name ?? ""), outletName, host: String(b.host ?? ""), mode: b.mode || undefined }, firstId);
+    const problems = await saveMerchant(db, { id, name: String(b.name ?? ""), outletName, host: String(b.host ?? ""), currency: b.currency || undefined, mode: b.mode || undefined }, firstId);
     if (problems.length) return reply.code(400).send({ error: "invalid", problems });
     await ensureDefaultOutlet(db, id, outletName, outletName);
     const m = (await getMerchant(db, id))!;
-    await audit(db, firstId, who(req).id, "platform.merchant_added", { merchant: id, name: m.name, host: m.host, firstOutlet: m.outletName, mode: m.mode });
+    await audit(db, firstId, who(req).id, "platform.merchant_added", { merchant: id, name: m.name, host: m.host || null, path: shopPath(m), firstOutlet: m.outletName, mode: m.mode });
     return { ok: true, merchant: m, startsByItself: d.several() };
   });
 
@@ -59,7 +59,7 @@ export function registerPlatform(app: FastifyInstance, d: PlatformDeps) {
     const m = await getMerchant(db, req.params.id);
     if (!m) return reply.code(404).send({ error: "not_found" });
     const b = req.body ?? {};
-    const problems = await saveMerchant(db, { id: m.id, name: b.name ?? m.name, outletName: m.outletName, host: b.host ?? m.host, mode: b.mode ?? m.mode, rewards: m.rewards, active: b.active ?? m.active }, firstId);
+    const problems = await saveMerchant(db, { id: m.id, name: b.name ?? m.name, outletName: m.outletName, host: b.host ?? m.host, currency: m.currency, mode: b.mode ?? m.mode, rewards: m.rewards, active: b.active ?? m.active }, firstId);
     if (problems.length) return reply.code(400).send({ error: "invalid", problems });
     await audit(db, firstId, who(req).id, "platform.merchant_changed", { merchant: m.id, ...b });
     return { ok: true, merchant: await getMerchant(db, m.id) };
@@ -90,6 +90,6 @@ export function registerPlatform(app: FastifyInstance, d: PlatformDeps) {
     if (!m) return reply.code(404).send({ error: "not_found" });
     const c = await createEnrollmentCode(db, { merchantId: m.id, outletId: m.outletName, createdBy: null });
     await audit(db, firstId, who(req).id, "platform.device_code", { merchant: m.id, outlet: m.outletName });
-    return { code: c.code, expiresAt: c.expiresAt.getTime(), outlet: m.outletName, address: m.host };
+    return { code: c.code, expiresAt: c.expiresAt.getTime(), outlet: m.outletName, address: m.host || shopPath(m), path: `${shopPath(m)}/${m.outletName.toLowerCase()}` };
   });
 }

@@ -1,3 +1,5 @@
+// First: a shop opened at its path address (/sgd/soi19/mber) must be set up before any other module reads the address or saved data.
+import { BASE, appPath, atBase } from "./base";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { registerSW } from "virtual:pwa-register";
@@ -9,19 +11,24 @@ import { UpdateBar } from "./views/UpdateBar";
 import "./styles.css";
 
 adoptLegacyHash();
-// The kiosk installs as its own app that opens on /kiosk; everything else installs from the default manifest.
-if (location.pathname === "/kiosk" || location.pathname.startsWith("/kiosk/")) {
+const page = appPath();
+// The kiosk installs as its own app that opens on /kiosk; everything else installs from the default manifest. At a shop's path
+// address the manifest is asked for there too, and the server makes the installed app open at that address (index.ts).
+if (page === "/kiosk" || page.startsWith("/kiosk/")) {
   const link = document.querySelector<HTMLLinkElement>('link[rel="manifest"]') ?? document.head.appendChild(Object.assign(document.createElement("link"), { rel: "manifest" }));
-  link.href = "/manifest-kiosk.webmanifest";
-}
-if (location.pathname === "/display" || location.pathname.startsWith("/display/")) {
+  link.href = atBase("/manifest-kiosk.webmanifest");
+} else if (page === "/display" || page.startsWith("/display/")) {
   const link = document.querySelector<HTMLLinkElement>('link[rel="manifest"]');
-  if (link) link.href = "/manifest-display.webmanifest";
+  if (link) link.href = atBase("/manifest-display.webmanifest");
+} else if (BASE) {
+  const link = document.querySelector<HTMLLinkElement>('link[rel="manifest"]');
+  if (link) link.href = atBase("/manifest.webmanifest");
 }
 installLinkHandler();
-const onKiosk = location.pathname === "/kiosk" || location.pathname.startsWith("/kiosk/");
+const onKiosk = page === "/kiosk" || page.startsWith("/kiosk/");
 // The customer's own pages (shop, pair, display, queue) take a new version at once; the till's staff screens and the kiosk wait to be told.
-const staffScreen = !/^\/(shop|pair|display|queue|kiosk|soundbox)(\/|$)/.test(location.pathname);
+// (A shop's own address with no page after it, rezein.com/sgd/soi19/mber, is its ordering page.)
+const staffScreen = !/^\/(shop|pair|display|queue|kiosk|soundbox)(\/|$)/.test(page) && !(BASE && page === "/");
 /**
  * When a new version may be taken without asking. The owner's rule (decision Q17) is that a till is never restarted under someone in the
  * middle of their work: that still holds, and then the notice waits for "Update now". But a reload, or opening the app, with nothing on the

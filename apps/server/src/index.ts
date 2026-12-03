@@ -1,4 +1,5 @@
-import { existsSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
+import { extname, join, normalize, sep } from "node:path";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import fastifyStatic from "@fastify/static";
@@ -15,7 +16,7 @@ import { createPool, migrate } from "./db/pool.js";
 import { PgEventStore } from "./pgStore.js";
 import { loadSettings } from "./settings.js";
 import { JsonFileEventStore, type EventStore } from "./store.js";
-import { dispatcher, emptyCatalog, listMerchants, type Handler, type Merchant } from "./tenants.js";
+import { SHOP_BASE_HEADER, cleanHost, dispatcher, emptyCatalog, listMerchants, type BrandRoute, type Handler, type Merchant } from "./tenants.js";
 
 const dataFile = fileURLToPath(new URL("../data/events.json", import.meta.url));
 
@@ -23,7 +24,8 @@ const dataFile = fileURLToPath(new URL("../data/events.json", import.meta.url));
 const mode = (process.env.POS_MODE ?? "fastServe") as keyof typeof PRESETS;
 // The server's first merchant: the one it has always run. More merchants are rows in the merchants table (tenants.ts; added with
 // `cli.ts add-merchant`), each reached at its own web address.
-const first: Merchant = { id: "bailey-patch", name: "Bailey & Patch", outletName: "Enabling Village", mode, host: "", rewards: process.env.REWARDS === "on", active: true };
+// Its address by path is /<SHOP_CURRENCY>/bailey-patch (sgd unless set).
+const first: Merchant = { id: "bailey-patch", name: "Bailey & Patch", outletName: "Enabling Village", mode, host: "", currency: (process.env.SHOP_CURRENCY ?? "sgd").toLowerCase(), rewards: process.env.REWARDS === "on", active: true };
 
 // Postgres when DATABASE_URL is set; otherwise the JSON file, so local development needs nothing.
 const db = process.env.DATABASE_URL ? createPool(process.env.DATABASE_URL) : null;
@@ -31,11 +33,48 @@ if (db) await migrate(db);
 const trustProxy = process.env.TRUST_PROXY === "1";
 const webDist = fileURLToPath(new URL("../../web/dist", import.meta.url));
 const landingDir = fileURLToPath(new URL("../../landing", import.meta.url));
+const companyDir = fileURLToPath(new URL("../../corporate", import.meta.url));
+
+/**
+ * The address a merchant's links are built on (QR codes, sign-in returns, Telegram links). A merchant with a web address of its own
+ * uses it; any other is at <the server's address>/<currency>/<id>, the server's address being PUBLIC_URL's.
+ */
+function publicUrlOf(m: Merchant): string {
+  if (m.host) return `https://${m.host}`;
+  let origin = "";
+  try { origin = new URL(process.env.PUBLIC_URL ?? "").origin; } catch { /* no PUBLIC_URL: links stay relative */ }
+  return origin ? `${origin}/${m.currency}/${m.id}` : "";
+}
+
+/**
+ * The company website (apps/corporate) on its own addresses, named in COMPANY_SITE_HOSTS (for example "rezein.com,www.rezein.com"),
+ * so that rezein.com shows the website and rezein.com/sgd/soi19/mber the shop, from this one server. A path that is not one of the
+ * website's files carries on to the shops (the app's own files, such as /assets/index-*.js, are shared by every shop). With nothing
+ * named, the website is not served here (today it is a separate Render static site).
+ */
+const companyHosts = new Set((process.env.COMPANY_SITE_HOSTS ?? "").split(",").map(cleanHost).filter(Boolean));
+const TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".svg": "image/svg+xml", ".webp": "image/webp", ".ico": "image/x-icon", ".woff2": "font/woff2", ".txt": "text/plain; charset=utf-8", ".xml": "application/xml" };
+function companySite(req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse, host: string): boolean {
+  if (!companyHosts.has(host) || (req.method !== "GET" && req.method !== "HEAD") || !existsSync(companyDir)) return false;
+  let path = "/";
+  try { path = decodeURIComponent(new URL(req.url ?? "/", "http://x").pathname); } catch { return false; }
+  const file = normalize(join(companyDir, path));
+  if (file !== companyDir && !file.startsWith(companyDir + sep)) return false;
+  const pick = [file, join(file, "index.html")].find((f) => { try { return statSync(f).isFile(); } catch { return false; } });
+  if (!pick) return false;
+  if (!path.endsWith("/") && pick === join(file, "index.html")) {
+    res.writeHead(301, { location: `${path}/` }); res.end(); return true; // /privacy-policy -> /privacy-policy/, so its relative links work
+  }
+  res.writeHead(200, { "content-type": TYPES[extname(pick).toLowerCase()] ?? "application/octet-stream", "cache-control": pick.endsWith(".html") ? "no-cache" : "public, max-age=86400" });
+  if (req.method === "HEAD") res.end(); else createReadStream(pick).pipe(res);
+  return true;
+}
 
 // Rezein's own people who may add merchants from the back office: staff codes of owners of the first merchant, in PLATFORM_ADMIN_CODES
 // (for example "OWN,TS"). With none named, there is no such screen.
 const runningMerchants = new Set<string>();
-let severalMerchants = false;
+// Every merchant added starts by itself within a minute: the server always routes between merchants (no restart needed).
+let severalMerchants = true;
 const platform = { adminCodes: (process.env.PLATFORM_ADMIN_CODES ?? "").split(",").map((x) => x.trim().toUpperCase()).filter(Boolean), running: (id: string) => runningMerchants.has(id), several: () => severalMerchants };
 
 /** One merchant's application: its own configuration, order log, menu and routes. Nothing in it can reach another merchant. */
@@ -60,7 +99,7 @@ async function startMerchant(m: Merchant, isFirst: boolean) {
       await pgCatalog.ensureSeeded(emptyCatalog()); // a new merchant starts with no items, never with another merchant's menu
     }
   }
-  const integrations = isFirst ? loadIntegrations(process.env) : loadIntegrations({ PUBLIC_URL: `https://${m.host}` } as NodeJS.ProcessEnv);
+  const integrations = isFirst ? loadIntegrations(process.env) : loadIntegrations({ PUBLIC_URL: publicUrlOf(m) } as NodeJS.ProcessEnv);
   const app = await buildApp({ config, store, db, catalog: pgCatalog ?? new StaticCatalogStore(seedCatalog()), catalogAdmin: pgCatalog ?? undefined, print: db ? new PrintStore(db, m.id) : undefined, trustProxy, integrations, env, ...(isFirst ? { platform } : {}) });
   // In production one service serves both the API and the built web app (same address, so sign-in redirects and
   // payment webhooks all land in one place). Skipped in development, where Vite serves the web app.
@@ -71,6 +110,19 @@ async function startMerchant(m: Merchant, isFirst: boolean) {
       wildcard: false,
       cacheControl: false,
       setHeaders: (res, path) => res.setHeader("cache-control", path.includes("/assets/") ? "public, max-age=31536000, immutable" : "no-cache"),
+    });
+    // An app installed from a shop's path address (rezein.com/sgd/soi19/mber/pos) opens at that address: its manifest says so.
+    app.addHook("onRequest", async (req, reply) => {
+      const base = req.headers[SHOP_BASE_HEADER];
+      const name = /^\/(manifest(?:-kiosk|-display)?\.webmanifest)(\?|$)/.exec(req.url)?.[1];
+      if (typeof base !== "string" || !name || !/^(\/[a-z0-9_-]+){2,3}$/.test(base)) return;
+      try {
+        const file = JSON.parse(readFileSync(join(webDist, name), "utf8")) as Record<string, unknown>;
+        // "/" was the back office at an old-style address; at a shop's address "/" is its ordering page, so the back office is named.
+        const at = (p: unknown) => `${base}${p === "/" || typeof p !== "string" ? "/manager" : p}`;
+        const label = name === "manifest-kiosk.webmanifest" ? `${m.name} Kiosk` : name === "manifest-display.webmanifest" ? `${m.name} Display` : m.name;
+        return reply.header("content-type", "application/manifest+json").header("cache-control", "no-cache").send(JSON.stringify({ ...file, name: label, short_name: label.slice(0, 24), description: undefined, id: at(file.start_url), start_url: at(file.start_url), scope: "/" }));
+      } catch { /* no such file: the static files answer as usual */ }
     });
     // The Rezein landing page (one static page) lives at /about/ on the same address.
     if (existsSync(landingDir)) {
@@ -84,32 +136,28 @@ async function startMerchant(m: Merchant, isFirst: boolean) {
 
 const port = Number(process.env.PORT ?? 8787);
 const firstApp = await startMerchant(first, true);
-const others = db ? (await listMerchants(db)).filter((m) => m.active && m.id !== first.id) : [];
-if (!others.length) {
-  // One merchant: exactly as it has always run.
-  await firstApp.listen({ port, host: "0.0.0.0" });
-} else {
-  // Several merchants: one server, and each request goes to its merchant's application by the address it came to.
-  await firstApp.ready();
-  const apps = new Map<string, Handler>();
-  const running = runningMerchants;
-  severalMerchants = true;
-  const bring = async (m: Merchant) => {
-    try {
-      const a = await startMerchant(m, false);
-      await a.ready();
-      apps.set(m.host, (req, res) => a.routing(req, res));
-      running.add(m.id);
-      firstApp.log.info({ merchant: m.id, host: m.host }, "merchant started");
-    } catch (err) {
-      firstApp.log.error({ err, merchant: m.id }, "a merchant could not be started; the others carry on");
-    }
-  };
-  for (const m of others) await bring(m);
-  createServer(dispatcher(apps, (req, res) => firstApp.routing(req, res), trustProxy)).listen(port, "0.0.0.0", () => firstApp.log.info(`listening on ${port} for ${running.size + 1} merchants`));
-  // A merchant added while the server runs is picked up within a minute.
-  const again = setInterval(() => { void listMerchants(db!).then(async (list) => { for (const m of list) if (m.active && m.id !== first.id && !running.has(m.id)) await bring(m); }).catch(() => undefined); }, 60_000);
-  again.unref();
-}
+await firstApp.ready();
+// One server for every merchant. Each request goes to its merchant's application: by the path (/sgd/soi19/...), or else by the web
+// address it came to; anything else is the first merchant's, so a server with one merchant runs exactly as it always has.
+const apps = new Map<string, Handler>();
+const brands = new Map<string, BrandRoute>([[first.id, { currency: first.currency, handler: (req, res) => firstApp.routing(req, res) }]]);
+const running = runningMerchants;
+const bring = async (m: Merchant) => {
+  try {
+    const a = await startMerchant(m, false);
+    await a.ready();
+    const handler: Handler = (req, res) => a.routing(req, res);
+    if (m.host) apps.set(m.host, handler);
+    brands.set(m.id, { currency: m.currency, handler });
+    running.add(m.id);
+    firstApp.log.info({ merchant: m.id, host: m.host || null, path: `/${m.currency}/${m.id}` }, "merchant started");
+  } catch (err) {
+    firstApp.log.error({ err, merchant: m.id }, "a merchant could not be started; the others carry on");
+  }
+};
+if (db) for (const m of (await listMerchants(db)).filter((x) => x.active && x.id !== first.id)) await bring(m);
+createServer(dispatcher(apps, (req, res) => firstApp.routing(req, res), trustProxy, brands, companySite)).listen(port, "0.0.0.0", () => firstApp.log.info(`listening on ${port} for ${running.size + 1} merchant${running.size ? "s" : ""}`));
+// A merchant added while the server runs is picked up within a minute.
+if (db) setInterval(() => { void listMerchants(db).then(async (list) => { for (const m of list) if (m.active && m.id !== first.id && !running.has(m.id)) await bring(m); }).catch(() => undefined); }, 60_000).unref();
 // If the Telegram bot is set up, tell Telegram where to send messages. Safe to repeat on every start.
 if (db) void setupTelegramWebhook(loadIntegrations(process.env));

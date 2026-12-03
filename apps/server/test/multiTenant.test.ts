@@ -69,7 +69,9 @@ beforeAll(async () => {
   await ensureDefaultOutlet(db, "soi19", "MBER", "MBER");
   const second = await start("soi19", "Soi19", "MBER", false);
   const byHost = new Map<string, Handler>([[B, (req, res) => second.routing(req, res)]]);
-  server = createServer(dispatcher(byHost, (req, res) => first.routing(req, res), false));
+  // Both are also reached by path: /sgd/bp/... and /sgd/soi19/... (TengSern, 3 Dec 2026: rezein.com/<currency>/<brand>/<outlet>).
+  const brands = new Map([["bp", { currency: "sgd", handler: (req: any, res: any) => first.routing(req, res) }], ["soi19", { currency: "sgd", handler: (req: any, res: any) => second.routing(req, res) }]]);
+  server = createServer(dispatcher(byHost, (req, res) => first.routing(req, res), false, brands));
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   port = (server.address() as { port: number }).port;
   a = await device("bp", "EV", "Till A"); b = await device("soi19", "MBER", "Till B");
@@ -89,6 +91,25 @@ describe("several merchants on one server", () => {
     // A header naming another merchant, or a forwarded address the server was not told to trust, changes nothing.
     expect((await call(A, "/api/config", { device: a.token, headers: { "x-merchant": "soi19", "x-forwarded-host": B } })).json.businessId).toBe("bp");
     expect(ownerA && ownerB).toBeTruthy();
+  });
+
+  it("the path decides the merchant too: /<currency>/<brand>/<outlet>, whatever web address it came to", async () => {
+    expect((await call(A, "/sgd/soi19/api/config", { device: b.token })).json).toMatchObject({ businessId: "soi19", name: "Soi19" });
+    expect((await call(A, "/sgd/soi19/mber/api/config", { device: b.token })).json.businessId).toBe("soi19"); // the outlet in the address
+    expect((await call(B, "/sgd/bp/api/config", { device: a.token })).json.businessId).toBe("bp"); // the path wins over B's own address
+    expect((await call(A, "/SGD/Soi19/MBER/api/config", { device: b.token })).json.businessId).toBe("soi19"); // case makes no difference
+    // A brand that does not exist, or the right brand in another currency, reaches no merchant at all.
+    expect((await call(A, "/sgd/nobody/api/config")).status).toBe(404);
+    expect((await call(A, "/myr/soi19/api/config")).status).toBe(404);
+    // A's till and A's owner are refused when they come by B's path, exactly as by B's address.
+    expect((await call(A, "/sgd/soi19/api/sync/pull?after=0", { device: a.token })).status).toBe(401);
+    expect((await call(A, "/sgd/soi19/api/devices", { device: b.token, staff: ownerA })).status).toBe(401);
+    // A merchant can be added with no web address of its own, and its first outlet cannot be named like one of the app's pages.
+    expect(await saveMerchant(db, { id: "kedai", name: "Kedai", outletName: "K1", currency: "sgd" }, "bp")).toEqual([]);
+    expect((await listMerchants(db)).find((m) => m.id === "kedai")).toMatchObject({ host: "", currency: "sgd" });
+    expect(await saveMerchant(db, { id: "x-shop", name: "X", outletName: "POS" }, "bp")).toEqual([expect.stringMatching(/first outlet: "POS" is the name of one of the app's pages/)]);
+    expect(await saveMerchant(db, { id: "y-shop", name: "Y", outletName: "Y1", currency: "abc" }, "bp")).toEqual([expect.stringMatching(/^the currency is one of/)]);
+    expect((await call(A, "/api/outlets/pos", { method: "PUT", body: { name: "Till outlet" }, device: a.token, staff: ownerA })).json).toEqual({ error: expect.stringMatching(/app's pages/) });
   });
 
   it("a device, an enrolment code and a sign-in belong to one merchant and are refused by the other", async () => {
@@ -177,7 +198,7 @@ describe("several merchants on one server", () => {
     expect((await saveMerchant(db, { id: "Bad Id", name: "", outletName: "", host: "not a host" })).length).toBe(4);
     expect(await saveMerchant(db, { id: "mart", name: "HM Mart", outletName: "HQ", host: B })).toEqual([`${B} already belongs to soi19`]);
     expect(await saveMerchant(db, { id: "mart", name: "HM Mart", outletName: "HQ", host: "mart.shop.test", mode: "restaurant" })).toEqual([]);
-    expect((await listMerchants(db)).map((m) => `${m.id}@${m.host}:${m.mode}`)).toEqual([`soi19@${B}:fastServe`, "mart@mart.shop.test:restaurant"]);
+    expect((await listMerchants(db)).map((m) => `${m.id}@${m.host}:${m.mode}`)).toEqual([`soi19@${B}:fastServe`, "kedai@:fastServe", "mart@mart.shop.test:restaurant"]);
     expect(cleanHost("HTTPS://Soi19.Rezein.com:8443/pos")).toBe("soi19.rezein.com");
   });
 
@@ -192,7 +213,8 @@ describe("several merchants on one server", () => {
     // The named owner sees the merchants, with no orders, sales or menu in what comes back.
     const seen = (await call(A, "/api/platform/merchants", { device: a.token, staff: ownerA })).json;
     expect(seen.merchants.find((m: any) => m.id === "soi19")).toMatchObject({ name: "Soi19", host: B, running: true, owners: 1, devices: 1 });
-    expect(Object.keys(seen.merchants[0]).sort()).toEqual(["active", "devices", "host", "id", "mode", "name", "outletName", "owners", "rewards", "running"]);
+    expect(Object.keys(seen.merchants[0]).sort()).toEqual(["active", "currency", "devices", "host", "id", "mode", "name", "outletName", "owners", "path", "rewards", "running"]);
+    expect(seen.merchants.find((m: any) => m.id === "soi19").path).toBe("/sgd/soi19");
     // Adding one: checked, then its first outlet exists, an owner can be made, and a code for its first device.
     expect((await call(A, "/api/platform/merchants", { body: { id: "Bad Id", name: "", outletName: "", host: "x" }, device: a.token, staff: ownerA })).status).toBe(400);
     expect((await call(A, "/api/platform/merchants", { body: { id: "soi19", name: "Again", outletName: "X", host: "again.shop.test" }, device: a.token, staff: ownerA })).status).toBe(409);

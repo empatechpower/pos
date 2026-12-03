@@ -1,3 +1,4 @@
+import { apiUrl } from "./base";
 import { isTraining } from "./training";
 import type { BusinessConfig, Catalog } from "@pos/core";
 import { deviceHeader, getDeviceState, markDeviceRejected, needsEnrollment, refreshDeviceMode } from "./device";
@@ -143,7 +144,7 @@ export function startSync(): () => void {
       if (res.status === 401) markDeviceRejected();
       if (!res.ok) return again(5000);
       const { ticket } = (await res.json()) as { ticket: string };
-      es = new EventSource(ticket === "open" ? "/api/stream" : `/api/stream?ticket=${encodeURIComponent(ticket)}`);
+      es = new EventSource(apiUrl(ticket === "open" ? "/api/stream" : `/api/stream?ticket=${encodeURIComponent(ticket)}`));
       es.addEventListener("events", () => void syncNow());
       es.addEventListener("hello", () => void syncNow());
       // The live stream only nudges the app to sync sooner. When it drops it is simply reopened: whether the server is reachable is

@@ -1,20 +1,21 @@
 import { useEffect, useState } from "react";
+import { ADDRESS_CURRENCIES } from "@pos/core";
 import { staffFetch } from "../auth";
 
-interface Merchant { id: string; name: string; outletName: string; mode: string; host: string; active: boolean; devices: number; owners: number; running: boolean }
+interface Merchant { id: string; name: string; outletName: string; mode: string; host: string; currency: string; path: string; active: boolean; devices: number; owners: number; running: boolean }
 const MODES: Array<[string, string]> = [["fastServe", "Quick service (pay first)"], ["restaurant", "Table service (pay after)"], ["delivery", "Delivery"]];
 
 /**
  * Rezein's own screen for putting a merchant in. It shows only to the people Rezein has named for it, in Rezein's own shop; to anyone
- * else, and in every merchant's shop, it is not there. Adding a merchant takes three steps: the merchant itself (its web address and
- * first outlet), its first owner, and a one-time code for its first device. It never shows a merchant's orders, sales or menu.
+ * else, and in every merchant's shop, it is not there. Adding a merchant takes three steps: the merchant itself (its currency, first
+ * outlet, and optionally a web address of its own), its first owner, and a one-time code for its first device. It never shows a merchant's orders, sales or menu.
  */
 export function MerchantsPanel() {
   const [list, setList] = useState<Merchant[] | null>(null);
   const [byItself, setByItself] = useState(false);
-  const [f, setF] = useState({ id: "", name: "", outletName: "", host: "", mode: "fastServe" });
+  const [f, setF] = useState({ id: "", name: "", outletName: "", host: "", currency: "sgd", mode: "fastServe" });
   const [owner, setOwner] = useState<{ for: string; code: string; name: string; pin: string } | null>(null);
-  const [code, setCode] = useState<{ for: string; code: string; address: string; outlet: string } | null>(null);
+  const [code, setCode] = useState<{ for: string; code: string; address: string; outlet: string; path?: string } | null>(null);
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -33,8 +34,9 @@ export function MerchantsPanel() {
     const r = await staffFetch("/api/platform/merchants", { body: f });
     if (!("res" in r)) return setMsg(r.problem);
     if (!r.res.ok) return setMsg(`Not added: ${(await said(r.res)).problems?.join("; ") ?? "check the details"}.`);
-    setMsg(`Added ${f.name}. ${byItself ? "Its shop starts by itself within a minute." : "This is the first merchant added to this server: the server must be restarted once before its shop answers."} Next: point ${f.host} at this server, then add its owner and its first device below.`);
-    setF({ id: "", name: "", outletName: "", host: "", mode: "fastServe" }); void load();
+    const where = `${location.origin}/${f.currency}/${f.id}/${f.outletName.toLowerCase()}`;
+    setMsg(`Added ${f.name}. ${byItself ? "Its shop starts by itself within a minute," : "Restart the server once, and its shop answers"} at ${where}. Next: ${f.host ? `point ${f.host} at this server, then ` : ""}add its owner and its first device below.`);
+    setF({ id: "", name: "", outletName: "", host: "", currency: "sgd", mode: "fastServe" }); void load();
   });
   const addOwner = () => run(async () => {
     if (!owner) return;
@@ -47,7 +49,7 @@ export function MerchantsPanel() {
   const deviceCode = (m: Merchant) => run(async () => {
     const r = await staffFetch(`/api/platform/merchants/${m.id}/enrollment-code`, { body: {} });
     if (!("res" in r) || !r.res.ok) return setMsg("A code could not be made.");
-    const j = (await r.res.json()) as { code: string; address: string; outlet: string };
+    const j = (await r.res.json()) as { code: string; address: string; outlet: string; path?: string };
     setCode({ for: m.id, ...j });
   });
   const toggle = (m: Merchant) => run(async () => {
@@ -55,19 +57,19 @@ export function MerchantsPanel() {
     setMsg("res" in r && r.res.ok ? `${m.name} is switched ${m.active ? "off. Its shop stops answering at the next restart of the server" : "on"}.` : "That could not be changed.");
     void load();
   });
-  const ok = /^[a-z0-9][a-z0-9-]{1,39}$/.test(f.id) && f.name.trim() && f.outletName.trim() && f.host.includes(".");
+  const ok = /^[a-z0-9][a-z0-9-]{1,39}$/.test(f.id) && f.name.trim() && f.outletName.trim() && (!f.host || f.host.includes("."));
 
   return (
     <>
       <h3>Merchants (Rezein)</h3>
-      <p className="muted">Each merchant is a separate shop at its own web address: its own menu, staff, devices, outlets and money. This list is Rezein's; a merchant never sees it. Nothing here shows a merchant's orders or sales.</p>
+      <p className="muted">Each merchant is a separate shop at its own address, {location.origin}/&lt;currency&gt;/&lt;id&gt;/&lt;outlet&gt;: its own menu, staff, devices, outlets and money. This list is Rezein's; a merchant never sees it. Nothing here shows a merchant's orders or sales.</p>
       {list.length === 0 && <p className="muted">No other merchants yet.</p>}
       {list.map((m) => (
         <div className="tab" key={m.id}>
           <div>
-            <b>{m.name}</b> <span className="muted">· {m.host} · {MODES.find(([k]) => k === m.mode)?.[1] ?? m.mode}{m.active ? "" : " · switched off"}</span>
+            <b>{m.name}</b> <span className="muted">· {location.origin}{m.path}{m.host ? ` and ${m.host}` : ""} · {MODES.find(([k]) => k === m.mode)?.[1] ?? m.mode}{m.active ? "" : " · switched off"}</span>
             <div className={m.active && !m.running ? "error" : "muted"}>{m.active ? (m.running ? "Its shop is answering" : byItself ? "Its shop is starting (within a minute)" : "Its shop starts after the server is next restarted") : "Not running"} · first outlet {m.outletName} · {m.owners} owner{m.owners === 1 ? "" : "s"} · {m.devices} device{m.devices === 1 ? "" : "s"}</div>
-            {code?.for === m.id && <div className="flash codebox"><div>Code for {m.name}'s first device</div><b className="bigcode">{code.code}</b><div className="muted">On that device, open {code.address} and type it. Works once, for 15 minutes. The device joins outlet {code.outlet}.</div></div>}
+            {code?.for === m.id && <div className="flash codebox"><div>Code for {m.name}'s first device</div><b className="bigcode">{code.code}</b><div className="muted">On that device, open {code.address.startsWith("/") ? `${location.origin}${code.path ?? code.address}/pos` : code.address} and type it. Works once, for 15 minutes. The device joins outlet {code.outlet}.</div></div>}
             {owner?.for === m.id && (
               <div className="row" style={{ marginTop: 8 }}>
                 <label className="field">Staff code<input value={owner.code} maxLength={12} onChange={(e) => setOwner({ ...owner, code: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "") })} placeholder="OWN" /></label>
@@ -93,7 +95,8 @@ export function MerchantsPanel() {
           <label className="field">First outlet's code<input value={f.outletName} maxLength={40} onChange={(e) => setF({ ...f, outletName: e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, "") })} placeholder="MBER" /></label>
         </div>
         <div className="row">
-          <label className="field">Web address<input value={f.host} onChange={(e) => setF({ ...f, host: e.target.value.trim().toLowerCase() })} placeholder="soi19.rezein.com" /><span className="muted" style={{ fontSize: 12 }}>The address must also be pointed at this server (a custom domain on the host, and its DNS record).</span></label>
+          <label className="field">Currency<select value={f.currency} onChange={(e) => setF({ ...f, currency: e.target.value })}>{ADDRESS_CURRENCIES.map((c) => <option key={c} value={c}>{c.toUpperCase()}</option>)}</select><span className="muted" style={{ fontSize: 12 }}>The first part of its address: /{f.currency}/{f.id || "id"}/{(f.outletName || "outlet").toLowerCase()}</span></label>
+          <label className="field">Web address of its own (optional)<input value={f.host} onChange={(e) => setF({ ...f, host: e.target.value.trim().toLowerCase() })} placeholder="leave empty" /><span className="muted" style={{ fontSize: 12 }}>Only if the merchant has its own domain. It must also be pointed at this server (a custom domain on the host, and its DNS record).</span></label>
           <label className="field">Kind of shop<select value={f.mode} onChange={(e) => setF({ ...f, mode: e.target.value })}>{MODES.map(([k, label]) => <option key={k} value={k}>{label}</option>)}</select></label>
         </div>
         <div className="row"><button className="primary sm" disabled={!ok || busy} onClick={() => void add()}>Add merchant</button></div>

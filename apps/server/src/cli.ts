@@ -48,20 +48,22 @@ await ensureDefaultOutlet(db, config.businessId, config.outletName, config.outle
 const phoneSaid = (r: "ok" | "invalid" | "taken" | "unknown", who: string, phone: string | null) =>
   r === "ok" ? (phone ? `${who} now signs in with ${phone}` : `${who} no longer has a sign-in phone number`) : r === "taken" ? `that number already belongs to someone else: ${who} was left without it` : r === "invalid" ? "that is not a phone number: give it with the country code, like +6591234567" : `no staff member has the code ${who}`;
 if (cmd === "add-merchant") {
-  // code = id, name = name, role = first outlet's code, pin = web address, then the mode
-  const problems = code && name && role && pin ? await saveMerchant(db, { id: code, name, outletName: role, host: pin, mode: process.argv[7] }, FIRST) : ["usage: add-merchant <id> \"<name>\" <FIRST-OUTLET-CODE> <web-address> [fastServe|restaurant|delivery]"];
+  // code = id, name = name, role = first outlet's code, pin = its own web address or "-" for none, then the mode and the currency
+  const own = pin === "-" ? "" : pin;
+  const currency = (process.argv[8] ?? "sgd").toLowerCase();
+  const problems = code && name && role && pin ? await saveMerchant(db, { id: code, name, outletName: role, host: own, mode: process.argv[7], currency }, FIRST) : ["usage: add-merchant <id> \"<name>\" <FIRST-OUTLET-CODE> <own-web-address or -> [fastServe|restaurant|delivery] [sgd|myr|...]"];
   if (problems.length) console.error(`not added: ${problems.join("; ")}`);
   else {
     await ensureDefaultOutlet(db, code!, role!, role!);
-    console.log(`added merchant "${name}" (${code}) at ${pin}, first outlet ${role}.`);
-    console.log(`Next: point ${pin} at this server, then make its owner and its first device:`);
+    console.log(`added merchant "${name}" (${code}) at /${currency}/${code}${own ? ` and ${own}` : ""}, first outlet ${role} (/${currency}/${code}/${role!.toLowerCase()}).`);
+    console.log(`Next: ${own ? `point ${own} at this server, then ` : ""}make its owner and its first device:`);
     console.log(`  MERCHANT=${code} npx tsx src/cli.ts create-staff OWN "Owner Name" owner <pin>`);
     console.log(`  MERCHANT=${code} npx tsx src/cli.ts enrollment-code`);
-    console.log("The server starts the new merchant by itself within a minute when it already runs several; the first added merchant needs one restart.");
+    console.log("The server starts the new merchant by itself within a minute.");
   }
 } else if (cmd === "list-merchants") {
   console.log(`${FIRST}  (this server's first merchant: every address not listed below)`);
-  for (const m of await listMerchants(db)) console.log(`${m.id}  "${m.name}"  ${m.host}  ${m.mode}  first outlet ${m.outletName}${m.active ? "" : "  (switched off)"}`);
+  for (const m of await listMerchants(db)) console.log(`${m.id}  "${m.name}"  /${m.currency}/${m.id}${m.host ? `  ${m.host}` : ""}  ${m.mode}  first outlet ${m.outletName}${m.active ? "" : "  (switched off)"}`);
 } else if (cmd === "set-device-limit" && code) {
   const n = code === "none" ? null : Number(code);
   if (n !== null && (!Number.isInteger(n) || n < 1)) usage();

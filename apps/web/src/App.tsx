@@ -28,6 +28,7 @@ import { PricebookEditor } from "./views/PricebookEditor";
 import { TelegramSignIn } from "./views/TelegramSignIn";
 import { Kiosk } from "./views/Kiosk";
 import { go, onRouteChange, routeParts } from "./nav";
+import { BASE } from "./base";
 import "./orderViews";
 import { isTraining } from "./training";
 import { loadShiftRequired, syncShift } from "./shift";
@@ -91,7 +92,7 @@ function useStaffTheme(signedIn: boolean) {
 const SIGNED_IN_ONLY = new Set<string>(["pos", "dashboard", "orders", "settings", "tabs"]);
 type Route = "dashboard" | "settings" | "tabs" | "display" | "pos" | "kitchen" | "queue" | "credit" | "login" | "devices" | "prices" | "printers" | "orders" | "online" | "shop" | "kiosk" | "soundbox" | "manager" | "tg" | "pricebook" | "pair" | "clock";
 const routeFromHash = (): Route => {
-  const h = routeParts()[0] ?? "";
+  const h = routeParts()[0] ?? (BASE ? "shop" : ""); // a shop's own address (rezein.com/sgd/soi19/mber) is its ordering page
   return h === "dashboard" || h === "settings" || h === "tabs" || h === "display" || h === "kitchen" || h === "queue" || h === "credit" || h === "login" || h === "devices" || h === "prices" || h === "printers" || h === "orders" || h === "online" || h === "shop" || h === "kiosk" || h === "soundbox" || h === "manager" || h === "pos" || h === "tg" || h === "pricebook" || h === "pair" || h === "clock" ? h : "manager";
 };
 

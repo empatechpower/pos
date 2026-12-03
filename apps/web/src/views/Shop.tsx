@@ -9,6 +9,7 @@ import { StoresSheet, useStores } from "./StoresSheet";
 import { JoinTabSheet, PageBell, TabScreen, leaveOtherTabs, otherTabSessions, useTab } from "./TabView";
 import "../shopProto.css";
 import { go, onRouteChange, queryParams } from "../nav";
+import { BASE, BASE_OUTLET, MERCHANT_BASE, apiUrl, appPath, atBase } from "../base";
 import { ShopPaynowQr } from "./ShopPaynowQr";
 import { LANGS, detectedLang, greeting, lang, langMode, setLangMode, shortLabel, t, tx, useLang, spotLabel } from "../shopI18n";
 
@@ -129,6 +130,8 @@ const params = queryParams;
  * outlet means the original outlet. Moving around the app afterwards keeps the choice for this visit.
  */
 export const linkOutlet = (): string => {
+  // The outlet in the shop's address (rezein.com/sgd/soi19/mber) decides, always.
+  if (BASE_OUTLET) return BASE_OUTLET;
   const q = params();
   try {
     if (q.has("outlet") || q.has("table")) sessionStorage.setItem("pos.outlet", q.get("outlet") ?? "");
@@ -137,7 +140,7 @@ export const linkOutlet = (): string => {
     return q.get("outlet") ?? "";
   }
 };
-const orderIdFromHash = () => /^\/shop\/order\/([\w-]+)/.exec(location.pathname)?.[1] ?? null;
+const orderIdFromHash = () => /^\/shop\/order\/([\w-]+)/.exec(appPath())?.[1] ?? null;
 
 /** A pale version of a colour, for card backgrounds and chips. */
 export const tint = (hex: string, amount = 0.88) => {
@@ -312,7 +315,7 @@ export const itemName = (p: { name: string; names?: Record<string, string> }) =>
 export const itemMatches = (p: { name: string; altName?: string; names?: Record<string, string> }, needle: string) => [p.name, p.altName ?? "", ...Object.values(p.names ?? {})].some((n) => n.toLowerCase().includes(needle));
 /** A category's name in the language on screen: the merchant's own wording when they wrote one, otherwise the category as entered (the shop's own translation of the common ones, if it has one). */
 export const categoryLabel = (names: Record<string, Record<string, string>> | undefined, c: string, fallback: (c: string) => string = tx) => names?.[c]?.[lang()]?.trim() || fallback(c);
-export const photo = (p: { id: string; imageVersion?: number }) => (p.imageVersion ? `/api/products/${p.id}/image?v=${p.imageVersion}` : null);
+export const photo = (p: { id: string; imageVersion?: number }) => (p.imageVersion ? apiUrl(`/api/products/${p.id}/image?v=${p.imageVersion}`) : null);
 // The card shows the plain lower price; Variants are chosen on the sheet (no ranges on cards).
 const cardPrice = (m: MenuEntry, saving = 0) => {
   if (isCombo(m.options)) return `${formatMoney(m.priceCents)}${saving > 0 ? ` · Save ${formatMoney(saving)}` : ""}`; // a combo is one price; swaps are chosen on the sheet
@@ -390,7 +393,7 @@ export function Shop() {
     const err = p.get("login_error");
     if (err) setLoginError(err === "cancelled" ? "Sign-in was cancelled." : "That sign-in didn't work. Please try again, or use another way.");
     if (!ticket && !err) return;
-    history.replaceState(null, "", "/shop");
+    history.replaceState(null, "", atBase("/shop"));
     if (!ticket) return;
     fetch("/api/shop/auth/ticket", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ticket }) })
       .then(async (r) => {
@@ -496,7 +499,9 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
   const [picking, setPicking] = useState<MenuEntry | null>(null);
   const [promo, setPromo] = useState<AppliedPromo | null>(null);
   const stores = useStores();
+  // A brand's own address with no outlet in it (rezein.com/sgd/soi19) opens on its list of outlets, when it has more than one.
   const [storesOpen, setStoresOpen] = useState(false);
+  useEffect(() => { if (BASE && !BASE_OUTLET && appPath() === "/" && stores && stores.length > 1) setStoresOpen(true); }, [stores]);
   const [editing, setEditing] = useState<BagLine | null>(null);
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
@@ -1907,7 +1912,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
           void (others.length ? leaveOtherTabs(info.outletId, spot) : Promise.resolve()).then(() => tab.join(n)).then((ok) => { setJoining(false); setJoinFailed(!ok); });
         }} />}
       {walletSheet}
-      {storesOpen && stores && <StoresSheet stores={stores} currentId={info.outletId} onClose={() => setStoresOpen(false)} onPick={(id) => { try { sessionStorage.setItem("pos.outlet", id); } catch { /* ignore */ } window.location.href = `/shop?outlet=${encodeURIComponent(id)}`; }} />}
+      {storesOpen && stores && <StoresSheet stores={stores} currentId={info.outletId} onClose={() => setStoresOpen(false)} onPick={(id) => { try { sessionStorage.setItem("pos.outlet", id); } catch { /* ignore */ } window.location.href = MERCHANT_BASE ? `${MERCHANT_BASE}/${encodeURIComponent(id.toLowerCase())}` : `/shop?outlet=${encodeURIComponent(id)}`; }} />}
       {langSheet}
       {tableDialog}
       {picking && hasBuilder(picking.builder) && (
@@ -2023,7 +2028,7 @@ export function Login({ info, welcome, loginError, onGuest, onDone, noGuest, noE
   const { google, microsoft, phone: phoneOn } = info.auth;
   const provider = (p: "google" | "microsoft", on: boolean, label: string) => {
     if (!on) return setErr(tx("{label} sign-in isn't set up for this shop yet. Please use Email, or continue as guest.", { label }));
-    location.href = `/api/shop/auth/oauth/${p}/start`;
+    location.href = apiUrl(`/api/shop/auth/oauth/${p}/start`);
   };
 
   async function start() {

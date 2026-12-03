@@ -1,3 +1,4 @@
+import { STORE_SUFFIX } from "./base";
 import type { DisplayState } from "@pos/core";
 import { deviceHeader } from "./device";
 
@@ -7,7 +8,7 @@ import { deviceHeader } from "./device";
  *  - another browser window on the same device (a second monitor): BroadcastChannel;
  *  - a fallback for browsers without it: a localStorage write that the other window hears.
  */
-const CHANNEL = "rezein-display";
+const CHANNEL = `rezein-display${STORE_SUFFIX}`; // one per merchant (base.ts)
 const KEY = "rezein-display-state";
 /** "1" once this till has a customer screen linked through the server. */
 const LINKED = "rezein-display-linked";

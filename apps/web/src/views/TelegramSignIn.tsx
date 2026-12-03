@@ -1,3 +1,4 @@
+import { atBase } from "../base";
 import { queryParams } from "../nav";
 import { useEffect, useState } from "react";
 import { adoptSession, type StaffInfo } from "../auth";
@@ -19,7 +20,7 @@ export function TelegramSignIn() {
       const j = (await res.json()) as { deviceToken: string; deviceId: string; token: string; staff: StaffInfo; to: string };
       await adoptLinkedDevice(j.deviceToken, j.deviceId);
       adoptSession(j.token, j.staff);
-      location.replace(`/${j.to}`);
+      location.replace(atBase(`/${j.to}`));
       location.reload();
     })();
     return () => {

@@ -1,3 +1,4 @@
+import { STORE_SUFFIX } from "./base";
 import { currentStaff } from "./auth";
 import { currentShiftId } from "./shift";
 import { deleteDB, openDB, type DBSchema, type IDBPDatabase } from "idb";
@@ -20,8 +21,8 @@ let dbPromise: Promise<IDBPDatabase<PosDB>> | null = null;
 // Practice mode has a store of its own: what is practised never mixes with real orders.
 const db = () =>
   (dbPromise ??= (async () => {
-    if (practiceResetRequested()) await deleteDB("pos-training");
-    return openDB<PosDB>(isTraining() ? "pos-training" : "pos", 1, {
+    if (practiceResetRequested()) await deleteDB("pos-training" + STORE_SUFFIX);
+    return openDB<PosDB>((isTraining() ? "pos-training" : "pos") + STORE_SUFFIX, 1, {
       upgrade(d) {
         const events = d.createObjectStore("events", { keyPath: "id" });
         events.createIndex("bySynced", "synced");

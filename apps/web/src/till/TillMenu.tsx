@@ -1,3 +1,4 @@
+import { apiUrl } from "../base";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { askConfirm } from "../proto/confirm";
 import { createPortal } from "react-dom";
@@ -174,7 +175,7 @@ export function TillMenu({ menu, qtyOf, onAdd, onDiscount, onFn, editing }: { me
           if (c.kind === "fn") { const [name, icon, hint] = FN_TILES[c.id]; return <button key={i} data-i={i} className="tile shortcut" style={outline} onClick={onTile(() => onFn?.(c.id))}><strong>{name}</strong><span className="tdesc">{icon}</span><small>{hint}</small>{x}</button>; }
           const m = c.item;
           const q = editMode ? 0 : qtyOf(m.id);
-          const photo = m.imageVersion ? `/api/products/${m.id}/image?v=${m.imageVersion}` : null;
+          const photo = m.imageVersion ? apiUrl(`/api/products/${m.id}/image?v=${m.imageVersion}`) : null;
           const badge = q > 0 ? <span className="qtybadge">{q}</span> : null;
           if (photo) return (
             <button key={i} data-i={i} className={`tile photo${q ? " inorder" : ""}${m.soldOut ? " soldout" : ""}`} style={outline} onClick={onTile(() => onAdd(m))}>
