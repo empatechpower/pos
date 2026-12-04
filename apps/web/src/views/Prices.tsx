@@ -130,7 +130,7 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
           ))}
         </select>
       </label>
-      <p><a href={`/pricebook/${book.id}`}>Edit all items in a table →</a></p>
+      <p><a href="/pricebook/all"><b>Price table: every item in every price list →</b></a> · <a href={`/pricebook/${book.id}`}>Edit {book.name} only (with member prices and on/off) →</a></p>
       <div className="row">
         {book.id !== catalog.defaultPricebookId && (
           <button className="secondary sm" onClick={() => void send("PUT", "default-pricebook", { pricebookId: book.id }, `${book.name} is now the default.`)}>Make default</button>

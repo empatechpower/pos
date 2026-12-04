@@ -1325,6 +1325,16 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     });
 
     /** Edit many items in one pricebook at once: { prices: { itemId: cents | null }, off: { itemId: true | false } }. All or nothing. */
+    /** The price table: prices in several pricebooks in one go ({ books: { [pricebookId]: { [productId]: cents or null } } }), all or none. */
+    app.post<{ Body: { books?: Record<string, Record<string, number | null>> } }>("/api/catalog/prices", manage, async (req, reply) => {
+      const books = req.body?.books;
+      if (!books || typeof books !== "object" || Array.isArray(books) || Object.values(books).some((b) => !b || typeof b !== "object" || Array.isArray(b))) return reply.code(400).send({ error: "send { books: { pricebookId: { productId: cents or null } } }" });
+      if (Object.values(books).reduce((n, b) => n + Object.keys(b).length, 0) > 20_000) return reply.code(400).send({ error: "too many prices in one go" });
+      const r = await catalogAdmin.bulkPrices(books);
+      if (!r.ok) return reply.code(409).send({ error: "not_saved", problems: r.problems });
+      await audit(db, merchantId, req.staff!.id, "catalog.prices_table", { books: Object.fromEntries(Object.entries(books).map(([k, v]) => [k, Object.keys(v).length])) });
+      return { ok: true, version: r.version, ...r.detail };
+    });
     app.post<{ Params: { id: string }; Body: { prices?: Record<string, number | null>; off?: Record<string, boolean>; memberPrices?: Record<string, number | null> } }>("/api/catalog/pricebooks/:id/bulk", manage, async (req, reply) => {
       const { prices, off, memberPrices } = req.body ?? {};
       if ((!prices && !off && !memberPrices) || Object.keys(prices ?? {}).length + Object.keys(off ?? {}).length + Object.keys(memberPrices ?? {}).length > 2000) return bad(reply, "send prices, memberPrices and/or off, up to 2000 changes");

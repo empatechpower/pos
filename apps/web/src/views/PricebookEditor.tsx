@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { formatMoney, type Catalog } from "@pos/core";
 import { hasPerm, authHeader, useStaff } from "../auth";
 import { markDeviceRejected } from "../device";
+import { PriceTable } from "./PriceTable";
 
 /** "2.2" -> 220, "0" -> 0 (free is a real price), "" -> null (no price). Anything else is not valid. */
 function parsePrice(text: string): number | null | "bad" {
@@ -16,6 +17,12 @@ function parsePrice(text: string): number | null | "bad" {
  * and the whole set goes in as one step (all of it or none).
  */
 export function PricebookEditor({ catalog, bookId }: { catalog: Catalog; bookId: string }) {
+  // /pricebook/all: every price list side by side (PriceTable.tsx).
+  if (bookId === "all") return <PriceTable catalog={catalog} />;
+  return <OneBook catalog={catalog} bookId={bookId} />;
+}
+
+function OneBook({ catalog, bookId }: { catalog: Catalog; bookId: string }) {
   const staff = useStaff();
   const book = catalog.pricebooks.find((b) => b.id === bookId);
   const [price, setPrice] = useState<Record<string, string>>({});

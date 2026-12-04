@@ -235,6 +235,36 @@ export class PgCatalogStore implements CatalogStore {
    * Change many items in one pricebook in one step: a price in cents (0 is a real price), null to remove the price, and/or
    * on or off. Either everything is applied or nothing is.
    */
+  /**
+   * Prices in several pricebooks at once, from the price table (every item, a column per pricebook): all of them go in, or none.
+   * A price of null takes the item's price out of that pricebook. Member prices left above a lowered price are refused.
+   */
+  bulkPrices(books: Record<string, Record<string, number | null>>) {
+    return this.change(async (c) => {
+      const m = this.merchantId;
+      const known = new Set((await c.query("SELECT id FROM products WHERE merchant_id=$1", [m])).rows.map((r) => r.id as string));
+      const ids = new Set((await c.query("SELECT id FROM pricebooks WHERE merchant_id=$1", [m])).rows.map((r) => r.id as string));
+      let priced = 0, cleared = 0;
+      for (const [book, prices] of Object.entries(books)) {
+        if (!ids.has(book)) throw new ChangeError(`pricebook ${book} not found`);
+        for (const [pid, cents] of Object.entries(prices)) {
+          if (!known.has(pid)) throw new ChangeError(`unknown item ${pid}`);
+          if (cents === null) { await c.query("DELETE FROM pricebook_prices WHERE merchant_id=$1 AND pricebook_id=$2 AND product_id=$3", [m, book, pid]); cleared++; continue; }
+          if (!Number.isSafeInteger(cents) || cents < 0 || cents > 10_000_000) throw new ChangeError(`invalid price for ${pid}`);
+          const r = await c.query(
+            `INSERT INTO pricebook_prices (merchant_id,pricebook_id,product_id,price_cents) VALUES ($1,$2,$3,$4)
+             ON CONFLICT (merchant_id,pricebook_id,product_id) DO UPDATE SET price_cents=EXCLUDED.price_cents RETURNING member_price_cents`,
+            [m, book, pid, cents],
+          );
+          const member = r.rows[0]?.member_price_cents;
+          if (member !== null && member !== undefined && Number(member) > cents) throw new ChangeError(`${pid}: its member price is above the new price; lower the member price first`);
+          priced++;
+        }
+      }
+      return { priced, cleared };
+    });
+  }
+
   bulkUpdate(pricebookId: string, edits: { prices?: Record<string, number | null>; off?: Record<string, boolean>; memberPrices?: Record<string, number | null> }) {
     return this.change(async (c) => {
       const m = this.merchantId;

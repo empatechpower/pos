@@ -152,6 +152,8 @@ if (cmd === "add-merchant") {
   const pairs = process.argv.slice(3).filter((a, i, all) => a.includes("=") && all[i - 1] !== "--only").map((a) => { const [k, v = ""] = a.split("="); const [id, ...name] = v.split(":"); return { outlet: k!.trim().toUpperCase(), id: id!.trim(), name: name.join(":").trim() || k!.trim().toUpperCase() }; });
   if (!pairs.length) { console.error("usage: MERCHANT=<id> npx tsx src/cli.ts import-rewardly <OUTLET>=<rewardly outlet id>[:<name>] [<OUTLET>=<id>[:<name>] ...] [--same-menu] [--only <Category>=<OUTLET>,...] [--apply]"); await db.end(); process.exit(1); }
   const store = new PgCatalogStore(db, config.businessId);
+  // A merchant added a moment ago has no menu yet (the server makes its empty one when it starts it, within a minute): make it here.
+  if (chosen) { const { emptyCatalog } = await import("./tenants.js"); await store.ensureSeeded(emptyCatalog()); }
   const menus = [];
   for (const p of pairs) menus.push({ outlet: p.outlet, menu: await fetchRewardlyMenu(p.id) });
   // --same-menu: every outlet sells everything; --only <Category>=<OUTLET>[,<OUTLET>]: that category at those outlets only.
