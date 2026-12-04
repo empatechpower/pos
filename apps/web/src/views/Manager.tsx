@@ -468,12 +468,13 @@ function UploadMembers({ onDone }: { onDone: () => void }) {
   );
 }
 
-type TgStatus = { configured: boolean; bot?: string | null; linked: { telegramId: string; name: string | null; staffName: string; role: string; since: string }[] };
+type TgStatus = { configured: boolean; bot?: string | null; linked: { telegramId: string; name: string | null; staffName: string; role: string; since: string }[]; groups?: { chatId: string; title: string | null; since: string }[] };
 
 /** Connect a person's Telegram to their staff sign-in, so they can run the shop's prices by chatting with the bot. */
 function TelegramPanel() {
   const [st, setSt] = useState<TgStatus | null>(null);
   const [code, setCode] = useState<{ code: string; minutes: number; bot: string | null } | null>(null);
+  const [groupCode, setGroupCode] = useState<{ code: string; minutes: number; bot: string | null } | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const load = useCallback(async () => {
     const r = await staffFetch("/api/telegram/status");
@@ -488,6 +489,19 @@ function TelegramPanel() {
     if ("problem" in r) return setMsg(r.problem);
     if (!r.res.ok) return setMsg("Could not make a code.");
     setCode((await r.res.json()) as { code: string; minutes: number; bot: string | null });
+  }
+  async function makeGroupCode() {
+    setMsg(null);
+    const r = await staffFetch("/api/telegram/group-code", { method: "POST", body: {} });
+    if ("problem" in r) return setMsg(r.problem);
+    if (!r.res.ok) return setMsg("Could not make a code.");
+    setGroupCode((await r.res.json()) as { code: string; minutes: number; bot: string | null });
+  }
+  async function unlinkGroup(id: string) {
+    if (!(await askConfirm({ title: "Stop sending alerts to this group?", message: "The shop's alerts will no longer go to this Telegram group. Managers who linked their own Telegram still get them.", ok: "Stop", cancel: "Keep" }))) return;
+    const r = await staffFetch(`/api/telegram/groups/${id}`, { method: "DELETE" });
+    if ("problem" in r) return setMsg(r.problem);
+    void load();
   }
   async function unlink(id: string) {
     if (!(await askConfirm({ title: "Disconnect Telegram?", message: "Disconnect this Telegram account? It will no longer be able to change prices.", ok: "Disconnect", cancel: "Keep" }))) return;
@@ -525,6 +539,18 @@ function TelegramPanel() {
           <button className="secondary sm" onClick={() => void unlink(l.telegramId)}>Disconnect</button>
         </div>
       ))}
+      <div className="tab" style={{ display: "block", marginTop: 14 }}>
+        <b>Alerts in a Telegram group</b>
+        <p className="muted">The shop's alerts (printers, kitchen screens, PayNow mailboxes, tables) go to every manager and owner who connected their Telegram above, and to any group linked here. To link a group: add {st.bot ? <b>@{st.bot}</b> : "the bot"} to the group, press the button, and send the code in the group as <b>/linkgroup CODE</b>. Only a manager or owner whose own Telegram is connected can do it.</p>
+        <button className="primary sm" onClick={() => void makeGroupCode()}>Link a group</button>
+        {groupCode && <p>Send <b style={{ fontSize: "1.2em" }}>/linkgroup {groupCode.code}</b> in the group within {groupCode.minutes} minutes. It works once.</p>}
+        {(st.groups ?? []).length === 0 ? <p className="muted">No group yet.</p> : (st.groups ?? []).map((g) => (
+          <div key={g.chatId} className="row" style={{ alignItems: "center" }}>
+            <span style={{ flex: 1 }}><b>{g.title ?? "A group"}</b> <span className="muted">· since {new Date(g.since).toLocaleDateString()}</span></span>
+            <button className="secondary sm" onClick={() => void unlinkGroup(g.chatId)}>Stop</button>
+          </div>
+        ))}
+      </div>
     </div>
   );
 }

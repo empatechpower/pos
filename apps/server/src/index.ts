@@ -8,7 +8,8 @@ import { buildApp } from "./app.js";
 import { PgCatalogStore, StaticCatalogStore } from "./catalog.js";
 import { BrandStore } from "./brand.js";
 import { loadIntegrations } from "./integrations.js";
-import { setupTelegramWebhook } from "./telegram.js";
+import { setupTelegramWebhook, type TgUpdate } from "./telegram.js";
+import { telegramDispatcher } from "./telegramRouter.js";
 import { seedCatalog } from "./catalogSeed.js";
 import { loadBaileyPatch } from "./seed.js";
 import { PrintStore } from "./print.js";
@@ -99,7 +100,10 @@ async function startMerchant(m: Merchant, isFirst: boolean) {
       await pgCatalog.ensureSeeded(emptyCatalog()); // a new merchant starts with no items, never with another merchant's menu
     }
   }
-  const integrations = isFirst ? loadIntegrations(process.env) : loadIntegrations({ PUBLIC_URL: publicUrlOf(m) } as NodeJS.ProcessEnv);
+  // The Telegram bot is Rezein's one shared bot (QA E-3): every merchant uses it. Who may use it for a merchant is that merchant's own
+  // links; the first merchant's TELEGRAM_ADMIN_IDS / TELEGRAM_MANAGER_IDS are its own and never given to another.
+  const shared = { TELEGRAM_BOT_TOKEN: process.env.TELEGRAM_BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET: process.env.TELEGRAM_WEBHOOK_SECRET };
+  const integrations = isFirst ? loadIntegrations(process.env) : loadIntegrations({ PUBLIC_URL: publicUrlOf(m), ...shared } as NodeJS.ProcessEnv);
   const app = await buildApp({ config, store, db, catalog: pgCatalog ?? new StaticCatalogStore(seedCatalog()), catalogAdmin: pgCatalog ?? undefined, print: db ? new PrintStore(db, m.id) : undefined, trustProxy, integrations, env, ...(isFirst ? { platform } : {}) });
   // In production one service serves both the API and the built web app (same address, so sign-in redirects and
   // payment webhooks all land in one place). Skipped in development, where Vite serves the web app.
@@ -137,6 +141,14 @@ async function startMerchant(m: Merchant, isFirst: boolean) {
 const port = Number(process.env.PORT ?? 8787);
 const firstApp = await startMerchant(first, true);
 await firstApp.ready();
+// Telegram sends every update to the first merchant's address; each one is handed to the merchant it is for (telegramRouter.ts).
+const telegramHandlers = new Map<string, (u: TgUpdate) => Promise<void>>();
+const handlerOf = (a: unknown) => (a as { telegramHandle?: (u: TgUpdate) => Promise<void> }).telegramHandle;
+if (db) {
+  const tg = loadIntegrations(process.env).telegram;
+  const api = async (method: string, body: object) => { if (!tg) return; await fetch(`https://api.telegram.org/bot${tg.token}/${method}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(5000) }).catch(() => undefined); };
+  (firstApp as unknown as { telegramDispatch?: (u: TgUpdate) => Promise<boolean> }).telegramDispatch = telegramDispatcher(db, first, telegramHandlers, api);
+}
 // One server for every merchant. Each request goes to its merchant's application: by the path (/sgd/soi19/...), or else by the web
 // address it came to; anything else is the first merchant's, so a server with one merchant runs exactly as it always has.
 const apps = new Map<string, Handler>();
@@ -149,6 +161,7 @@ const bring = async (m: Merchant) => {
     const handler: Handler = (req, res) => a.routing(req, res);
     if (m.host) apps.set(m.host, handler);
     brands.set(m.id, { currency: m.currency, handler });
+    const tgh = handlerOf(a); if (tgh) telegramHandlers.set(m.id, tgh);
     running.add(m.id);
     firstApp.log.info({ merchant: m.id, host: m.host || null, path: `/${m.currency}/${m.id}` }, "merchant started");
   } catch (err) {

@@ -21,13 +21,15 @@ import { FailureLimiter } from "./rateLimit.js";
 type Button = { text: string; callback_data?: string; url?: string };
 interface TgUser { id: number; first_name?: string; username?: string }
 interface TgPhoto { file_id: string; file_size?: number; width?: number; height?: number }
-interface TgMessage { message_id: number; chat: { id: number; type: string }; from?: TgUser; text?: string; caption?: string; photo?: TgPhoto[]; document?: { file_id: string; file_size?: number; mime_type?: string } }
+interface TgMessage { message_id: number; chat: { id: number; type: string; title?: string }; from?: TgUser; text?: string; caption?: string; photo?: TgPhoto[]; document?: { file_id: string; file_size?: number; mime_type?: string } }
 interface TgCallback { id: string; from: TgUser; message?: TgMessage; data?: string }
 export interface TgUpdate { message?: TgMessage; callback_query?: TgCallback }
 
 export interface TelegramDeps {
   db: Db;
   merchantId: string;
+  /** The shop's name, as the bot says it (one bot serves every merchant, so it says whose shop it is speaking for). */
+  merchantName?: string;
   outletId: string;
   integ: Integrations;
   cat: PgCatalogStore;
@@ -163,6 +165,7 @@ export async function setupTelegramWebhook(integ: Integrations, log: (m: string)
       { command: "edit", description: "Open the web page to edit all items" },
       { command: "pricebooks", description: "List pricebooks and channels" },
       { command: "items", description: "Find an item and its prices" },
+      { command: "shop", description: "Choose which shop to work on" },
       { command: "rename", description: "Rename an item or category" },
       { command: "sales", description: "Sales totals for a day or period" },
       { command: "orders", description: "Orders as a spreadsheet file" },
@@ -201,7 +204,10 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
       `SELECT DISTINCT l.chat_id FROM telegram_links l JOIN staff s ON s.id = l.staff_id WHERE l.merchant_id=$1 AND s.active ${all ? "" : "AND s.role IN ('owner','manager')"}`,
       [d.merchantId],
     );
-    for (const row of r.rows) await send(Number(row.chat_id), text);
+    // One bot serves every shop, so a message says which shop it is about. Each shop's own Telegram groups get it too (QA E-3).
+    const said = `${merchantLabel}: ${text}`;
+    for (const row of r.rows) await send(Number(row.chat_id), said);
+    for (const g of (await d.db.query("SELECT chat_id FROM telegram_groups WHERE merchant_id=$1", [d.merchantId])).rows) await send(Number(g.chat_id), said);
   };
 
   /**
@@ -256,7 +262,7 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
     }
   };
 
-  const merchantLabel = d.merchantId;
+  const merchantLabel = d.merchantName ?? d.merchantId;
   const linkFails = new FailureLimiter(8, 10 * 60_000);
   const redeemFails = new FailureLimiter(10, 10 * 60_000);
   // A name typed with /newpricebook waits here for the channel kind to be chosen. Lost on a restart, which only means asking again.
@@ -349,7 +355,8 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
         `/sales today (or yesterday, week, month, or a date) : sales totals and top items\n` +
         `/tabs : open tables, with buttons to release, record cash or close\n` +
         `/move Table 5 to Table 8 : move a tab to another table\n` +
-        `/orders week : the orders as a spreadsheet file\n\n` +
+        `/orders week : the orders as a spreadsheet file\n` +
+        `/shop : if you work for more than one shop, choose which one I work on\n\n` +
         `A price of 0 is allowed: that item sells for free. To stop selling an item in a pricebook, use /off.`,
     );
 
@@ -513,6 +520,8 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
   // ---- messages -----------------------------------------------------------------------------------
 
   async function onMessage(m: TgMessage) {
+    // In a group, the bot only answers /linkgroup: a group is where a shop's alerts go, not where its menu is changed (QA E-3).
+    if (m.chat.type !== "private" && m.from && /^\/linkgroup(@\S+)?(\s|$)/i.test(m.text?.trim() ?? "")) return linkGroup(m);
     if (m.chat.type !== "private" || !m.from) return;
     const chatId = m.chat.id;
     const fileId = m.photo?.length ? [...m.photo].filter((x) => !x.file_size || x.file_size <= MAX_PHOTO_BYTES).sort((a, b) => (b.file_size ?? 0) - (a.file_size ?? 0))[0]?.file_id : m.document?.mime_type?.startsWith("image/") && (m.document.file_size ?? 0) <= MAX_PHOTO_BYTES ? m.document.file_id : undefined;
@@ -679,6 +688,23 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
     }
   }
 
+  /**
+   * /linkgroup CODE, sent in a Telegram group by someone linked to this shop as a manager or owner, with a code made under Manager >
+   * Telegram: from then on the shop's alerts go to that group too.
+   */
+  async function linkGroup(m: TgMessage) {
+    const code = (m.text ?? "").trim().split(/\s+/)[1]?.toUpperCase().replace(/[^A-Z0-9]/g, "") ?? "";
+    const key = `g${m.from!.id}`;
+    if (linkFails.blocked(key)) return send(m.chat.id, "Too many wrong codes. Wait ten minutes and try again.");
+    const who = await linkedStaff(m.from!.id, m.from);
+    if (!who || !can(who.role, "catalog.manage")) return send(m.chat.id, `Only a manager or the owner of ${merchantLabel}, with their own Telegram linked to the shop, can link a group.`);
+    const used = await d.db.query("UPDATE telegram_codes SET used_at=now() WHERE code_hash=$1 AND merchant_id=$2 AND kind='group' AND used_at IS NULL AND expires_at > now() RETURNING staff_id", [sha256(code), d.merchantId]);
+    if (!used.rows[0]) { linkFails.fail(key); return send(m.chat.id, "That code is wrong or has expired. Make a new one under Manager > Telegram > Link a group."); }
+    await d.db.query("INSERT INTO telegram_groups (merchant_id, chat_id, title, linked_by) VALUES ($1,$2,$3,$4) ON CONFLICT (merchant_id, chat_id) DO UPDATE SET title=EXCLUDED.title", [d.merchantId, m.chat.id, m.chat.title ?? null, who.staffId]);
+    await audit(d.db, d.merchantId, who.staffId, "telegram.group_link", { chatId: String(m.chat.id), title: m.chat.title ?? null });
+    return send(m.chat.id, `This group now gets ${merchantLabel}'s alerts (printers, kitchen screens, PayNow mailboxes, tables).`);
+  }
+
   async function onCallback(q: TgCallback) {
     await api("answerCallbackQuery", { callback_query_id: q.id });
     const chatId = q.message?.chat.id;
@@ -771,6 +797,13 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
     }
   }
 
+  /** This shop's answer to one update from Telegram (also called for updates the server routed here from the shared bot's address). */
+  const handleUpdate = async (u: TgUpdate) => {
+    if (u.callback_query) await onCallback(u.callback_query);
+    else if (u.message) await onMessage(u.message);
+  };
+  (app as unknown as { telegramHandle?: (u: TgUpdate) => Promise<void> }).telegramHandle = handleUpdate;
+
   // ---- routes -------------------------------------------------------------------------------------
 
   /** Telegram posts every message here. The secret header proves it is Telegram; anything else is refused. */
@@ -782,8 +815,9 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
     // Show "typing…" at once so a slow reply does not look like silence. Best effort: one try, never waited for.
     if (u.message?.chat.type === "private") void api("sendChatAction", { chat_id: u.message.chat.id, action: "typing" }, 1);
     try {
-      if (u.callback_query) await onCallback(u.callback_query);
-      else if (u.message) await onMessage(u.message);
+      // One bot for every shop: the server first sends the update to the shop it is for (telegramRouter.ts); false = it is this shop's.
+      const dispatch = (app as unknown as { telegramDispatch?: (u: TgUpdate) => Promise<boolean> }).telegramDispatch;
+      if (!dispatch || !(await dispatch(u))) await handleUpdate(u);
     } catch (e) {
       console.error("[telegram] error handling an update:", e instanceof Error ? e.message : e);
     }
@@ -791,6 +825,21 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
   });
 
   let botName: string | undefined;
+  /** Link a Telegram group to this shop: a one-time code to send in the group as /linkgroup CODE, after adding the bot to it. */
+  app.post("/api/telegram/group-code", { preHandler: d.needs("catalog.manage") as never }, async (req, reply) => {
+    if (!t) return reply.code(404).send({ error: "telegram_not_set_up" });
+    const code = newCode();
+    await d.db.query("INSERT INTO telegram_codes (code_hash, merchant_id, staff_id, kind, expires_at) VALUES ($1,$2,$3,'group', now() + make_interval(mins => $4))", [sha256(code), d.merchantId, req.staff!.id, LINK_MINUTES]);
+    if (!botName) botName = (await api("getMe", {})).result?.username;
+    return { code, minutes: LINK_MINUTES, bot: botName ?? null };
+  });
+  app.delete<{ Params: { chatId: string } }>("/api/telegram/groups/:chatId", { preHandler: d.needs("catalog.manage") as never }, async (req, reply) => {
+    if (!/^-?\d+$/.test(req.params.chatId)) return reply.code(400).send({ error: "bad_id" });
+    const r = await d.db.query("DELETE FROM telegram_groups WHERE merchant_id=$1 AND chat_id=$2", [d.merchantId, req.params.chatId]);
+    if (!r.rowCount) return reply.code(404).send({ error: "not_linked" });
+    await audit(d.db, d.merchantId, req.staff!.id, "telegram.group_unlink", { chatId: req.params.chatId });
+    return { ok: true };
+  });
   app.get("/api/telegram/status", { preHandler: d.needs("catalog.manage") as never }, async () => {
     if (!t) return { configured: false, linked: [] };
     if (!botName) botName = (await api("getMe", {})).result?.username;
@@ -798,7 +847,8 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
       `SELECT l.telegram_id, l.name, l.created_at, s.name AS staff_name, s.role FROM telegram_links l JOIN staff s ON s.id=l.staff_id WHERE l.merchant_id=$1 ORDER BY l.created_at`,
       [d.merchantId],
     );
-    return { configured: true, bot: botName ?? null, linked: r.rows.map((x) => ({ telegramId: String(x.telegram_id), name: x.name as string | null, staffName: x.staff_name as string, role: x.role as string, since: x.created_at as Date })) };
+    return { configured: true, bot: botName ?? null, linked: r.rows.map((x) => ({ telegramId: String(x.telegram_id), name: x.name as string | null, staffName: x.staff_name as string, role: x.role as string, since: x.created_at as Date })),
+      groups: (await d.db.query("SELECT chat_id, title, created_at FROM telegram_groups WHERE merchant_id=$1 ORDER BY created_at", [d.merchantId])).rows.map((g) => ({ chatId: String(g.chat_id), title: (g.title as string | null) ?? null, since: g.created_at as Date })) };
   });
 
   // ---- signing in at a till by scanning its QR code in Telegram (decision Q9: sign-in that doubles as clock-in) ----

@@ -1153,7 +1153,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     timer.unref();
     app.addHook("onClose", async () => clearInterval(timer));
   }
-  if (catalogAdmin) registerTelegram(app, { db, merchantId, outletId: config.outletName, needsDevice, integ: integrations ?? { publicUrl: "" }, cat: catalogAdmin as PgCatalogStore, needs, reports: { sales: salesReport, orders: ordersReport, today: () => dayOf(Date.now()), hour: () => hourOf(Date.now()) }, tabs: {
+  if (catalogAdmin) registerTelegram(app, { db, merchantId, merchantName: config.name, outletId: config.outletName, needsDevice, integ: integrations ?? { publicUrl: "" }, cat: catalogAdmin as PgCatalogStore, needs, reports: { sales: salesReport, orders: ordersReport, today: () => dayOf(Date.now()), hour: () => hourOf(Date.now()) }, tabs: {
       open: () => tabs.openSummary(),
       view: async (id) => { try { return (await tabs.view(id, "")) as never; } catch { return null; } },
       release: async (id, staffId) => { await tabs.release_(id); await audit(db, merchantId, staffId, "tab.release", { tab: id, via: "telegram" }); },

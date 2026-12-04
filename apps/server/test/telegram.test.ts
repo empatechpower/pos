@@ -505,7 +505,7 @@ describe("menu changes and reports by Telegram (for an AI assistant working Tele
     expect(await run()).toBe(true);
     const out = sent.slice(start).filter((x) => x.method === "sendMessage").map((x) => x.body.text as string);
     expect(out.length).toBeGreaterThan(0);
-    expect(out[0]).toMatch(/^End of day\nSales for today/);
+    expect(out[0]).toMatch(/^Bailey & Patch: End of day\nSales for today/); // one bot for every shop: it says which shop
     expect(await run()).toBe(false); // already sent for today
   });
 
