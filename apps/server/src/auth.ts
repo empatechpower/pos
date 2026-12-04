@@ -7,12 +7,14 @@ const scrypt = promisify(scryptCb) as (pw: string, salt: Buffer, len: number) =>
 export type Role = "cashier" | "manager" | "owner" | "agent";
 export type Permission = "print.manage" | "print.reprint" | "catalog.manage" | "device.manage" | "wallet.read" | "wallet.topup" | "wallet.spend" | "wallet.refund" | "audit.read" | "staff.manage"
   /** Approving on the spot what a cashier otherwise needs a manager's PIN for: refunds and voids, discounts above the cashier's limit, closing a shift whose cash does not match. */
-  | "order.refund" | "discount.approve" | "shift.approve";
+  | "order.refund" | "discount.approve" | "shift.approve"
+  /** The finer till permissions (Revel's list): take the tax off an order, put cash in or take it out of the drawer, stay signed in. */
+  | "tax.remove" | "drawer.cash" | "session.stay";
 
 const DEFAULTS: Record<Role, Permission[]> = {
   cashier: ["wallet.read", "wallet.topup", "wallet.spend", "print.reprint"],
-  manager: ["wallet.read", "wallet.topup", "wallet.spend", "wallet.refund", "audit.read", "device.manage", "catalog.manage", "print.manage", "print.reprint", "order.refund", "discount.approve", "shift.approve"],
-  owner: ["wallet.read", "wallet.topup", "wallet.spend", "wallet.refund", "audit.read", "device.manage", "catalog.manage", "print.manage", "print.reprint", "staff.manage", "order.refund", "discount.approve", "shift.approve"],
+  manager: ["wallet.read", "wallet.topup", "wallet.spend", "wallet.refund", "audit.read", "device.manage", "catalog.manage", "print.manage", "print.reprint", "order.refund", "discount.approve", "shift.approve", "tax.remove", "drawer.cash"],
+  owner: ["wallet.read", "wallet.topup", "wallet.spend", "wallet.refund", "audit.read", "device.manage", "catalog.manage", "print.manage", "print.reprint", "staff.manage", "order.refund", "discount.approve", "shift.approve", "tax.remove", "drawer.cash", "session.stay"],
   // An AI helper or script: change the menu and prices, read reports and credit, reprint tickets. It can never move money,
   // freeze credit, manage devices or printers, or create staff.
   agent: ["wallet.read", "audit.read", "catalog.manage", "print.reprint"],
@@ -32,9 +34,12 @@ export const rolePermissions = (role: Role, merchantId?: string | null): Permiss
 /** The permissions an owner can switch for a role, in the words the settings screen shows. Selling itself (signing in, taking payment) is never switched off. */
 /** `family`: on the till, or in the back office. Revel keeps the two apart (POS role permissions, console permission sets); so do we. */
 export const PERMISSION_OPTIONS: Array<{ id: Permission; label: string; help: string; roles: Array<"cashier" | "manager">; family: "till" | "office" }> = [
-  { id: "order.refund", label: "Refund and void orders", help: "Without it, a manager's code and PIN is asked for each time.", roles: ["cashier", "manager"], family: "till" },
+  { id: "order.refund", label: "Refund and void orders, and void an item already sent", help: "Without it, a manager's code and PIN is asked for each time.", roles: ["cashier", "manager"], family: "till" },
   { id: "discount.approve", label: "Give any discount or change a price", help: "Without it, discounts above the cashier's limit need a manager's code and PIN.", roles: ["cashier", "manager"], family: "till" },
   { id: "shift.approve", label: "Close a shift whose cash does not match, and close other people's shifts", help: "Without it, a manager approves the difference.", roles: ["cashier", "manager"], family: "till" },
+  { id: "tax.remove", label: "Take the tax off an order", help: "Only where the country's tax rules allow it. Without it, a manager's code and PIN is asked for.", roles: ["cashier", "manager"], family: "till" },
+  { id: "drawer.cash", label: "Put cash in or take cash out of the drawer", help: "Without it, a manager's code and PIN is asked for each time.", roles: ["cashier", "manager"], family: "till" },
+  { id: "session.stay", label: "Stay signed in (the till does not lock by itself)", help: "For a till one person runs all day. Others are signed out after the shop's idle minutes.", roles: ["cashier", "manager"], family: "till" },
   { id: "wallet.topup", label: "Top up member credit and add members", help: "", roles: ["cashier", "manager"], family: "till" },
   { id: "print.reprint", label: "Reprint receipts and kitchen tickets, open the cash drawer", help: "", roles: ["cashier", "manager"], family: "till" },
   { id: "audit.read", label: "See the back-office reports and the audit log", help: "", roles: ["cashier", "manager"], family: "office" },
@@ -111,20 +116,24 @@ export function setRolePermissions(role: "cashier" | "manager", perms: readonly 
   TABLES.set(merchantId, t);
   return rolePermissions(role, merchantId);
 }
+/** The permissions a shop could set before tax.remove, drawer.cash and session.stay existed (4 Dec 2026): a choice saved then knows only these. */
+const KNOWN_BEFORE_4_DEC = ["order.refund", "discount.approve", "shift.approve", "wallet.topup", "print.reprint", "audit.read", "catalog.manage", "wallet.refund", "device.manage", "print.manage"];
 /** Back to the defaults: for one merchant, or (tests) for all. */
 export function resetRolePermissions(merchantId?: string): void { if (merchantId) { TABLES.set(merchantId, fresh()); CUSTOM.delete(merchantId); } else { TABLES.clear(); CUSTOM.clear(); } }
 /** The shop's saved choice, read when its application starts. Nothing saved = the defaults. */
 export async function loadRolePermissions(db: Db, merchantId: string): Promise<void> {
   resetRolePermissions(merchantId);
   const r = await db.query("SELECT value FROM merchant_settings WHERE merchant_id=$1 AND key='permissions'", [merchantId]);
-  const v = (r.rows[0]?.value ?? null) as { cashier?: unknown; manager?: unknown } | null;
-  if (Array.isArray(v?.cashier)) setRolePermissions("cashier", v!.cashier as string[], merchantId);
-  if (Array.isArray(v?.manager)) setRolePermissions("manager", v!.manager as string[], merchantId);
-  const named = (v as { custom?: unknown } | null)?.custom;
-  if (Array.isArray(named)) setCustomRoles(merchantId, named);
+  const v = (r.rows[0]?.value ?? null) as { cashier?: unknown; manager?: unknown; custom?: unknown; known?: unknown } | null;
+  // A permission added since the shop saved its choice starts as its default, so nobody loses (or gains) anything by an update.
+  const known = Array.isArray(v?.known) ? (v!.known as string[]) : KNOWN_BEFORE_4_DEC;
+  const added = (role: "cashier" | "manager") => DEFAULTS[role].filter((p) => !known.includes(p) && PERMISSION_OPTIONS.some((o) => o.id === p));
+  if (Array.isArray(v?.cashier)) setRolePermissions("cashier", [...(v!.cashier as string[]), ...added("cashier")], merchantId);
+  if (Array.isArray(v?.manager)) setRolePermissions("manager", [...(v!.manager as string[]), ...added("manager")], merchantId);
+  if (Array.isArray(v?.custom)) setCustomRoles(merchantId, (v!.custom as Array<{ base?: string; perms?: unknown }>).map((x) => ({ ...x, perms: [...(Array.isArray(x.perms) ? (x.perms as string[]) : []), ...(x.base === "manager" ? added("manager") : added("cashier"))] })));
 }
 export async function saveRolePermissions(db: Db, merchantId: string): Promise<void> {
-  await db.query("INSERT INTO merchant_settings (merchant_id, key, value) VALUES ($1,'permissions',$2::jsonb) ON CONFLICT (merchant_id, key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()", [merchantId, JSON.stringify({ cashier: rolePermissions("cashier", merchantId), manager: rolePermissions("manager", merchantId), custom: customRoles(merchantId) })]);
+  await db.query("INSERT INTO merchant_settings (merchant_id, key, value) VALUES ($1,'permissions',$2::jsonb) ON CONFLICT (merchant_id, key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()", [merchantId, JSON.stringify({ cashier: rolePermissions("cashier", merchantId), manager: rolePermissions("manager", merchantId), custom: customRoles(merchantId), known: PERMISSION_OPTIONS.map((o) => o.id) })]);
 }
 
 /** Largest single top-up a cashier may add. Managers and owners are not capped. An assumption to confirm with the client. */

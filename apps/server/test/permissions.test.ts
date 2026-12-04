@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PRESETS, type OrderEvent } from "@pos/core";
 import { buildApp } from "../src/app.js";
-import { can, canDo, createStaff, resetRolePermissions, setRolePermissions } from "../src/auth.js";
+import { can, canDo, createStaff, loadRolePermissions, resetRolePermissions, rolePermissions, saveRolePermissions, setRolePermissions } from "../src/auth.js";
 import { PgCatalogStore } from "../src/catalog.js";
 import { seedCatalog } from "../src/catalogSeed.js";
 import { createEnrollmentCode, enroll } from "../src/devices.js";
@@ -203,6 +203,29 @@ describe("one person different from their role", () => {
     expect((await call(`/api/staff/${ownerId}/role`, { method: "PUT", staff: owner, body: { role: "cashier" } })).status).toBe(409);
     const logged = (await db.query("SELECT action FROM audit_log WHERE merchant_id='bp' AND action IN ('staff.role','staff.create','settings.permissions')")).rows.map((r) => r.action);
     expect(logged).toEqual(expect.arrayContaining(["staff.role", "staff.create", "settings.permissions"]));
+  });
+
+  it("the finer till permissions: managers have them, cashiers ask; a choice saved before they existed keeps them as default", async () => {
+    resetRolePermissions("bp-old");
+    // A shop that saved its choice before 4 Dec: its lists know none of the new permissions.
+    await db.query("INSERT INTO merchant_settings (merchant_id, key, value) VALUES ('bp-old','permissions',$1::jsonb) ON CONFLICT (merchant_id, key) DO UPDATE SET value=EXCLUDED.value", [JSON.stringify({ cashier: ["wallet.topup", "print.reprint", "order.refund"], manager: ["order.refund", "discount.approve", "shift.approve", "audit.read"] })]);
+    await loadRolePermissions(db, "bp-old");
+    expect(rolePermissions("manager", "bp-old")).toEqual(expect.arrayContaining(["tax.remove", "drawer.cash"])); // filled in, so no manager lost them
+    expect(rolePermissions("cashier", "bp-old")).toContain("order.refund"); // what the shop chose is kept
+    expect(rolePermissions("cashier", "bp-old")).not.toContain("drawer.cash");
+    // Saved now, it knows them: a manager's box the owner then clears stays cleared after a restart.
+    setRolePermissions("manager", ["order.refund"], "bp-old");
+    await saveRolePermissions(db, "bp-old");
+    await loadRolePermissions(db, "bp-old");
+    expect(rolePermissions("manager", "bp-old")).not.toContain("drawer.cash");
+    resetRolePermissions("bp-old");
+    // On the till: a cashier asks a manager to allow taking the tax off; another cashier cannot allow it. (The shop's choice back to the defaults first.)
+    resetRolePermissions("bp");
+    expect((await call("/api/approvals", { staff: cashier, body: { approverCode: "MGR", approverPin: "222222", purpose: "remove tax", permission: "tax.remove" } })).json).toMatchObject({ ok: true, approver: { name: "Max" } });
+    expect((await call("/api/approvals", { staff: cashier, body: { approverCode: "CAT", approverPin: "3333", permission: "tax.remove" } })).json.error).toBe("approver_cannot_approve");
+    expect((await call("/api/approvals", { staff: cashier, body: { approverCode: "MGR", approverPin: "222222", permission: "staff.manage" } })).status).toBe(400);
+    const view = (await call("/api/settings/permissions", { staff: owner })).json;
+    expect(view.options.filter((o: any) => ["tax.remove", "drawer.cash", "session.stay"].includes(o.id)).map((o: any) => o.family)).toEqual(["till", "till", "till"]);
   });
 });
 

@@ -22,7 +22,8 @@ export const takeLockNote = (): string | null => { const n = localStorage.getIte
 export function useIdleLock(): void {
   const staff = useStaff();
   useEffect(() => {
-    if (!staff) return;
+    // Someone allowed to stay signed in (Settings: "Stay signed in") is not locked out by the idle timer; Lock still works.
+    if (!staff || staff.permissions?.includes("session.stay")) return;
     let last = Date.now();
     const touch = () => { last = Date.now(); };
     const evs = ["pointerdown", "keydown", "touchstart"] as const;

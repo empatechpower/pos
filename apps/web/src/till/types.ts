@@ -3,6 +3,8 @@ import type { BuildInput, ChosenOption, ChosenOptionInput, MenuEntry, StoredBuil
 export interface BagLine {
   /** The item and its chosen options: the same item with different options is a different line. */
   key: string;
+  /** Sold by weight: the grams weighed (one line per weighing, quantity 1, at the weighed price) and whether they were typed. */
+  weight?: { grams: number; manual?: boolean };
   item: MenuEntry;
   qty: number;
   selection: ChosenOptionInput[];
@@ -42,7 +44,7 @@ export const effUnit = (b: BagLine) => b.override?.unitCents ?? b.unitCents;
 
 /** An order put aside ("held") so another can be taken; it comes back exactly as it was. */
 /** The tax taken off an order at the till (Add/Remove Tax), with why. `existing` = already written to the order. */
-export interface TaxOff { reason: string; existing?: boolean }
+export interface TaxOff { reason: string; existing?: boolean; /** Who allowed it, when the person at the till may not take the tax off on their own. */ approver?: { id: string; name: string } }
 
 export interface HeldOrder {
   taxOff?: TaxOff | null;

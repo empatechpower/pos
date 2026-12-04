@@ -200,6 +200,9 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
               <button className="secondary sm" title="Variants, modifiers and combo parts for this item" onClick={() => setEditingOptions(p.id)}>
                 {isCombo(p.options) ? "Combo" : p.options?.length ? `Options (${p.options.length})` : "Options"}
               </button>
+              <button className={p.byWeight ? "primary sm" : "secondary sm"} aria-pressed={!!p.byWeight} title="Sold by weight: its prices are per kg and the till weighs each sale. Not sold online or at the kiosk." onClick={() => void send("POST", "products", { id: p.id, name: p.name, category: p.category, byWeight: !p.byWeight }, p.byWeight ? `${p.name} is sold by the piece again.` : `${p.name} is now sold by weight: its prices are per kg.`)}>
+                {p.byWeight ? "By weight (per kg)" : "By weight"}
+              </button>
               <button className="secondary sm" onClick={() => void send("POST", "products", { id: p.id, name: p.name, category: p.category, pointsExempt: p.pointsExempt, soldOut: !p.soldOut }, p.soldOut ? "Back on sale." : "Marked sold out.")}>
                 {p.soldOut ? "Back on" : "Sold out"}
               </button>

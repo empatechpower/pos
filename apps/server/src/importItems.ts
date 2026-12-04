@@ -28,6 +28,8 @@ export interface PlannedItem extends ImportItem {
   options?: OptionGroup[];
   /** Prices to set in other price lists, by the price list's id. */
   bookPrices?: Record<string, number>;
+  /** Sold by weight (the file's unit is kg). */
+  byWeight?: boolean;
 }
 export interface ImportPlan { items: PlannedItem[]; problems: ImportProblem[]; counts: { new: number; change: number; same: number; problems: number } }
 
@@ -109,7 +111,7 @@ export function planImport(rows: readonly ImportItem[], catalog: Pick<Catalog, "
     // No category in the file: an item already here stays in its category, a new one goes under Other.
     if (!r.category) r = { ...r, category: existing?.category ?? "Other" };
     const changes: string[] = [];
-    const extra: Pick<PlannedItem, "options" | "bookPrices"> = {};
+    const extra: Pick<PlannedItem, "options" | "bookPrices" | "byWeight"> = {};
     if (r.sizes) {
       const z = withSizes(existing, r);
       if ("problem" in z) { bad(z.problem); continue; }
@@ -133,6 +135,10 @@ export function planImport(rows: readonly ImportItem[], catalog: Pick<Catalog, "
       // An item whose stock is a recipe's ingredients is not turned into a counted item by a spreadsheet.
       if ((r.stockQty !== undefined || r.lowLevel !== undefined) && existing.stock && !(existing.stock.basis === "finished" && existing.stock.itemId === id)) { bad(`${r.name}: its stock is already set up another way (a recipe, or another stock item), so the stock figures on this row cannot be used. Leave them blank.`); continue; }
     }
+    // A unit of kg (or "per kg") means sold by weight: the price in the file is per kg, and the till weighs each sale.
+    const byWeight = /^(kg|kgs|kilo|kilos|kilogram|kilograms|per ?kg|\/kg)$/i.test(r.unit ?? "") ? true : undefined;
+    if (byWeight) extra.byWeight = true;
+    if (existing && byWeight && !existing.byWeight) changes.push("sold by weight (price per kg)");
     items.push({ ...r, id, ...extra, what: !existing ? "new" : changes.length ? "change" : "same", changes });
   }
   const lists = catalog.pricebooks.map((b) => b.name).join(", ");
@@ -213,14 +219,15 @@ export function registerImport(app: FastifyInstance, d: ImportDeps) {
     const todo = p.items.filter((i) => i.what !== "same");
     if (!todo.length) return { applied: true, outletId: outlet, ...sample };
     // Stock items first (a tracked product must point at one that exists), then the menu in one change, then costs and counts.
-    const tracked = todo.filter((i) => i.stockQty !== undefined || i.lowLevel !== undefined);
+    // Stock is counted per unit sold; an item sold by weight is not stock-tracked by this import (one weighing is not one unit).
+    const tracked = todo.filter((i) => !i.byWeight && (i.stockQty !== undefined || i.lowLevel !== undefined));
     for (const i of tracked) {
       await db.query(
         `INSERT INTO inventory_items (merchant_id, id, name, unit, low_level) VALUES ($1,$2,$3,$4,$5)
          ON CONFLICT (merchant_id, id) DO UPDATE SET name=EXCLUDED.name, low_level = COALESCE(EXCLUDED.low_level, inventory_items.low_level)`,
         [merchantId, i.id, i.name, i.unit ?? "pcs", i.lowLevel ?? null]);
     }
-    const r = await d.catalogAdmin.importProducts(todo.map((i) => ({ id: i.id, name: i.name, category: i.category, priceCents: i.priceCents, barcode: i.barcode, tracked: tracked.includes(i), description: i.description, options: i.options, bookPrices: i.bookPrices })));
+    const r = await d.catalogAdmin.importProducts(todo.map((i) => ({ id: i.id, name: i.name, category: i.category, priceCents: i.priceCents, barcode: i.barcode, tracked: tracked.includes(i), description: i.description, options: i.options, bookPrices: i.bookPrices, ...(i.byWeight ? { byWeight: true } : {}) })));
     if (!r.ok) return reply.code(409).send({ error: "not_imported", problems: r.problems.slice(0, 20) });
     for (const i of todo) if (i.costCents !== undefined) await db.query("INSERT INTO product_costs (merchant_id, product_id, cost_cents) VALUES ($1,$2,$3) ON CONFLICT (merchant_id, product_id) DO UPDATE SET cost_cents=EXCLUDED.cost_cents, updated_at=now()", [merchantId, i.id, i.costCents]);
     // The stock figure in the file is a count: recorded as a movement of the difference, like any stocktake.

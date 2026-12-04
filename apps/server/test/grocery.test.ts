@@ -241,3 +241,23 @@ describe("profit in the reports", () => {
   });
 });
 
+describe("sold by weight", () => {
+  it("an item is switched to sold by weight (its prices per kg), and a file whose unit is kg brings items in that way, not stock-tracked", async () => {
+    const m = await menu();
+    const salt = m.products.find((p: any) => p.name === "Plastic Bag");
+    expect((await call("/api/catalog/products", { body: { id: salt.id, name: salt.name, category: salt.category, byWeight: true }, ...as(mgr) })).status).toBe(200);
+    expect((await menu()).products.find((p: any) => p.id === salt.id).byWeight).toBe(true);
+    // A later change that does not mention it leaves it as it is.
+    await call("/api/catalog/products", { body: { id: salt.id, name: "Sea Salt", category: salt.category }, ...as(mgr) });
+    expect((await menu()).products.find((p: any) => p.id === salt.id)).toMatchObject({ name: "Sea Salt", byWeight: true });
+    const f = sheet("Name,Category,Price,Unit,In stock\nBanana,Fruit,3.20,kg,40\nApple,Fruit,0.80,pcs,");
+    const plan = (await importRows(f.items)).json;
+    expect(plan.items.map((i: any) => i.name)).toEqual(["Banana", "Apple"]);
+    await importRows(f.items, true);
+    const after = (await menu()).products;
+    expect(after.find((p: any) => p.name === "Banana")).toMatchObject({ byWeight: true });
+    expect(after.find((p: any) => p.name === "Banana")).not.toHaveProperty("stock");
+    expect(after.find((p: any) => p.name === "Apple")).not.toHaveProperty("byWeight");
+  });
+});
+

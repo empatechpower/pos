@@ -1,3 +1,4 @@
+import { weightText, type LineWeight } from "./weight.js";
 import { optionLines, type ChosenOption } from "./options.js";
 import type { Cents } from "./money.js";
 
@@ -314,7 +315,8 @@ export function selectionRefundCap(b: Pick<StoredBuild, "selections">, groupId: 
  * What an order line was made of, one short entry each, for screens that list an item's choices (kitchen display, order details, online orders):
  * a built item's size and picks, then any ordinary options and notes. Printed tickets use {@link buildTicketLines}, which groups them.
  */
-export function lineChoiceLines(l: { build?: Pick<StoredBuild, "selections" | "variantName">; options?: readonly ChosenOption[] }): string[] {
+export function lineChoiceLines(l: { build?: Pick<StoredBuild, "selections" | "variantName">; options?: readonly ChosenOption[]; weight?: LineWeight }): string[] {
+  if (l.weight) return [weightText(l.weight), ...optionLines(l.options)];
   const built = l.build ? [...(l.build.variantName ? [l.build.variantName] : []), ...groupedBuild(l.build).flatMap((g) => g.items.map((i) => `${i.name}${i.qty > 1 ? ` x${i.qty}` : ""}`))] : [];
   return [...built, ...optionLines(l.options)];
 }

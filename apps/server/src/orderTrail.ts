@@ -22,6 +22,7 @@ export function eventTrail(events: readonly OrderEvent[], deviceName: (id: strin
       case "PaymentRecorded": add("payment", `Payment ${formatMoney(x.amountCents)} by ${recordedTender(x.tender)?.label.toLowerCase() ?? (x.tenderName ? String(x.tenderName) : undefined) ?? METHOD[x.method] ?? x.method}${x.reference ? ` · ref ${x.reference}` : ""}${x.confirmed ? "" : " (waiting for confirmation)"}${x.note ? ` · ${x.note}` : ""}`); break;
       case "PaymentConfirmed": add("payment", "Payment confirmed"); break;
       case "RefundRecorded": add("refund", `Refunded ${formatMoney(x.amountCents)} ${METHOD[x.method] ?? x.method} · ${x.reason}`, `${x.approvedByName} (approved)`); break;
+      case "LineVoided": add("void", `Item voided · ${x.reason}`, `${x.byName ?? dev}${x.approvedByName ? `, approved by ${x.approvedByName}` : ""}`); break;
       case "OrderVoided": add("void", `Order voided · ${x.reason}`, `${x.approvedByName} (approved)`); break;
       case "DiscountApplied": add("discount", `Discount ${x.kind === "percent" ? `${x.value}%` : formatMoney(x.value)} on ${x.scope === "bill" ? "the bill" : "an item"} · ${x.reason}`, `${x.byName ?? dev}${x.approvedByName ? `, approved by ${x.approvedByName}` : ""}`); break;
       case "DiscountRemoved": add("discount", "Discount removed", x.byName ?? dev); break;

@@ -76,9 +76,14 @@ describe("shifts, floats and drawers", () => {
     const cashA = await pay(a.orderId, "cash", a.totalCents, c1.id);
     await pay(b.orderId, "paynow", b.totalCents, c1.id);
     await pay(x.orderId, "cash", x.totalCents, c2.id);
-    expect((await call(`/api/shifts/${c1.id}/cash`, { bearer: tok.C1, body: { kind: "out", amountCents: 100, reason: "Ice from the shop" } })).status).toBe(200);
-    expect((await call(`/api/shifts/${c1.id}/cash`, { bearer: tok.C1, body: { kind: "in", amountCents: 50, reason: "Top up change" } })).status).toBe(200);
-    expect((await call(`/api/shifts/${c1.id}/cash`, { bearer: tok.C1, body: { kind: "out", amountCents: 10, reason: "" } })).json.error).toBe("reason_required");
+    // A cashier puts cash in or takes it out with a manager's code and PIN (the Revel "pay in / pay out" permission); a wrong PIN or a cashier's is refused.
+    expect((await call(`/api/shifts/${c1.id}/cash`, { bearer: tok.C1, body: { kind: "out", amountCents: 100, reason: "Ice from the shop" } })).status).toBe(428);
+    expect((await call(`/api/shifts/${c1.id}/cash`, { bearer: tok.C1, body: { kind: "out", amountCents: 100, reason: "Ice from the shop", approverCode: "M1", approverPin: "999999" } })).json.error).toBe("approval_refused");
+    expect((await call(`/api/shifts/${c1.id}/cash`, { bearer: tok.C1, body: { kind: "out", amountCents: 100, reason: "Ice from the shop", approverCode: "C2", approverPin: "4444" } })).json.error).toBe("approver_cannot_approve");
+    expect((await call(`/api/shifts/${c1.id}/cash`, { bearer: tok.C1, body: { kind: "out", amountCents: 100, reason: "Ice from the shop", approverCode: "M1", approverPin: "222222" } })).status).toBe(200);
+    expect((await call(`/api/shifts/${c1.id}/cash`, { bearer: tok.C1, body: { kind: "in", amountCents: 50, reason: "Top up change", approverCode: "M1", approverPin: "222222" } })).status).toBe(200);
+    expect((await db.query("SELECT detail FROM audit_log WHERE action='shift.cash_out' ORDER BY id DESC LIMIT 1")).rows[0].detail).toMatchObject({ approvedByName: "Max Manager" });
+    expect((await call(`/api/shifts/${c1.id}/cash`, { bearer: tok.C1, body: { kind: "out", amountCents: 10, reason: "", approverCode: "M1", approverPin: "222222" } })).json.error).toBe("reason_required");
 
     let r = (await call(`/api/shifts/${c1.id}/report`, { bearer: tok.C1 })).json;
     expect(r.orders).toBe(2);

@@ -1,3 +1,4 @@
+import { askManagerCode } from "./managerOk";
 import { useSyncExternalStore } from "react";
 import { currentStaff, staffFetch } from "./auth";
 import { isTraining } from "./training";
@@ -50,11 +51,18 @@ export async function openShift(floatCents: number, denominations?: Record<strin
 export async function cashMove(kind: "in" | "out", amountCents: number, reason: string): Promise<string | null> {
   const s = mine();
   if (!s) return "No open shift.";
-  const r = await staffFetch(`/api/shifts/${s.id}/cash`, { method: "POST", body: { kind, amountCents, reason } });
+  let r = await staffFetch(`/api/shifts/${s.id}/cash`, { method: "POST", body: { kind, amountCents, reason } });
   if (!("res" in r)) return r.problem;
+  // Without the permission, a manager allows it with their code and PIN, on this till (never a dead button).
+  if (r.res.status === 428) {
+    const m = await askManagerCode(kind === "in" ? "Putting cash in the drawer" : "Taking cash out of the drawer");
+    if (!m) return "Not recorded: a manager did not allow it.";
+    r = await staffFetch(`/api/shifts/${s.id}/cash`, { method: "POST", body: { kind, amountCents, reason, approverCode: m.code, approverPin: m.pin } });
+    if (!("res" in r)) return r.problem;
+  }
   if (r.res.ok) return null;
   const e = ((await r.res.json().catch(() => ({}))) as { error?: string }).error;
-  return e === "reason_required" ? "Say what the money was for." : e === "shift_closed" ? "That shift is closed." : "Could not record that.";
+  return e === "reason_required" ? "Say what the money was for." : e === "shift_closed" ? "That shift is closed." : e === "approval_refused" ? "That manager code or PIN is not right." : e === "approver_cannot_approve" ? "That person may not allow cash in or out either." : e === "approver_locked" ? "That manager is locked out for a few minutes after too many wrong PINs." : "Could not record that.";
 }
 
 export async function shiftReport(id: string): Promise<ShiftReport | null> {

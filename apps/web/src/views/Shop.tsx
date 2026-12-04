@@ -700,7 +700,8 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
 
   // A signed-in member is shown, and charged, member prices where an item has one. The server prices the order the same way.
   const ctx = { outletId: info.outletId ?? info.outletName, channelId, member: !!member };
-  const menu = useMemo(() => menuFor(catalog, ctx), [catalog, info.outletId, info.outletName, channelId, !!member]);
+  // Items sold by weight are weighed at the till only: not offered here.
+  const menu = useMemo(() => menuFor(catalog, ctx).filter((m) => !m.byWeight), [catalog, info.outletId, info.outletName, channelId, !!member]);
   const byId = useMemo(() => new Map(menu.map((m) => [m.id, m])), [menu]);
   const channel = channels.find((c) => c.id === channelId);
   const categories = useMemo(() => ["All", ...new Set(menu.map((m) => m.category))], [menu]);

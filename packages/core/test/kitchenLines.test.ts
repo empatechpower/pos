@@ -112,5 +112,15 @@ describe("taking over an order", () => {
     ];
     expect(kitchenRounds(reduceOrder("o", evs)!).map((r) => `${r.label}:${r.lines.map((l) => l.lineId).join("")}`)).toEqual(["A012:ab", "A012-1:c", "A012-2:d"]);
   });
+
+  it("an item voided after it was sent: off the kitchen screen and out of the total, with why and who allowed it", () => {
+    const evs = [...open(), ev({ type: "LineVoided", lineId: "tea", reason: "customer changed mind", approvedBy: "m1", approvedByName: "Max", byName: "Cat" })];
+    const o = reduceOrder("o", evs)!;
+    const tea = o.lines.find((l) => l.lineId === "tea")!;
+    expect(tea).toMatchObject({ qty: 0, voided: { reason: "customer changed mind", approvedByName: "Max", qty: 1 } });
+    expect(kitchenLines(o).toMake.map((l) => l.lineId)).toEqual(["soup"]);
+    // Voiding it again changes nothing.
+    expect(reduceOrder("o", [...evs, ev({ type: "LineVoided", lineId: "tea", reason: "again", approvedBy: "m1", approvedByName: "Max" })])!.lines.find((l) => l.lineId === "tea")!.voided!.reason).toBe("customer changed mind");
+  });
 });
 

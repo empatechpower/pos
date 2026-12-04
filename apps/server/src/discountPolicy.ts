@@ -50,13 +50,16 @@ export function registerDiscountPolicy(app: FastifyInstance, d: { db: Db; mercha
     return policy;
   });
 
-  app.post<{ Body: { approverCode?: string; approverPin?: string; purpose?: string } }>("/api/approvals", { preHandler: needs("wallet.spend") }, async (req, reply) => {
+  // The approver must hold the permission the action needs (a discount by default; taking the tax off, cash in or out, voiding an item...).
+  app.post<{ Body: { approverCode?: string; approverPin?: string; purpose?: string; permission?: string } }>("/api/approvals", { preHandler: needs("wallet.spend") }, async (req, reply) => {
+    const permission = (["discount.approve", "tax.remove", "drawer.cash", "order.refund"] as const).find((p) => p === (req.body?.permission ?? "discount.approve"));
+    if (!permission) return reply.code(400).send({ error: "unknown_permission" });
     const code = String(req.body?.approverCode ?? "").trim(), pin = String(req.body?.approverPin ?? "");
     if (!code || !pin) return reply.code(428).send({ error: "manager_approval_needed" });
     const v = await checkStaffPin(db, merchantId, code, pin);
     if (!v.ok) return reply.code(v.reason === "locked" ? 423 : 422).send({ error: v.reason === "locked" ? "approver_locked" : "approval_refused" });
-    if (!canDo(v.row, "discount.approve")) return reply.code(422).send({ error: "approver_cannot_approve" });
-    await audit(db, merchantId, req.staff!.id, "approval.given", { approvedBy: v.row.id, approverName: v.row.name, purpose: String(req.body?.purpose ?? "").slice(0, 60) });
+    if (!canDo(v.row, permission)) return reply.code(422).send({ error: "approver_cannot_approve" });
+    await audit(db, merchantId, req.staff!.id, "approval.given", { approvedBy: v.row.id, approverName: v.row.name, permission, purpose: String(req.body?.purpose ?? "").slice(0, 60) });
     return { ok: true, approver: { id: v.row.id, name: v.row.name } };
   });
 }

@@ -187,10 +187,20 @@ export function registerShifts(app: FastifyInstance, d: { db: Db; merchantId: st
     return s;
   };
 
-  app.post<{ Params: { id: string }; Body: { kind?: string; amountCents?: number; reason?: string } }>("/api/shifts/:id/cash", { preHandler: needs("wallet.spend") }, async (req, reply) => {
+  app.post<{ Params: { id: string }; Body: { kind?: string; amountCents?: number; reason?: string; approverCode?: string; approverPin?: string } }>("/api/shifts/:id/cash", { preHandler: needs("wallet.spend") }, async (req, reply) => {
     const s = await mineOrManager(req, reply, req.params.id);
     if (!s) return;
     if (s.closedAt) return reply.code(409).send({ error: "shift_closed" });
+    // Cash in or out needs the permission, or the code and PIN of someone who has it (never a dead button: the till asks).
+    let approvedBy: { id: string; name: string } | null = null;
+    if (!canDo(req.staff!, "drawer.cash")) {
+      const code = String(req.body?.approverCode ?? "").trim(), pin = String(req.body?.approverPin ?? "");
+      if (!code || !pin) return reply.code(428).send({ error: "manager_approval_needed" });
+      const v = await checkStaffPin(db, merchantId, code, pin);
+      if (!v.ok) return reply.code(v.reason === "locked" ? 423 : 422).send({ error: v.reason === "locked" ? "approver_locked" : "approval_refused" });
+      if (!canDo(v.row, "drawer.cash")) return reply.code(422).send({ error: "approver_cannot_approve" });
+      approvedBy = { id: v.row.id, name: v.row.name };
+    }
     const kind = req.body?.kind;
     const cents = Number(req.body?.amountCents);
     const reason = String(req.body?.reason ?? "").trim().slice(0, 120);
@@ -198,7 +208,7 @@ export function registerShifts(app: FastifyInstance, d: { db: Db; merchantId: st
     if (!Number.isSafeInteger(cents) || cents <= 0) return reply.code(400).send({ error: "amount_not_allowed" });
     if (reason.length < 3) return reply.code(400).send({ error: "reason_required" });
     await db.query("INSERT INTO cash_moves (shift_id, kind, amount_cents, reason, staff_name) VALUES ($1,$2,$3,$4,$5)", [s.id, kind, cents, reason, req.staff!.name]);
-    await audit(db, merchantId, req.staff!.id, `shift.cash_${kind}`, { shiftId: s.id, amountCents: cents, reason });
+    await audit(db, merchantId, req.staff!.id, `shift.cash_${kind}`, { shiftId: s.id, amountCents: cents, reason, ...(approvedBy ? { approvedBy: approvedBy.id, approvedByName: approvedBy.name } : {}) });
     return { ok: true };
   });
 

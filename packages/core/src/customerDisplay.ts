@@ -1,3 +1,4 @@
+import { weightText } from "./weight.js";
 import type { OrderState } from "./events.js";
 import type { BusinessConfig } from "./config.js";
 import { orderTotals } from "./events.js";
@@ -49,7 +50,7 @@ export function toDisplayState(order: OrderState, config: BusinessConfig, opts: 
     .filter((l) => l.qty > 0)
     .map((l) => {
       const notes = optionLines(l.options).filter((o) => o.startsWith("Note: "));
-      const details = l.build ? [...buildTicketLines(l.build, false, formatMoney).map((x) => x.trim()), ...notes] : optionLines(l.options);
+      const details = l.weight ? [weightText(l.weight), ...optionLines(l.options)] : l.build ? [...buildTicketLines(l.build, false, formatMoney).map((x) => x.trim()), ...notes] : optionLines(l.options);
       return { qty: l.qty, name: l.name, details, lineCents: l.unitCents * l.qty, ...(l.bcrs ? { deposit: true } : {}) };
     });
   return {

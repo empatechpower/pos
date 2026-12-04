@@ -52,6 +52,11 @@ export interface Product {
   imageVersion?: number;
   /** Hot/cold, protein, extras... Prices here are deltas on top of the pricebook's price. */
   options?: OptionGroup[];
+  /**
+   * Sold by weight: its price in every pricebook is per kilogram, and each sale is weighed (the shop's scale, or the weight typed at the
+   * till). Not sold online or at the kiosk, where nothing can be weighed. See weight.ts.
+   */
+  byWeight?: boolean;
 }
 
 export interface Pricebook {

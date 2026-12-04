@@ -74,7 +74,8 @@ export function quoteOrder(catalog: Catalog, config: BusinessConfig, ctx: PriceC
   for (const it of items) {
     if (!Number.isInteger(it.qty) || it.qty < 1 || it.qty > MAX_QTY) return { ok: false, error: "bad_quantity", productId: it.productId };
     const m = menu.get(it.productId);
-    if (!m || m.soldOut) return { ok: false, error: "unavailable", productId: it.productId };
+    // Sold by weight: weighed at the till only (nothing can be weighed online or at a kiosk).
+    if (!m || m.soldOut || m.byWeight) return { ok: false, error: "unavailable", productId: it.productId };
     let built: StoredBuild | undefined;
     let r: { ok: true; options: ChosenOption[]; extraCents: number; key: string };
     if (hasBuilder(m.builder)) {

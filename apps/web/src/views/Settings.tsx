@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { askConfirm } from "../proto/confirm";
+import { scaleSource, setPretendScale } from "../scale";
 import type { Catalog } from "@pos/core";
 import { deviceRole, setDeviceRole } from "../device";
 import { go } from "../nav";
@@ -584,6 +585,7 @@ function MerchantSettings({ till, save }: { till: TillSettings; save: (patch: Pa
 }
 
 export function Settings({ catalog }: { catalog?: Catalog | null } = {}) {
+  const [pretend, setPretend] = useState(() => scaleSource() === "pretend");
   const staff = useStaff();
   const prefs = usePrefs();
   const till = useTillSettings();
@@ -620,6 +622,9 @@ export function Settings({ catalog }: { catalog?: Catalog | null } = {}) {
         {msg && <div className="floormsg" role="status">{msg}</div>}
         {section === "station" && (
           <>
+            <h3>Scale</h3>
+            <p className="muted">For items sold by weight. Until the shop's scale is connected (through the hub), the weight is typed at the till. A pretend scale on this device makes up weights, for testing and demos only.</p>
+            {pick([["off", "No scale (type the weight)"], ["pretend", "Pretend scale (testing)"]] as const, pretend ? "pretend" : "off", (v) => { setPretendScale(v === "pretend"); setPretend(v === "pretend"); })}
             <h3>Menu panel: Left / Right</h3>
             <p className="muted">Saved to your profile · {staff.name}</p>
             {pick([["left", "Left"], ["right", "Right"]] as const, prefs.menuSide, (v) => void setPref("menuSide", v))}

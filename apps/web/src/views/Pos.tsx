@@ -1,48 +1,9 @@
 import { cloneElement, isValidElement, useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
-import { askConfirm } from "../proto/confirm";
+import { askConfirm, askText } from "../proto/confirm";
 import { ProtoDialog, ProtoModal } from "../proto/ProtoDialog";
 import { lookOf } from "../looks";
 import QRCode from "qrcode";
-import {
-  confirmedPaid,
-  formatMoney,
-  formatQueueNumber,
-  newId,
-  nextQueueCounter,
-  orderTotals,
-  splitEqual,
-  priceOrder,
-  fulfilmentOf,
-  checkStanding,
-  paymentKey,
-  paymentLabel,
-  nextCourse,
-  reduceOrder,
-  COURSE_NAMES,
-  menuFor,
-  optionLines,
-  findByBarcode,
-  roundTotal,
-  findOrderByCode,
-  totalsLines,
-  basePriceFor,
-  RECORDED_TENDERS,
-  recordedTender,
-  comboSaving,
-  isCombo,
-  priceRange,
-  resolveOptions,
-  staffDiscountCents,
-  feeCentsOf,
-  type StaffDiscount,
-  type BusinessConfig,
-  type ChosenOption,
-  type ChosenOptionInput,
-  type Catalog,
-  type MenuEntry,
-  type PaymentMethod,
-  type OrderState,
-} from "@pos/core";
+import { weighedPrice, confirmedPaid, formatMoney, formatQueueNumber, newId, nextQueueCounter, orderTotals, splitEqual, priceOrder, fulfilmentOf, checkStanding, paymentKey, paymentLabel, nextCourse, reduceOrder, COURSE_NAMES, menuFor, optionLines, findByBarcode, roundTotal, findOrderByCode, totalsLines, basePriceFor, RECORDED_TENDERS, recordedTender, comboSaving, isCombo, priceRange, resolveOptions, staffDiscountCents, feeCentsOf, type StaffDiscount, type BusinessConfig, type ChosenOption, type ChosenOptionInput, type Catalog, type MenuEntry, type PaymentMethod, type OrderState,  } from "@pos/core";
 import { hasPerm, staffFetch, useStaff } from "../auth";
 import { allEvents, deviceId, getDeviceCode, record } from "../db";
 import { useOrders } from "../hooks";
@@ -55,6 +16,8 @@ import { DiscountSheet, type DiscountChoice } from "./DiscountSheet";
 import { NoteSheet } from "./NoteSheet";
 import "../till/till.css";
 import { effUnit, type BagLine, type BillDiscount, type HeldOrder, type TaxOff, type TillFee } from "../till/types";
+import { askManager } from "../managerOk";
+import { WeighDialog } from "../till/WeighDialog";
 import { TicketPanel } from "../till/TicketPanel";
 import { ReportsDialog } from "../till/ReportsDialog";
 import { TillMenu } from "../till/TillMenu";
@@ -244,6 +207,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
         const e = (l.channelId ? menuFor(catalog, { outletId: config.outletName, channelId: l.channelId }) : menu).find((m) => m.id === l.item.id);
         if (l.build) { const b = e && hasBuilder(e.builder) ? priceBuild(e.builder, l.build, e.priceCents, { ruleVersion: catalog.version }) : null; return e && b?.ok ? [{ ...l, item: e, stored: b, options: builtLines(b), unitCents: b.unitCents }] : []; }
         const r = e ? resolveOptions(e.options, l.selection) : null;
+        if (e && l.weight) return e.byWeight ? [{ ...l, item: e, unitCents: weighedPrice(l.weight.grams, e.priceCents) }] : [];
         return e && r?.ok ? [{ ...l, item: e, options: r.options, unitCents: e.priceCents + r.extraCents }] : [];
       });
       if (next.length < cur.length) notify(`${cur.length - next.length} item(s) removed: not sold in ${channel.name}.`);
@@ -312,7 +276,8 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
         if (l.build) { const f = builtFields(l.item, l.build); if (!f || (f.unitCents === l.unitCents && !!f.memberPriced === !!l.memberPriced)) return l; touched = true; return { ...l, ...f }; }
         const r = resolveOptions(l.item.options, l.selection);
         if (!r.ok) return l;
-        const u = unitOf(l.item, r.extraCents);
+        const u0 = unitOf(l.item, r.extraCents);
+        const u = l.weight ? { ...u0, unitCents: weighedPrice(l.weight.grams, u0.unitCents) } : u0;
         if (u.unitCents === l.unitCents && !!u.memberPriced === !!l.memberPriced) return l;
         touched = true;
         return { ...l, ...u };
@@ -377,6 +342,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       const r = resolveOptions(hit.options, found.variant);
       if (r.ok) { addWith(hit, found.variant); return `Added ${hit.name} (${r.options.filter((o) => o.variant).map((o) => o.name).join(" ")}).`; }
     }
+    if (hit.byWeight) { setDialog(null); setWeighing(hit); return ""; }
     if (hit.options?.length || hasBuilder(hit.builder)) { setDialog(null); setPicking(hit); return ""; }
     addWith(hit, []);
     return `Added ${hit.name}.`;
@@ -513,8 +479,21 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     if (dropped) notify("The price you set no longer fits the new choices, so it was taken off.");
   };
   // An item with options (hot or cold, extras...) or a build-your-own item asks first; a plain one goes straight in.
-  const add = (item: MenuEntry) => (splitLocked() ? notify(SPLIT_LOCKED) : item.options?.length || hasBuilder(item.builder) ? setPicking(item) : addWith(item, []));
-  const change = (key: string, d: number) => splitLocked() ? notify(SPLIT_LOCKED) : setBag((cur) => cur.map((l) => (l.key === key ? { ...l, qty: l.qty + d } : l)).filter((l) => l.qty > 0));
+  // An item sold by weight is weighed first (its price is per kg); anything else as before.
+  const [weighing, setWeighing] = useState<MenuEntry | null>(null);
+  const add = (item: MenuEntry) => (splitLocked() ? notify(SPLIT_LOCKED) : item.byWeight ? setWeighing(item) : item.options?.length || hasBuilder(item.builder) ? setPicking(item) : addWith(item, []));
+  /** A weighed item: its own line (every weighing is a separate line), quantity 1, at the weight times the price per kg. */
+  const addWeighed = (item: MenuEntry, grams: number, manual: boolean) => {
+    if (splitLocked()) return notify(SPLIT_LOCKED);
+    const u = unitOf(item, 0);
+    setBag((cur) => [...cur, { key: `${item.id}#w${newId()}`, item, qty: 1, selection: [], options: [], weight: { grams, ...(manual ? { manual: true } : {}) }, ...u, unitCents: weighedPrice(grams, u.unitCents) }]);
+  };
+  const change = (key: string, d: number) => {
+    if (splitLocked()) return notify(SPLIT_LOCKED);
+    // A weighed line is one weighing: another one is weighed as its own line; taking it off removes it.
+    if (d > 0 && bag.find((l) => l.key === key)?.weight) return notify("Weigh it again to add more: each weighing is its own line.");
+    setBag((cur) => cur.map((l) => (l.key === key ? { ...l, qty: l.qty + d } : l)).filter((l) => l.qty > 0));
+  };
 
   /** The open order on screen, as the log knows it, and what is still owed on it (nothing has been paid on a new order). */
   const linked = orderId ? orders.find((o) => o.orderId === orderId) ?? null : null;
@@ -570,6 +549,8 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
         ...(l.seat ? { seat: l.seat } : {}),
         ...(l.channelId && l.channelId !== channelId ? { channelId: l.channelId, ...(l.channelName ? { channelName: l.channelName } : {}), ...lineService(l) } : {}),
         ...(l.hold ? { hold: true } : {}),
+        // Sold by weight: the weight and the price per kg it was sold at.
+        ...(l.weight ? { weight: { grams: l.weight.grams, perKgCents: l.memberPriced && l.item.memberPriceCents !== undefined ? l.item.memberPriceCents : l.item.priceCents, ...(l.weight.manual ? { manual: true } : {}) } } : {}),
         // A built item records its build (as the kiosk's orders do); the ticket's own lines for it are not written a second time.
         ...(l.stored ? { build: l.stored } : {}),
         options: (l.stored ? false : l.options.length) || l.note ? [...(l.stored ? [] : l.options), ...(l.note ? [{ group: "Special request", name: `Note: ${l.note}`, qty: 1, priceCents: 0 }] : [])] : undefined,
@@ -586,7 +567,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     }
     for (const d of billDiscounts) if (!d.existing) await record(id, { type: "DiscountApplied", discountId: d.id, scope: "bill", kind: d.kind, value: d.value, reason: d.reason, ...who(d.approver) });
     for (const f of fees) if (!f.existing) await record(id, { type: "FeeApplied", feeId: f.id, kind: f.kind, value: f.value, label: f.label, ...(staff ? { byName: staff.name } : {}) });
-    if (taxOff && !taxOff.existing) await record(id, { type: "TaxRemovalSet", removed: true, reason: taxOff.reason, ...(staff ? { byName: staff.name, approvedBy: staff.code, approvedByName: staff.name } : {}) });
+    if (taxOff && !taxOff.existing) await record(id, { type: "TaxRemovalSet", removed: true, reason: taxOff.reason, ...(staff ? { byName: staff.name, approvedBy: taxOff.approver?.id ?? staff.code, approvedByName: taxOff.approver?.name ?? staff.name } : {}) });
     if (!taxOff && linked?.taxRemoved) await record(id, { type: "TaxRemovalSet", removed: false, reason: "", ...(staff ? { byName: staff.name } : {}) });
     for (const f of linked?.fees ?? []) if (!fees.some((x) => x.id === f.id)) await record(id, { type: "FeeRemoved", feeId: f.id, ...(staff ? { byName: staff.name } : {}) });
     for (const d of linked?.discounts ?? []) {
@@ -695,6 +676,31 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   /** Table service: postpay shops with a dine-in channel get the Table Map, open bills and courses. */
   // What this person may do on the till, as the shop set it for their role: approve a price set by hand, and change the shop's set-up.
   const mayApprove = hasPerm(staff, "discount.approve"), maySetUp = hasPerm(staff, "device.manage");
+  /** Remove Tax: someone who may not do it alone asks a manager first (code and PIN on this till); putting the tax back needs no one. */
+  const [taxApprover, setTaxApprover] = useState<{ id: string; name: string } | null>(null);
+  const removeTax = async () => {
+    if (taxOff || hasPerm(staff, "tax.remove")) { setTaxApprover(null); return setDialog("tax"); }
+    const a = await askManager("tax.remove", "remove tax", `Taking the ${config.pricing.taxName ?? "GST"} off this order`);
+    if (!a) return;
+    setTaxApprover(a); setDialog("tax");
+  };
+  /**
+   * Void an item the kitchen already has (Revel's Void Items): with a reason, and a manager's code and PIN for someone who may not void.
+   * Not on an order already paid: that is a refund, from Orders. Recorded on the order (its trail) at once.
+   */
+  const voidSent = async (key: string) => {
+    const l = bag.find((x) => x.key === key);
+    if (!l?.sent || !orderId) return;
+    const o = linked ? orders.find((x) => x.orderId === linked.orderId) : undefined;
+    if (o && o.payments.some((p) => p.confirmed)) return notify("This order has payments. Refund the item from Orders instead.");
+    const reason = await askText({ title: `Void ${l.qty}× ${l.item.name}?`, message: "It is taken off the order and off the kitchen screen. Say why.", label: "Reason", ok: "Void it" });
+    if (!reason) return;
+    const approver = hasPerm(staff, "order.refund") ? { id: staff!.code, name: staff!.name } : await askManager("order.refund", "void an item", `Voiding ${l.item.name}`);
+    if (!approver) return;
+    await record(orderId, { type: "LineVoided", lineId: l.sent.lineId, reason, approvedBy: approver.id, approvedByName: approver.name, ...(staff ? { byName: staff.name } : {}) });
+    setBag((cur) => cur.filter((x) => x.key !== key));
+    notify(`${l.item.name} voided.`);
+  };
   /** Retail: a shop that sells by scanning. No tables, no kitchen; a scan anywhere on the selling screen adds the item. */
   const retail = config.serviceMode === "retail";
   const tableService = !prepay && !!dineChannel && !retail;
@@ -1022,7 +1028,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     { id: "extra", label: "Add Extra Item", icon: "＋", onClick: () => setDialog("extra"), disabled: !staff || !mayApprove || !!linked?.split, title: !staff ? "Sign in first" : !mayApprove ? "A manager adds extra items" : undefined },
     { id: "discount", label: "Discount Order", icon: "%", onClick: () => setSheet({ scope: "bill" }), disabled: !staff || !bag.length || !!linked?.split, title: !staff ? "Sign in to give a discount" : undefined },
     // Add/Remove Tax shows only where the country's tax pack lets staff take the tax off, and the shop charges tax at all.
-    ...(config.pricing.taxRemovable && config.pricing.gstOn ? [{ id: "tax", label: taxOff ? "Add Tax" : "Remove Tax", icon: "§", onClick: () => setDialog("tax" as const), disabled: !staff || !mayApprove || !bag.length || !!linked?.split, title: !staff ? "Sign in first" : !mayApprove ? "A manager takes the tax off" : undefined }] : []),
+    ...(config.pricing.taxRemovable && config.pricing.gstOn ? [{ id: "tax", label: taxOff ? "Add Tax" : "Remove Tax", icon: "§", onClick: () => void removeTax(), disabled: !staff || !bag.length || !!linked?.split, title: !staff ? "Sign in first" : !hasPerm(staff, "tax.remove") ? "A manager allows it with their code and PIN" : undefined }] : []),
     { id: "dining", label: "Dining Option", icon: "⑂", onClick: () => (orderId ? notify("This order was already sent. The dining option can no longer change.") : setDialog("dining")) },
     { id: "note", label: "Order Note", icon: "✎", onClick: () => setNoteFor({ scope: "order" }), disabled: !bag.length },
     { id: "guests", label: "Guest Count", icon: "👥", onClick: () => setDialog("guests"), disabled: !dineIn },
@@ -1124,7 +1130,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
         subline={[dineIn ? spot : "", staff?.name ?? ""].filter(Boolean).join(" · ")}
         shiftChip={chips} bag={bag} flash={flash}
         onDining={() => (orderId ? notify("This order was already sent. The dining option can no longer change.") : setDialog("dining"))} onNew={newOrder}
-        onQty={(k, d) => change(k, d)} onEdit={(k) => { if (splitLocked()) return notify(SPLIT_LOCKED); setLineKey(k); setDialog("line"); }} onRemove={(k) => { if (splitLocked()) return notify(SPLIT_LOCKED); if (bag.find((l) => l.key === k)?.sent) return notify("Already sent to the kitchen. A manager voids it from Orders."); setBag((cur) => cur.filter((l) => l.key !== k)); }}
+        onQty={(k, d) => change(k, d)} onEdit={(k) => { if (splitLocked()) return notify(SPLIT_LOCKED); setLineKey(k); setDialog("line"); }} onRemove={(k) => { if (splitLocked()) return notify(SPLIT_LOCKED); if (bag.find((l) => l.key === k)?.sent) return void voidSent(k); setBag((cur) => cur.filter((l) => l.key !== k)); }}
         totals={totals} strip={strip}
         extra={<>
           {linked?.split && (() => { const stillDue = linked.split.checks.reduce((n, c) => n + (checkStanding(linked, c.id)?.dueCents ?? 0), 0); return (
@@ -1174,7 +1180,8 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       {dialog === "invoice" && <InvoiceDialog title={`Invoice · ${linked?.queueNumber ? `Order ${linked.queueNumber}` : spot && channel.kind === "dine_in" ? spot : "New order"}`} lines={invoiceLines()} onClose={() => setDialog(null)} />}
       {dialog === "giftcards" && <GiftCardDialog canSwitch={hasPerm(staff, "wallet.refund")} onClose={() => setDialog(null)} />}
       {dialog === "handover" && <HandoverDialog find={findForHandover} onHandOver={handOver} onClose={() => setDialog(null)} />}
-      {dialog === "tax" && <TaxDialog name={config.pricing.taxName ?? "GST"} current={taxOff} onSet={setTaxOff} onClose={() => setDialog(null)} />}
+      {weighing && <WeighDialog item={weighing} perKgCents={unitOf(weighing, 0).unitCents} onWeighed={(g, manual) => { addWeighed(weighing, g, manual); setWeighing(null); }} onClose={() => setWeighing(null)} />}
+      {dialog === "tax" && <TaxDialog name={config.pricing.taxName ?? "GST"} current={taxOff} onSet={(t) => setTaxOff(t && taxApprover ? { ...t, approver: taxApprover } : t)} onClose={() => setDialog(null)} />}
       {dialog === "fee" && <FeeDialog fees={fees} subtotalCents={unfeed.subtotal - unfeed.couponDiscount - unfeed.discountCents} onAdd={(kind, value, label) => setFees((cur) => [...cur, { id: newId(), kind, value, label }])} onRemove={(id) => setFees((cur) => cur.filter((f) => f.id !== id))} onClose={() => setDialog(null)} />}
       {dialog === "shift" && <DrawerDialog onClose={() => setDialog(null)} />}
       {dialog === "reports" && <ReportsDialog orders={orders} config={config} categoryOf={(id) => catalog.products.find((x) => x.id === id)?.category ?? ""} manager={hasPerm(staff, "audit.read")} onShift={() => setDialog("shift")} onClose={() => setDialog(null)} />}

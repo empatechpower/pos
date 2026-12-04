@@ -1,3 +1,4 @@
+import { cleanWeight, type LineWeight } from "./weight.js";
 import { staffDiscountCents, type StaffDiscount } from "./discounts.js";
 import { CUSTOM_TENDER_ID, cleanTenderName, recordedTender } from "./tenders.js";
 import type { BusinessConfig } from "./config.js";
@@ -51,7 +52,7 @@ export type OrderEventBody =
   | { type: "CouponApplied"; title: string; amountCents: Cents; minSpendCents: Cents }
   /** Points the member spent on this order (100 points = S$1). Reduces what is owed. */
   | { type: "PointsRedeemed"; points: number }
-  | { type: "ItemAdded"; lineId: string; productId: string; name: string; /** The item's barcode or SKU when it had one, as the receipt prints it before the name. */ sku?: string; /** includes the price of any options */ unitCents: Cents; qty: number; /** Table service: 1 = Starter, 2 = Main, 3 = Dessert. The kitchen gets it when that course is fired. Missing = no course, goes out at once. */ course?: number; /** The seat it was ordered for (split by seat). */ seat?: number; /** Moved here from a table that was merged in: the kitchen already has it, so it is not printed again. */ carried?: boolean; /** Sold through another dining channel than the order's (its price came from that channel's pricebook). */ channelId?: string; channelName?: string; /** Whether that other channel carries the service charge (the line then follows it, not the order). */ serviceCharge?: boolean; /** Held back from the kitchen until it is fired by hand, whatever its course (an exception to the course order). */ hold?: boolean; bcrs?: boolean; pointsExempt?: boolean; taxInclusive?: boolean; taxGroup?: string; options?: ChosenOption[]; /** Build-your-own: the frozen structured build. */ build?: StoredBuild }
+  | { type: "ItemAdded"; lineId: string; productId: string; name: string; /** The item's barcode or SKU when it had one, as the receipt prints it before the name. */ sku?: string; /** includes the price of any options */ unitCents: Cents; qty: number; /** Table service: 1 = Starter, 2 = Main, 3 = Dessert. The kitchen gets it when that course is fired. Missing = no course, goes out at once. */ course?: number; /** The seat it was ordered for (split by seat). */ seat?: number; /** Moved here from a table that was merged in: the kitchen already has it, so it is not printed again. */ carried?: boolean; /** Sold through another dining channel than the order's (its price came from that channel's pricebook). */ channelId?: string; channelName?: string; /** Whether that other channel carries the service charge (the line then follows it, not the order). */ serviceCharge?: boolean; /** Held back from the kitchen until it is fired by hand, whatever its course (an exception to the course order). */ hold?: boolean; bcrs?: boolean; pointsExempt?: boolean; taxInclusive?: boolean; taxGroup?: string; options?: ChosenOption[]; /** Build-your-own: the frozen structured build. */ build?: StoredBuild; /** Sold by weight: the weight and the price per kg (the line is quantity 1 at the weighed price). */ weight?: LineWeight }
   | { type: "ItemQtySet"; lineId: string; qty: number }
   /** The kitchen is told to start this course (table service). Lines with a later course wait. */
   | { type: "CourseFired"; course: number; byName?: string }
@@ -85,6 +86,8 @@ export type OrderEventBody =
   | { type: "RefundRecorded"; refundId: string; /** the payment it gives back */ paymentId: string; method: PaymentMethod; amountCents: Cents; reason: string; approvedBy: string; approvedByName: string; /** part of voiding the whole order */ voided?: boolean; /** The shift whose drawer the money came out of. */ shiftId?: string }
   /** The whole order called off after it was sent or paid: every payment is refunded alongside and the order is closed as cancelled. */
   | { type: "OrderVoided"; reason: string; approvedBy: string; approvedByName: string }
+  /** One item taken off an order the kitchen already has (Revel's Void Items): with a reason, and who allowed it. Not on a paid order (that is a refund). */
+  | { type: "LineVoided"; lineId: string; reason: string; approvedBy: string; approvedByName: string; byName?: string }
   /** A discount a staff member gave, on one line or the whole bill. `approvedByName` is the manager who OK'd it when it was beyond what a cashier may give alone. */
   | { type: "DiscountApplied"; discountId: string; scope: "line" | "bill"; lineId?: string; kind: "percent" | "amount"; value: number; reason: string; byName?: string; approvedBy?: string; approvedByName?: string }
   | { type: "DiscountRemoved"; discountId: string; byName?: string }
@@ -141,6 +144,10 @@ export interface OrderLine extends PricedLine {
   /** When the kitchen finished it, and when it was served or collected. */
   readyAt?: number;
   servedAt?: number;
+  /** Sold by weight: grams, price per kg, and whether the weight was typed (weight.ts). */
+  weight?: LineWeight;
+  /** Taken off after it was sent: why, and who allowed it. Its quantity is then 0, so it is in no total and off the kitchen screen. */
+  voided?: { reason: string; approvedByName: string; at: number; qty: number };
   /** When it reached the kitchen: added (not held), released from hold, or its course fired. Groups later additions into their own ticket. */
   sentAt?: number;
   /** When a cook started it on the kitchen screen, and at which station. Cleared when it is recalled. */
@@ -255,7 +262,7 @@ export function reduceOrder(orderId: string, events: readonly OrderEvent[]): Ord
     switch (e.type) {
       case "ItemAdded": {
         if (state.lines.some((l) => l.lineId === e.lineId)) break;
-        state.lines.push({ lineId: e.lineId, productId: e.productId, name: e.name, ...(typeof e.sku === "string" && e.sku ? { sku: e.sku.slice(0, 40) } : {}), ...(e.channelId && typeof e.serviceCharge === "boolean" ? { serviceCharge: e.serviceCharge } : {}), unitCents: e.unitCents, qty: e.qty, bcrs: e.bcrs, pointsExempt: e.pointsExempt, ...(e.taxInclusive !== undefined ? { taxInclusive: e.taxInclusive } : {}), ...(e.taxGroup ? { taxGroup: e.taxGroup } : {}), ...(e.build ? { build: e.build } : {}), ...(e.course ? { course: e.course } : {}), ...(e.seat ? { seat: e.seat } : {}), ...(e.carried ? { carried: true } : {}), ...(e.channelId ? { channelId: e.channelId, ...(e.channelName ? { channelName: e.channelName } : {}) } : {}), ...(e.hold ? { held: true } : {}), options: e.options });
+        state.lines.push({ lineId: e.lineId, productId: e.productId, name: e.name, ...(typeof e.sku === "string" && e.sku ? { sku: e.sku.slice(0, 40) } : {}), ...(e.channelId && typeof e.serviceCharge === "boolean" ? { serviceCharge: e.serviceCharge } : {}), unitCents: e.unitCents, qty: e.qty, bcrs: e.bcrs, pointsExempt: e.pointsExempt, ...(e.taxInclusive !== undefined ? { taxInclusive: e.taxInclusive } : {}), ...(e.taxGroup ? { taxGroup: e.taxGroup } : {}), ...(e.build ? { build: e.build } : {}), ...(e.course ? { course: e.course } : {}), ...(e.seat ? { seat: e.seat } : {}), ...(e.carried ? { carried: true } : {}), ...(e.channelId ? { channelId: e.channelId, ...(e.channelName ? { channelName: e.channelName } : {}) } : {}), ...(e.hold ? { held: true } : {}), ...(cleanWeight(e.weight) ? { weight: cleanWeight(e.weight)! } : {}), options: e.options });
         if (!e.carried && !e.hold) { state.lastSentAt = e.ts; state.lines[state.lines.length - 1]!.sentAt = e.ts; }
         break;
       }
@@ -292,6 +299,11 @@ export function reduceOrder(orderId: string, events: readonly OrderEvent[]): Ord
         (state.refunds ??= []).push({ refundId: e.refundId, paymentId: e.paymentId, method: e.method, amountCents, reason: e.reason.slice(0, 200), approvedBy: e.approvedBy, approvedByName: e.approvedByName, at: e.ts, ...(e.voided ? { voided: true } : {}) });
         const orig = state.payments.find((x) => x.paymentId === e.paymentId);
         state.payments.push({ paymentId: `refund:${e.refundId}`, method: e.method, amountCents: -amountCents, confirmed: true, ...(orig?.checkId ? { checkId: orig.checkId } : {}) });
+        break;
+      }
+      case "LineVoided": {
+        const l = state.lines.find((x) => x.lineId === e.lineId);
+        if (l && l.qty > 0 && !l.voided) { l.voided = { reason: String(e.reason ?? "").slice(0, 200), approvedByName: String(e.approvedByName ?? "").slice(0, 60), at: e.ts, qty: l.qty }; l.qty = 0; }
         break;
       }
       case "OrderVoided":
