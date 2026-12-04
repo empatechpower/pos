@@ -4,6 +4,7 @@ import { formatMoney } from "@pos/core";
 import { announcePayment, chime, deviceInfo, hasNativeVoice, nativeKeepAwake, speak, unlockSound, useAnnouncer } from "../announcer";
 import { adoptLinkedDevice, deviceHeader, getDeviceState } from "../device";
 import { keepAwake } from "../health";
+import { apiUrl } from "../base";
 import { appVersion } from "../pwaUpdate";
 import "../soundbox.css";
 
@@ -69,17 +70,23 @@ export function Soundbox() {
 
   const backToKeypad = () => { window.clearTimeout(endTimer.current); setEnded(null); shown.current = null; setQr(null); setTyped(""); setIdleSince(Date.now()); };
 
-  // ---- asking the server what to show: about once a second, and it is also how the server knows this Soundbox is there ----
+  // ---- what to show: the server's live stream tells this screen the moment it changes (handbook 9.4); asking by itself is the safety
+  // net: about once a second while the stream is down, every ten seconds while it is up. Either way the server knows it is there. ----
+  const streamLive = useRef(false);
+  const lastState = useRef(0);
+  const apply = (j: ServerState) => {
+    skew.current = j.now - Date.now();
+    fails.current = 0;
+    lastState.current = Date.now();
+    setLink("ok"); setBlocked(""); setS(j);
+  };
   const load = async () => {
     if (!getDeviceState().token) { setBlocked("unpaired"); return; }
     try {
       const r = await fetch("/api/terminal/state", { headers: deviceHeader(), cache: "no-store" });
       if (r.status === 401) { setBlocked("revoked"); setS(null); return; }
       if (!r.ok) throw new Error(String(r.status));
-      const j = (await r.json()) as ServerState;
-      skew.current = j.now - Date.now();
-      fails.current = 0;
-      setLink("ok"); setBlocked(""); setS(j);
+      apply((await r.json()) as ServerState);
     } catch {
       fails.current++;
       setLink(fails.current > 4 ? "offline" : "retrying");
@@ -87,9 +94,31 @@ export function Soundbox() {
   };
   useEffect(() => {
     void load();
-    const t = window.setInterval(() => { void load(); setTick((n) => n + 1); }, EVERY_MS);
+    const t = window.setInterval(() => {
+      setTick((n) => n + 1);
+      if (!streamLive.current || Date.now() - lastState.current > 10_000) void load();
+    }, EVERY_MS);
     const sleep = keepAwake(); nativeKeepAwake(true);
-    return () => { window.clearInterval(t); sleep(); nativeKeepAwake(false); };
+    // The live stream: a one-time ticket, then the state as it changes. On any break it is opened again after 1, 2, 4... up to 30 seconds.
+    let es: EventSource | null = null, stop = false, wait = 1000, retryAt: number | undefined;
+    const retry = () => { if (stop) return; window.clearTimeout(retryAt); retryAt = window.setTimeout(() => void open(), wait); wait = Math.min(wait * 2, 30_000); };
+    const open = async () => {
+      if (stop) return;
+      // Not paired yet: look again shortly (pairing hands this phone its token), without the growing wait.
+      if (!getDeviceState().token) { window.clearTimeout(retryAt); retryAt = window.setTimeout(() => void open(), 2000); return; }
+      try {
+        const r = await fetch("/api/terminal/stream-ticket", { method: "POST", headers: deviceHeader() });
+        if (!r.ok) throw new Error(String(r.status));
+        const { ticket } = (await r.json()) as { ticket: string };
+        if (stop) return;
+        es = new EventSource(apiUrl(`/api/terminal/stream?ticket=${encodeURIComponent(ticket)}`));
+        es.addEventListener("state", (e) => { streamLive.current = true; wait = 1000; try { apply(JSON.parse((e as MessageEvent).data) as ServerState); } catch { /* the next one comes in seconds */ } });
+        es.addEventListener("revoked", () => { streamLive.current = false; es?.close(); setBlocked("revoked"); setS(null); });
+        es.onerror = () => { streamLive.current = false; es?.close(); es = null; retry(); };
+      } catch { retry(); }
+    };
+    void open();
+    return () => { stop = true; window.clearTimeout(retryAt); es?.close(); window.clearInterval(t); sleep(); nativeKeepAwake(false); };
   }, []);
 
   // ---- reacting to what the server says: the QR, and the one moment a payment is announced ----

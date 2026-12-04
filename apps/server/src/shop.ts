@@ -1237,7 +1237,9 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
   });
 
   /** Puts a bank-confirmed PayNow payment on an order, only when the order is open and exactly that much is owed. */
-  const applyPaynow: ApplyPayment = async ({ orderId, amountCents, paymentId, matchedBy }) => {
+  // A payment confirmed: a Soundbox showing it says so at once (its live stream, terminals.ts), not at its next check.
+  const applyPaynow: ApplyPayment = async (x) => { const ok = await applyToOrder(x); if (ok) (app as unknown as { nudgeTerminals?: () => void }).nudgeTerminals?.(); return ok; };
+  const applyToOrder: ApplyPayment = async ({ orderId, amountCents, paymentId, matchedBy }) => {
     // A Soundbox's own keypad payment has no order to put the money on: it is paid when the bank says so, and that is all.
     if (orderId.startsWith(STANDALONE_ORDER)) return true;
     const events = await d.store.eventsForOrder(orderId);

@@ -76,6 +76,9 @@ export interface TerminalDeps {
 }
 
 export class Terminals {
+  /** Called when a terminal's state may have changed (a payment pushed, paid, cancelled, a pairing): its live stream sends it at once. */
+  onChange?: (deviceId?: string) => void;
+  private changed(deviceId?: string) { try { this.onChange?.(deviceId); } catch { /* a stream that cannot be told catches up on its next beat */ } }
   /** A new device's token, held only until its Soundbox collects it (a few seconds after the till types the code). */
   private readonly tokens = new Map<string, { token: string; until: number }>();
   constructor(private d: TerminalDeps) {}
@@ -172,6 +175,7 @@ export class Terminals {
     await db.query("INSERT INTO terminal_pairings (merchant_id, outlet_id, kind, terminal_device_id, pos_device_id, paired_by) VALUES ($1,$2,'soundbox',$3,$4,$5)", [merchantId, pos.outletId, terminalId, pos.id, by.name]);
     await db.query("UPDATE terminal_pairing_sessions SET result_device_id=$2 WHERE id=$1", [s.id, terminalId]);
     await audit(db, merchantId, by.id, "terminal.pair", { terminal: terminalId, name, pos: pos.name, kind: "soundbox" });
+    this.changed(terminalId);
     return { ok: true, terminalId, name };
   }
 
@@ -181,6 +185,7 @@ export class Terminals {
     if (!r.rowCount) return false;
     await this.d.db.query("UPDATE payment_expectations SET state='EXPIRED', cancelled_by='POS', updated_at=now() WHERE merchant_id=$1 AND device_id=$2 AND state='WAITING' AND source='POS_PUSH'", [this.d.merchantId, terminalId]);
     await audit(this.d.db, this.d.merchantId, by.id, "terminal.unpair", { terminal: terminalId, by: by.name });
+    this.changed(terminalId);
     return true;
   }
 
@@ -260,6 +265,7 @@ export class Terminals {
     const shown = !!t && t.online;
     const sb = shown ? await this.config() : null;
     const q = await issueQr(this.d.db, cfg, { merchantId: this.d.merchantId, orderId, amountCents: dueCents, channel: "P", now: this.d.now(), ...(shown ? { deviceId: t!.id, source: "POS_PUSH" as const, ttlMs: sb!.ttlSeconds * 1000 } : {}) });
+    if (shown) this.changed(t!.id); // the Soundbox shows the till's QR at once
     return { q, terminal: t ? { id: t.id, name: t.name, shown, ...(shown ? {} : { why: "offline" as const }) } : null };
   }
 
@@ -302,15 +308,64 @@ export function registerTerminals(app: FastifyInstance, t: Terminals, d: Termina
   const guesses = new FailureLimiter(10, 15 * 60_000);
   const dev = (req: FastifyRequest) => ({ id: req.device!.id, outletId: req.device!.outletId, name: req.device!.name });
 
+  // ---- the live stream (handbook 9.4): the terminal is told the moment its state changes, instead of asking every second ----
+  // Server-sent events, the same as the kitchen's stream: a one-time ticket (an EventSource cannot send the device token), then the
+  // terminal's whole state on connecting, on every change, and every few seconds as a safety net (it also keeps the "Soundbox is
+  // there" signal fresh, and catches a QR running out). The terminal still asks by itself, more slowly, whenever the stream is down.
+  const live = new Map<string, Set<() => void>>();
+  const nudge = (deviceId?: string) => { for (const [id, set] of live) if (!deviceId || id === deviceId) for (const f of set) f(); };
+  t.onChange = nudge;
+  (app as unknown as { nudgeTerminals?: (deviceId?: string) => void }).nudgeTerminals = nudge;
+  const tickets = new Map<string, { device: { id: string; outletId: string; name: string }; exp: number }>();
+  app.post("/api/terminal/stream-ticket", { preHandler: needsDevice }, async (req) => {
+    const now = Date.now();
+    for (const [k, v] of tickets) if (v.exp < now) tickets.delete(k);
+    const ticket = randomBytes(18).toString("base64url");
+    tickets.set(ticket, { device: dev(req), exp: now + 60_000 });
+    return { ticket };
+  });
+  app.get<{ Querystring: { ticket?: string } }>("/api/terminal/stream", async (req, reply) => {
+    const got = tickets.get(String(req.query.ticket ?? ""));
+    tickets.delete(String(req.query.ticket ?? ""));
+    if (!got || got.exp < Date.now()) return reply.code(401).send({ error: "ticket_invalid" });
+    const device = got.device;
+    reply.hijack();
+    const res = reply.raw;
+    res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache, no-transform", Connection: "keep-alive", "X-Accel-Buffering": "no" });
+    let busy = false, again = false, closed = false;
+    const send = async () => {
+      if (closed) return;
+      if (busy) { again = true; return; }
+      busy = true;
+      try {
+        // A device switched off or disconnected in the meantime is told so, and the stream ends.
+        const ok = (await db.query("SELECT 1 FROM devices WHERE id=$1 AND merchant_id=$2 AND active", [device.id, merchantId])).rowCount;
+        if (!ok) { res.write("event: revoked\ndata: {}\n\n"); res.end(); closed = true; return; }
+        res.write(`event: state\ndata: ${JSON.stringify(await t.state(device))}\n\n`);
+      } catch { /* the next beat tries again */ } finally {
+        busy = false;
+        if (again && !closed) { again = false; void send(); }
+      }
+    };
+    const set = live.get(device.id) ?? new Set();
+    set.add(send); live.set(device.id, set);
+    void send();
+    const beat = setInterval(() => void send(), 3000);
+    req.raw.on("close", () => { closed = true; clearInterval(beat); set.delete(send); if (!set.size) live.delete(device.id); });
+  });
+  app.addHook("onClose", async () => { for (const set of live.values()) set.clear(); live.clear(); });
+
   // ---- the terminal itself (its device token; nobody signs in on a Soundbox) ----
   app.get("/api/terminal/state", { preHandler: needsDevice }, async (req) => t.state(dev(req)));
   app.post<{ Body: { amountCents?: number } | undefined }>("/api/terminal/charge", { preHandler: needsDevice }, async (req, reply) => {
     const r = await t.charge(dev(req), Number(req.body?.amountCents));
+    nudge(req.device!.id);
     return r.ok ? r : reply.code(r.error === "bad_amount" ? 400 : 409).send(r);
   });
-  app.post<{ Params: { id: string } }>("/api/terminal/payments/:id/cancel", { preHandler: needsDevice }, async (req, reply) => ((await t.cancel(req.device!.id, req.params.id)) ? { ok: true } : reply.code(404).send({ error: "not_live" })));
+  app.post<{ Params: { id: string } }>("/api/terminal/payments/:id/cancel", { preHandler: needsDevice }, async (req, reply) => ((await t.cancel(req.device!.id, req.params.id).finally(() => nudge(req.device!.id))) ? { ok: true } : reply.code(404).send({ error: "not_live" })));
   app.post<{ Params: { id: string } }>("/api/terminal/payments/:id/regenerate", { preHandler: needsDevice }, async (req, reply) => {
     const r = await t.regenerate(dev(req), req.params.id);
+    nudge(req.device!.id);
     return r.ok ? r : reply.code(r.error === "not_found" ? 404 : 409).send(r);
   });
   app.post<{ Body: { paymentId?: string; event?: string } | undefined }>("/api/terminal/ack", { preHandler: needsDevice }, async (req) => { await t.ack(req.device!.id, String(req.body?.paymentId ?? ""), String(req.body?.event ?? "")); return { ok: true }; });

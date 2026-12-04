@@ -247,3 +247,44 @@ describe("the till pushes a PayNow payment to its Soundbox", () => {
     expect((await state()).payment).toMatchObject({ paymentId: onBox.paymentId, state: "PAID" });
   });
 });
+
+describe("the Soundbox's live stream", () => {
+  it("is told its state at once: a new QR and the payment, well before its few-second safety beat; a ticket works once", async () => {
+    expect((await call("/api/terminal/stream?ticket=nope")).status).toBe(401);
+    const { ticket } = (await call("/api/terminal/stream-ticket", { body: {}, device: box.token })).json;
+    const ac = new AbortController();
+    const res = await fetch(`${base}/api/terminal/stream?ticket=${ticket}`, { signal: ac.signal });
+    expect(res.headers.get("content-type")).toContain("text/event-stream");
+    expect((await call(`/api/terminal/stream?ticket=${ticket}`)).status).toBe(401); // used
+    const seen: Array<{ at: number; state: any }> = [];
+    const reader = res.body!.getReader();
+    const dec = new TextDecoder(); let buf = "";
+    void (async () => {
+      for (;;) {
+        const { value, done } = await reader.read().catch(() => ({ value: undefined, done: true }));
+        if (done) return;
+        buf += dec.decode(value, { stream: true });
+        let i;
+        while ((i = buf.indexOf("\n\n")) >= 0) {
+          const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+          const data = /^event: state\ndata: (.*)$/m.exec(chunk)?.[1];
+          if (data) seen.push({ at: Date.now(), state: JSON.parse(data) });
+        }
+      }
+    })();
+    const waitFor = async (ok: (s: any) => boolean, ms: number) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { const hit = seen.find((x) => ok(x.state)); if (hit) return hit; await new Promise((r) => setTimeout(r, 25)); } return null; };
+    expect(await waitFor(() => true, 1000)).not.toBeNull(); // its state as soon as it connects
+    const t0 = Date.now();
+    const c = (await call("/api/terminal/charge", { body: { amountCents: 450 }, device: box.token })).json;
+    const live = await waitFor((s) => s.payment?.paymentId === c.paymentId && s.payment.state === "LIVE", 1500);
+    expect(live).not.toBeNull();
+    expect(live!.at - t0).toBeLessThan(1500);
+    const t1 = Date.now();
+    await bank({ paymentId: c.paymentId });
+    const paid = await waitFor((s) => s.payment?.paymentId === c.paymentId && s.payment.state === "PAID", 2500);
+    expect(paid).not.toBeNull();
+    expect(paid!.at - t1).toBeLessThan(1500); // told when the bank's alert is matched, not at the next 3-second beat
+    ac.abort();
+  });
+});
+
