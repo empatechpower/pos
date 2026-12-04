@@ -38,7 +38,7 @@ export interface TelegramDeps {
   needsDevice?: (req: FastifyRequest, reply: FastifyReply) => unknown;
   /** Sales and order data for /sales and /orders. */
   reports?: {
-    sales: (from?: string, to?: string) => Promise<{ from: string; to: string; orders: number; items: number; grossCents: number; serviceCents: number; averageOrderCents: number; byChannel: { commissionCents?: number; channel: string; orders: number; cents: number }[]; products: { name: string; qty: number; cents: number }[] }>;
+    sales: (from?: string, to?: string) => Promise<{ from: string; to: string; orders: number; items: number; grossCents: number; serviceCents: number; averageOrderCents: number; byChannel: { commissionCents?: number; channel: string; orders: number; cents: number }[]; products: { name: string; qty: number; cents: number }[]; profit?: { costedSalesCents: number; profitCents: number; marginPct: number; uncostedItems: number } }>;
     orders: (from?: string, to?: string, includeCancelled?: boolean) => Promise<{ from: string; to: string; count: number; orders: { orderId: string; queueNumber: string | null; openedAt: string; channel: string; table: string | null; stage: string; customerName: string | null; lines: { name: string; qty: number; unitCents: number; options: string[] }[]; subtotalCents: number; serviceCents: number; totalCents: number; paidCents: number }[] }>;
     today: () => string;
     /** The hour (0-23) in the shop's time zone, for the end-of-day summary. */
@@ -491,7 +491,7 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
     if (!r.orders) return `No sales for ${range.label}.`;
     const top = r.products.slice(0, 8).map((x, i) => `${i + 1}. ${x.name}: ${x.qty} (${money(x.cents)})`).join("\n");
     const ch = r.byChannel.map((x) => `${x.channel}: ${x.orders} orders, ${money(x.cents)}${x.commissionCents !== undefined ? ` (commission ${money(x.commissionCents)})` : ""}`).join("\n");
-    return `Sales for ${range.label} (${r.from}${r.from === r.to ? "" : ` to ${r.to}`})\n${r.orders} orders · ${r.items} items\nTotal ${money(r.grossCents)} (service charge ${money(r.serviceCents)}) · average ${money(r.averageOrderCents)}\n\n${ch}\n\nTop items:\n${top}\n\nFor every order as a spreadsheet: /orders ${arg || "today"}`;
+    return `Sales for ${range.label} (${r.from}${r.from === r.to ? "" : ` to ${r.to}`})\n${r.orders} orders · ${r.items} items\nTotal ${money(r.grossCents)} (service charge ${money(r.serviceCents)}) · average ${money(r.averageOrderCents)}${r.profit && r.profit.costedSalesCents > 0 ? `\nGross profit ${money(r.profit.profitCents)} (${r.profit.marginPct.toFixed(0)}% on items with a cost${r.profit.uncostedItems ? `; ${r.profit.uncostedItems} item${r.profit.uncostedItems === 1 ? " has" : "s have"} no cost yet` : ""})` : ""}\n\n${ch}\n\nTop items:\n${top}\n\nFor every order as a spreadsheet: /orders ${arg || "today"}`;
   };
   const showSales = async (chatId: number, arg: string) => send(chatId, await salesMessage(arg));
 

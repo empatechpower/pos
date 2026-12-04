@@ -2,7 +2,7 @@ import cors from "@fastify/cors";
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { outletCodeProblem, withTaxPack, isTaxCountry, TAX_PACKS, DEFAULT_COUNTRY, cleanTenderRounding, taxPackFor, type BuilderSpec, guestCheck, plainText, receipt, type OrderState, type PrintContext, commissionOf, tabPaymentReceipt, type ProductStock, validateProductStock, isTimeZone, validCoordinates, validateOutletOverride, validateWindows, type MenuWindows, confirmedPaid, hourly, isFullyPaid, productMix, summarize, menuFor, newId, orderTotals, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type ChannelKind, type OptionGroup, type OrderEvent } from "@pos/core";
+import { mixProfit, outletCodeProblem, withTaxPack, isTaxCountry, TAX_PACKS, DEFAULT_COUNTRY, cleanTenderRounding, taxPackFor, type BuilderSpec, guestCheck, plainText, receipt, type OrderState, type PrintContext, commissionOf, tabPaymentReceipt, type ProductStock, validateProductStock, isTimeZone, validCoordinates, validateOutletOverride, validateWindows, type MenuWindows, confirmedPaid, hourly, isFullyPaid, productMix, summarize, menuFor, newId, orderTotals, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type ChannelKind, type OptionGroup, type OrderEvent } from "@pos/core";
 import { canDo, permissionsOf, PERMISSION_OPTIONS, loadRolePermissions, rolePermissions, saveRolePermissions, setRolePermissions, CASHIER_TOPUP_LIMIT_CENTS, audit, checkStaffPin, authenticate, authenticateAgent, can, createAgent, createConnectCode, redeemConnectCode, createStaff, listAgents, login, loginByPhone, logout, normalisePhone, setStaffPhone, recentAudit, revokeAgent, type Permission, type Role, type Staff, checkStaffBy, customRoles, setCustomRoles } from "./auth.js";
 import type { CatalogStore, ChangeResult, PgCatalogStore } from "./catalog.js";
 import type { Db } from "./db/pool.js";
@@ -15,7 +15,7 @@ import { registerTimeclock } from "./timeclock.js";
 import { registerDisplay } from "./display.js";
 import { registerPromoAdmin, releasePromo } from "./promo.js";
 import { reconcileOrderStock, registerStock, checkLowStock } from "./stock.js";
-import { registerImport } from "./importItems.js";
+import { costsOf, registerImport } from "./importItems.js";
 import { TabError, TabService } from "./tabs.js";
 import { registerTabRoutes } from "./tabRoutes.js";
 import { allPaynowConfigs, AmountNotAllowed, issueQr, loadPaynow, loadPaynowOverrides, savePaynow, savePaynowOverride } from "./paynow.js";
@@ -805,9 +805,12 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
         p.qty += l.qty; p.cents += l.unitCents * l.qty; products.set(l.name, p);
       }
     }
+    // What the items cost the shop (product_costs): profit on the items that have a cost.
+    const costs = db ? await costsOf(db, merchantId) : {};
+    const mix = productMix(orders, (id) => cat.get(id) ?? "", {}, (id) => costs[id]);
     const list = <K>(m: Map<K, { orders: number; cents: number }>, key: string) => [...m].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([k, v]) => ({ [key]: k, orders: v.orders, cents: v.cents }));
     return {
-      summary: summarize(everyOne, config), hourly: hourly(orders, config), mix: productMix(orders, (id) => cat.get(id) ?? ""),
+      summary: summarize(everyOne, config), hourly: hourly(orders, config), mix, profit: mixProfit(mix),
       from, to, orders: orders.length, items, subtotalCents: subtotal, serviceCents: service, grossCents: gross, averageOrderCents: orders.length ? Math.round(gross / orders.length) : 0,
       byDay: list(days, "day"), byHour: list(hours, "hour"), byChannel: [...channels].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([channel, v]) => ({ channel, orders: v.orders, cents: v.cents, ...(commissions.has(channel) ? { commissionCents: commissions.get(channel)! } : {}) })),
       products: [...products].map(([name, v]) => ({ name, qty: v.qty, cents: v.cents })).sort((a, b) => b.qty - a.qty || b.cents - a.cents),
@@ -818,6 +821,9 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     if (scope === "denied") return reply.code(403).send({ error: "outside_your_scope" });
     return salesReport(req.query.from, req.query.to, scope);
   });
+
+  /** What each item costs the shop, for the profit in the reports: anyone who may read the reports (the menu screens have their own). */
+  app.get("/api/reports/costs", { preHandler: needs("audit.read") }, async () => ({ costs: db ? await costsOf(db, merchantId) : {} }));
 
   /** One row per outlet this login may see, with the sales summary of each and a total: the brand owner's roll-up. */
   app.get<{ Querystring: { from?: string; to?: string } }>("/api/reports/outlets", { preHandler: needs("audit.read") }, async (req) => {

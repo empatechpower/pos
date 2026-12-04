@@ -89,12 +89,20 @@ export function hourly(all: readonly OrderState[], config: BusinessConfig): Hour
   return [...m].sort((a, b) => a[0] - b[0]).map(([hour, v]) => ({ hour, orders: v.orders, items: v.items, averageCents: Math.round(v.cents / v.orders), cents: v.cents }));
 }
 
-export interface MixRow { name: string; category: string; qty: number; cents: Cents; averageCents: Cents; share: number }
+export interface MixRow {
+  name: string; category: string; qty: number; cents: Cents; averageCents: Cents; share: number;
+  /** With costs (what the shop pays for an item): how many of those sold had a cost, what they cost, and the profit and margin on them. */
+  costedQty?: number; costCents?: Cents; profitCents?: Cents; marginPct?: number;
+}
 export interface MixFilter { category?: string; channel?: string; weekday?: number }
 
-/** Product Mix: what sold, what didn't. Revenue is the item price before discounts; share is of all item sales in the selection. */
-export function productMix(all: readonly OrderState[], categoryOf: (productId: string) => string, filter: MixFilter = {}): MixRow[] {
-  const m = new Map<string, { name: string; category: string; qty: number; cents: number }>();
+/**
+ * Product Mix: what sold, what didn't. Revenue is the item price before discounts; share is of all item sales in the selection. Given each
+ * item's cost (`costOf`), it also says what the items cost and the profit on them. The cost is the item's cost as it is now (costs are not
+ * kept by date), and is set per item, so an add-on's own cost is not in it.
+ */
+export function productMix(all: readonly OrderState[], categoryOf: (productId: string) => string, filter: MixFilter = {}, costOf?: (productId: string) => number | undefined): MixRow[] {
+  const m = new Map<string, { name: string; category: string; qty: number; cents: number; costedQty: number; costedCents: number; costCents: number }>();
   let total = 0;
   for (const o of all) {
     if (o.stage === "cancelled") continue;
@@ -104,11 +112,17 @@ export function productMix(all: readonly OrderState[], categoryOf: (productId: s
       if (l.qty <= 0) continue;
       const category = categoryOf(l.productId) || "Other";
       if (filter.category && category !== filter.category) continue;
-      const x = m.get(l.name) ?? { name: l.name, category, qty: 0, cents: 0 };
-      x.qty += l.qty; x.cents += l.unitCents * l.qty; total += l.unitCents * l.qty; m.set(l.name, x);
+      const x = m.get(l.name) ?? { name: l.name, category, qty: 0, cents: 0, costedQty: 0, costedCents: 0, costCents: 0 };
+      x.qty += l.qty; x.cents += l.unitCents * l.qty; total += l.unitCents * l.qty;
+      const cost = costOf?.(l.productId);
+      if (cost !== undefined) { x.costedQty += l.qty; x.costedCents += l.unitCents * l.qty; x.costCents += cost * l.qty; }
+      m.set(l.name, x);
     }
   }
-  return [...m.values()].map((x) => ({ ...x, averageCents: Math.round(x.cents / x.qty), share: total ? x.cents / total : 0 })).sort((a, b) => b.qty - a.qty || b.cents - a.cents);
+  return [...m.values()].map(({ costedQty, costedCents, costCents, ...x }) => ({
+    ...x, averageCents: Math.round(x.cents / x.qty), share: total ? x.cents / total : 0,
+    ...(costedQty ? { costedQty, costCents, profitCents: costedCents - costCents, marginPct: costedCents ? ((costedCents - costCents) / costedCents) * 100 : 0 } : {}),
+  })).sort((a, b) => b.qty - a.qty || b.cents - a.cents);
 }
 
 /**
@@ -174,4 +188,15 @@ export function staffSales(all: readonly OrderState[], config: BusinessConfig, s
   }
   for (const r of rows.values()) { r.netCents = r.takenCents - r.refundedCents; r.averageCents = r.orders ? Math.round(r.takenCents / r.orders) : 0; }
   return [...rows.values()].sort((a, b) => b.takenCents - a.takenCents || a.name.localeCompare(b.name));
+}
+
+/** The profit on a product mix: sales of the items that have a cost, what they cost, the profit and margin, and how much sold with no cost. */
+export function mixProfit(rows: readonly MixRow[]): { salesCents: Cents; costedSalesCents: Cents; costCents: Cents; profitCents: Cents; marginPct: number; uncostedItems: number; uncostedCents: Cents } {
+  let sales = 0, costedSales = 0, cost = 0, uncostedItems = 0, uncosted = 0;
+  for (const r of rows) {
+    sales += r.cents;
+    if (r.costedQty) { const share = r.costedQty / r.qty; costedSales += Math.round(r.cents * share); cost += r.costCents ?? 0; }
+    if (!r.costedQty || r.costedQty < r.qty) { uncostedItems++; uncosted += Math.round(r.cents * (1 - (r.costedQty ?? 0) / r.qty)); }
+  }
+  return { salesCents: sales, costedSalesCents: costedSales, costCents: cost, profitCents: costedSales - cost, marginPct: costedSales ? ((costedSales - cost) / costedSales) * 100 : 0, uncostedItems, uncostedCents: uncosted };
 }

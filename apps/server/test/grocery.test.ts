@@ -222,3 +222,22 @@ describe("running low", () => {
     expect((await call("/api/catalog/products/no-such-item/cost", { method: "PUT", body: { costCents: 1 }, ...as(mgr) })).status).toBe(404);
   });
 });
+
+describe("profit in the reports", () => {
+  it("the sales report says what the items sold cost and the profit on them; report readers can read the costs", async () => {
+    const m = await menu();
+    const rice = m.products.find((p: any) => p.name === "Jasmine Rice 5kg");
+    const orderId = newId(); const e = (x: object) => ({ id: `pr${++n}`, orderId, deviceId: till.id, ts: Date.now(), seq: n, ...x });
+    await call("/api/sync/push", { body: { events: [e({ type: "OrderOpened", fulfilment: "takeaway", channelId: "take-away", channelName: "Take away", serviceCharge: false, queueNumber: "P1" }), e({ type: "ItemAdded", lineId: "r1", productId: rice.id, name: rice.name, unitCents: 1250, qty: 2 }), e({ type: "ItemAdded", lineId: "x1", productId: "no-cost-item", name: "Loose Candy", unitCents: 100, qty: 3 }), e({ type: "PaymentRecorded", paymentId: `pp${n}`, method: "cash", amountCents: 2800, confirmed: true })] }, device: till.token });
+    const r = (await call("/api/reports/sales", as(mgr))).json;
+    const row = r.mix.find((x: any) => x.name === "Jasmine Rice 5kg");
+    expect(row.costCents).toBe(row.costedQty * 980);
+    expect(row.profitCents).toBe(row.cents - row.costCents);
+    expect(r.mix.find((x: any) => x.name === "Loose Candy")).not.toHaveProperty("costCents");
+    expect(r.profit).toMatchObject({ uncostedItems: expect.any(Number) });
+    expect(r.profit.costCents).toBeGreaterThan(0);
+    expect((await call("/api/reports/costs", as(mgr))).json.costs[rice.id]).toBe(980);
+    expect((await call("/api/reports/costs", as(cashier))).status).toBe(403); // a cashier does not read the reports
+  });
+});
+

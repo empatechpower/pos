@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { confirmedPaid, formatMoney, hourly, isFullyPaid, optionLines, orderTotals, productMix, reportWeekday, staffSales, summarize, type BusinessConfig, type Catalog, type OrderState, paymentKey, paymentLabel } from "@pos/core";
+import { confirmedPaid, formatMoney, hourly, mixProfit, isFullyPaid, optionLines, orderTotals, productMix, reportWeekday, staffSales, summarize, type BusinessConfig, type Catalog, type OrderState, paymentKey, paymentLabel } from "@pos/core";
 import { staffFetch } from "../auth";
 import { logView } from "../orderViews";
 import { useOrders } from "../hooks";
@@ -37,7 +37,10 @@ export function Reports({ config, catalog }: { config: BusinessConfig; catalog?:
   const [mixDay, setMixDay] = useState("");
   const [showCancelled, setShowCancelled] = useState(false);
   const [q, setQ] = useState("");
-  const [sort, setSort] = useState<"qty" | "rev">("qty");
+  const [sort, setSort] = useState<"qty" | "rev" | "profit">("qty");
+  // What each item costs the shop (Prices > costs): the profit on what sold. Read by anyone who may read the reports.
+  const [costs, setCosts] = useState<Record<string, number>>({});
+  useEffect(() => { void staffFetch("/api/reports/costs").then(async (r) => { if ("res" in r && r.res.ok) setCosts(((await r.res.json()) as { costs: Record<string, number> }).costs); }); }, []);
 
   useEffect(() => {
     void (async () => {
@@ -70,7 +73,7 @@ export function Reports({ config, catalog }: { config: BusinessConfig; catalog?:
   const summary = useMemo(() => summarize(rangeOrders, config), [rangeOrders, config]);
   const hours = useMemo(() => hourly(rangeOrders, config), [rangeOrders, config]);
   const categoryOf = useMemo(() => { const m = new Map((catalog?.products ?? []).map((p) => [p.id, p.category])); return (id: string) => m.get(id) ?? ""; }, [catalog]);
-  const mix = useMemo(() => productMix(rangeOrders, categoryOf, { category: mixCat || undefined, channel: mixChannel || undefined, weekday: mixDay === "" ? undefined : Number(mixDay) }), [rangeOrders, categoryOf, mixCat, mixChannel, mixDay]);
+  const mix = useMemo(() => productMix(rangeOrders, categoryOf, { category: mixCat || undefined, channel: mixChannel || undefined, weekday: mixDay === "" ? undefined : Number(mixDay) }, (id) => costs[id]), [costs, rangeOrders, categoryOf, mixCat, mixChannel, mixDay]);
   const mixCats = useMemo(() => [...new Set(productMix(rangeOrders, categoryOf).map((x) => x.category))].sort(), [rangeOrders, categoryOf]);
   const mixChannels = useMemo(() => [...new Set(rangeOrders.map((o) => o.channelName ?? o.fulfilment))].sort(), [rangeOrders]);
   const gross = rows.reduce((n, r) => n + r.total, 0);
@@ -213,7 +216,7 @@ export function Reports({ config, catalog }: { config: BusinessConfig; catalog?:
       rowsOut = [["Staff", "Taken (S$)", "Orders", "Average order (S$)", "Cash (S$)", "PayNow (S$)", "Card (S$)", "Credit (S$)", "Refunds approved", "Refunded (S$)", "Discounts given", "Discounted (S$)", "Orders voided", "Voided (S$)", "Net (S$)"],
         ...staffRows.map((r) => [r.name, money(r.takenCents), r.orders, money(r.averageCents), money(r.byMethod.cash ?? 0), money(r.byMethod.paynow ?? 0), money(r.byMethod.card ?? 0), money(r.byMethod.credit ?? 0), r.refunds, money(r.refundedCents), r.discounts, money(r.discountCents), r.voids, money(r.voidedCents), money(r.netCents)])];
     } else if (tab === "products") {
-      rowsOut = [["Item", "Category", "Quantity", "Sales (S$)", "Average (S$)", "Share of sales (%)"], ...mix.map((m) => [m.name, m.category, m.qty, money(m.cents), money(m.averageCents), (m.share * 100).toFixed(1)])];
+      rowsOut = [["Item", "Category", "Quantity", "Sales (S$)", "Average (S$)", "Share of sales (%)", "Cost (S$)", "Profit (S$)", "Margin (%)"], ...mix.map((m) => [m.name, m.category, m.qty, money(m.cents), money(m.averageCents), (m.share * 100).toFixed(1), m.costCents !== undefined ? money(m.costCents) : "", m.profitCents !== undefined ? money(m.profitCents) : "", m.marginPct !== undefined ? m.marginPct.toFixed(1) : ""])];
     } else if (tab === "orders") {
       rowsOut = [["Date", "Time", "Order", "Where", "Customer", "Items", "Total (S$)", "Status"], ...rows.map((r) => [dayKey(r.o.openedAt), timeOf(r.o.openedAt), r.o.queueNumber ?? "", r.o.spot ?? r.o.channelName ?? r.o.fulfilment, r.member, r.items, money(r.total), r.o.voided ? "Voided" : isFullyPaid(r.o, config) ? "Paid" : "Open"])];
     } else if (tab === "credit") {
@@ -310,22 +313,30 @@ export function Reports({ config, catalog }: { config: BusinessConfig; catalog?:
             <select value={mixDay} onChange={(e) => setMixDay(e.target.value)} aria-label="Day of week"><option value="">Every weekday</option>{["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"].map((d, i) => <option key={d} value={i}>{d}</option>)}</select>
           </div>
           <input className="rp-search" placeholder="Search products…" value={q} onChange={(e) => setQ(e.target.value)} />
-          <div className="seg"><button className={sort === "qty" ? "on" : ""} onClick={() => setSort("qty")}>By quantity</button><button className={sort === "rev" ? "on" : ""} onClick={() => setSort("rev")}>By sales</button></div>
+          <div className="seg"><button className={sort === "qty" ? "on" : ""} onClick={() => setSort("qty")}>By quantity</button><button className={sort === "rev" ? "on" : ""} onClick={() => setSort("rev")}>By sales</button><button className={sort === "profit" ? "on" : ""} onClick={() => setSort("profit")}>By profit</button></div>
           {(() => {
-            const ranked = [...mix].sort((a, b) => (sort === "qty" ? b.qty - a.qty || b.cents - a.cents : b.cents - a.cents || b.qty - a.qty));
+            const ranked = [...mix].sort((a, b) => (sort === "qty" ? b.qty - a.qty || b.cents - a.cents : sort === "profit" ? (b.profitCents ?? -Infinity) - (a.profitCents ?? -Infinity) || b.cents - a.cents : b.cents - a.cents || b.qty - a.qty));
             const top = ranked.slice(0, 10);
-            const biggest = Math.max(1, ...top.map((x) => (sort === "qty" ? x.qty : x.cents)));
+            const value = (x: (typeof mix)[number]) => (sort === "qty" ? x.qty : sort === "profit" ? Math.max(0, x.profitCents ?? 0) : x.cents);
+            const biggest = Math.max(1, ...top.map(value));
+            const pf = mixProfit(mix);
             return (
               <>
+                <div className="rp-card"><h3>Profit</h3>
+                  {pf.costedSalesCents > 0 ? (
+                    <p style={{ margin: 0 }}><b style={{ fontSize: "1.3em" }}>{formatMoney(pf.profitCents)}</b> gross profit, <b>{pf.marginPct.toFixed(1)}%</b> margin, on {formatMoney(pf.costedSalesCents)} of items with a cost (they cost {formatMoney(pf.costCents)}).{pf.uncostedItems ? <span className="muted"> {pf.uncostedItems} item{pf.uncostedItems === 1 ? "" : "s"} sold ({formatMoney(pf.uncostedCents)}) {pf.uncostedItems === 1 ? "has" : "have"} no cost yet: set costs under Prices.</span> : null}</p>
+                  ) : <p className="muted" style={{ margin: 0 }}>No item sold here has a cost yet. Set what each item costs you under Prices (or import costs from a spreadsheet), and the profit shows here.</p>}
+                  <p className="muted" style={{ margin: "6px 0 0", fontSize: ".85em" }}>Item price before discounts, less each item's cost as it is set now. An add-on's own cost is not included.</p>
+                </div>
                 <div className="rp-card"><h3>Top {top.length || 10}</h3>
                   {top.length === 0 ? <p className="muted">Nothing sold in this selection.</p> : top.map((x) => (
-                    <div className="rp-hbar" key={x.name}><span style={{ width: 110, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{x.name}</span><span className="rp-track"><i style={{ width: `${((sort === "qty" ? x.qty : x.cents) / biggest) * 100}%` }} /></span><span style={{ minWidth: 80 }}>{sort === "qty" ? `${x.qty} sold` : formatMoney(x.cents)}</span></div>
+                    <div className="rp-hbar" key={x.name}><span style={{ width: 110, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{x.name}</span><span className="rp-track"><i style={{ width: `${(value(x) / biggest) * 100}%` }} /></span><span style={{ minWidth: 80 }}>{sort === "qty" ? `${x.qty} sold` : sort === "profit" ? (x.profitCents !== undefined ? formatMoney(x.profitCents) : "no cost") : formatMoney(x.cents)}</span></div>
                   ))}
                 </div>
                 <div className="rp-card"><h3>{ranked.length} products</h3>
                   {ranked.filter((p) => !needle || p.name.toLowerCase().includes(needle)).map((p) => (
                     <button key={p.name} className="rp-row" onClick={() => open({ kind: "product", name: p.name })}>
-                      <span className="rp-main"><b>{p.name}</b><small>{p.category} · {p.qty} sold · avg {formatMoney(p.averageCents)} · {pct(p.share * 100)}</small></span><span className="rp-amt">{formatMoney(p.cents)}</span><span className="rp-chev">›</span>
+                      <span className="rp-main"><b>{p.name}</b><small>{p.category} · {p.qty} sold · avg {formatMoney(p.averageCents)} · {pct(p.share * 100)}{p.profitCents !== undefined ? ` · profit ${formatMoney(p.profitCents)} (${p.marginPct!.toFixed(0)}%)` : ""}</small></span><span className="rp-amt">{formatMoney(p.cents)}</span><span className="rp-chev">›</span>
                     </button>
                   ))}
                 </div>

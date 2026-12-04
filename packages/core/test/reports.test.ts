@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { PRESETS, hourly, orderTotals, productMix, summarize, type OrderState } from "../src/index.js";
+import { PRESETS, hourly, mixProfit, orderTotals, productMix, summarize, type OrderState } from "../src/index.js";
 
 const config = PRESETS.fastServe("bp", "Bailey & Patch", "EV");
 let n = 0;
@@ -60,3 +60,20 @@ describe("product mix", () => {
     expect(productMix(all, cat, { weekday: 1 }).map((x) => x.name)).toEqual(["Toast"]); // 16 Nov 2026 is a Monday
   });
 });
+
+describe("profit on what sold", () => {
+  it("cost, profit and margin per item from each item's cost; an item with no cost is said, not counted as free", () => {
+    const toast = order({ openedAt: at("09:10") }, 500, 2); // 2 x 5.00
+    const kopi = { ...order({ openedAt: at("09:20") }, 230, 3), lines: [{ lineId: "k", productId: "kopi", name: "Kopi", unitCents: 230, qty: 3 }] };
+    const cake = { ...order({ openedAt: at("09:30") }, 800, 1), lines: [{ lineId: "c", productId: "cake", name: "Cake", unitCents: 800, qty: 1 }] };
+    const costs: Record<string, number> = { toast: 150, kopi: 60 };
+    const mix = productMix([toast, kopi, cake], () => "Food", {}, (id) => costs[id]);
+    expect(mix.find((m) => m.name === "Toast")).toMatchObject({ qty: 2, cents: 1000, costedQty: 2, costCents: 300, profitCents: 700, marginPct: 70 });
+    expect(mix.find((m) => m.name === "Kopi")).toMatchObject({ costCents: 180, profitCents: 510 });
+    expect(mix.find((m) => m.name === "Cake")).not.toHaveProperty("costCents");
+    expect(mixProfit(mix)).toEqual({ salesCents: 2490, costedSalesCents: 1690, costCents: 480, profitCents: 1210, marginPct: (1210 / 1690) * 100, uncostedItems: 1, uncostedCents: 800 });
+    // Without costs, nothing changes from before.
+    expect(productMix([toast], () => "Food")[0]).not.toHaveProperty("profitCents");
+  });
+});
+
