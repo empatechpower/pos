@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PRESETS, type OrderEvent } from "@pos/core";
 import { buildApp } from "../src/app.js";
-import { createStaff, resetRolePermissions } from "../src/auth.js";
+import { can, canDo, createStaff, resetRolePermissions, setRolePermissions } from "../src/auth.js";
 import { PgCatalogStore } from "../src/catalog.js";
 import { seedCatalog } from "../src/catalogSeed.js";
 import { createEnrollmentCode, enroll } from "../src/devices.js";
@@ -154,6 +154,55 @@ describe("one person different from their role", () => {
     await call(`/api/staff/${catId}/permissions`, { method: "PUT", body: { allow: [], deny: [] }, staff: owner });
     await call(`/api/staff/${maxId}/permissions`, { method: "PUT", body: { allow: [], deny: [] }, staff: owner });
     expect((await person(catId)).permissions).toEqual(expect.arrayContaining(["wallet.read", "wallet.spend", "wallet.topup", "print.reprint"]));
+  });
+
+  it("each shop's choice is its own: one shop letting cashiers refund changes nothing at another shop on the same server", () => {
+    setRolePermissions("cashier", ["wallet.topup", "print.reprint", "order.refund"], "shop-a");
+    setRolePermissions("cashier", ["wallet.topup"], "shop-b");
+    expect(canDo({ role: "cashier", merchantId: "shop-a" }, "order.refund")).toBe(true);
+    expect(canDo({ role: "cashier", merchantId: "shop-b" }, "order.refund")).toBe(false);
+    expect(canDo({ role: "cashier", merchant_id: "shop-b" }, "print.reprint")).toBe(false); // a raw staff row says its shop too
+    // A shop with nothing saved, or none named, gets the defaults: never another shop's choice.
+    expect(canDo({ role: "cashier", merchantId: "shop-c" }, "order.refund")).toBe(false);
+    expect(canDo({ role: "cashier" }, "print.reprint")).toBe(true);
+    expect(can("cashier", "order.refund", "shop-a")).toBe(true);
+    expect(can("cashier", "order.refund", "shop-b")).toBe(false);
+    resetRolePermissions("shop-a"); resetRolePermissions("shop-b");
+  });
+
+  it("the owner makes a named role (Supervisor, based on Cashier, may refund), gives it to someone, changes it, and takes it away", async () => {
+    // Made, with the permissions sent; one a cashier-based role cannot have is left out.
+    const made = await call("/api/settings/permissions", { method: "PUT", staff: owner, body: { custom: [{ name: "Supervisor", base: "cashier", perms: ["order.refund", "wallet.topup", "device.manage"] }] } });
+    expect(made.status).toBe(200);
+    expect(made.json.custom).toEqual([{ id: "r-supervisor", name: "Supervisor", base: "cashier", perms: ["order.refund", "wallet.topup"] }]);
+    expect(made.json.options.find((o: any) => o.id === "order.refund").family).toBe("till");
+    expect(made.json.options.find((o: any) => o.id === "catalog.manage").family).toBe("office");
+    // A manager cannot make roles; a built-in name or a repeated name is refused.
+    expect((await call("/api/settings/permissions", { method: "PUT", staff: mgr, body: { custom: [] } })).status).toBe(403);
+    expect((await call("/api/settings/permissions", { method: "PUT", staff: owner, body: { custom: [{ name: "Manager", base: "manager", perms: [] }] } })).json.error).toMatch(/built-in/);
+    expect((await call("/api/settings/permissions", { method: "PUT", staff: owner, body: { custom: [{ id: "r-supervisor", name: "Supervisor", base: "cashier", perms: ["order.refund", "wallet.topup"] }, { name: "supervisor", base: "cashier", perms: [] }] } })).status).toBe(400);
+    expect((await call("/api/settings/permissions", { staff: owner })).json.custom).toHaveLength(1); // the refused change left the role as it was
+    // Someone added with that role can refund on their own, and their sign-in says which role.
+    expect((await call("/api/staff", { staff: owner, body: { code: "SUE", name: "Sue", role: "r-supervisor", pin: "4444" } })).json).toMatchObject({ role: "cashier", roleId: "r-supervisor" });
+    const sue = await login("SUE", "4444");
+    expect(sue.staff).toMatchObject({ role: "cashier", roleName: "Supervisor" });
+    expect(sue.staff.permissions).toContain("order.refund");
+    expect((await call("/api/staff", { staff: owner })).json.staff.find((x: any) => x.code === "SUE")).toMatchObject({ roleId: "r-supervisor" });
+    // Back to plain Cashier: no refunds on her own any more.
+    const id = (await call("/api/staff", { staff: owner })).json.staff.find((x: any) => x.code === "SUE").id;
+    expect((await call(`/api/staff/${id}/role`, { method: "PUT", staff: owner, body: { role: "cashier" } })).json).toMatchObject({ ok: true, role: "cashier", roleId: null });
+    expect((await login("SUE", "4444")).staff.permissions).not.toContain("order.refund");
+    // Given the role again, then the role is deleted: she is back on Cashier.
+    await call(`/api/staff/${id}/role`, { method: "PUT", staff: owner, body: { role: "r-supervisor" } });
+    expect((await login("SUE", "4444")).staff.permissions).toContain("order.refund");
+    await call("/api/settings/permissions", { method: "PUT", staff: owner, body: { custom: [] } });
+    expect((await db.query("SELECT role, role_id FROM staff WHERE code='SUE' AND merchant_id='bp'")).rows[0]).toEqual({ role: "cashier", role_id: null });
+    expect((await login("SUE", "4444")).staff.permissions).not.toContain("order.refund");
+    // The owner's own role is not changed here.
+    const ownerId = (await db.query("SELECT id FROM staff WHERE code='OWN' AND merchant_id='bp'")).rows[0].id;
+    expect((await call(`/api/staff/${ownerId}/role`, { method: "PUT", staff: owner, body: { role: "cashier" } })).status).toBe(409);
+    const logged = (await db.query("SELECT action FROM audit_log WHERE merchant_id='bp' AND action IN ('staff.role','staff.create','settings.permissions')")).rows.map((r) => r.action);
+    expect(logged).toEqual(expect.arrayContaining(["staff.role", "staff.create", "settings.permissions"]));
   });
 });
 

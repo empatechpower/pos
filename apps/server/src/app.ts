@@ -3,7 +3,7 @@ import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { outletCodeProblem, withTaxPack, isTaxCountry, TAX_PACKS, DEFAULT_COUNTRY, cleanTenderRounding, taxPackFor, type BuilderSpec, guestCheck, plainText, receipt, type OrderState, type PrintContext, commissionOf, tabPaymentReceipt, type ProductStock, validateProductStock, isTimeZone, validCoordinates, validateOutletOverride, validateWindows, type MenuWindows, confirmedPaid, hourly, isFullyPaid, productMix, summarize, menuFor, newId, orderTotals, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type ChannelKind, type OptionGroup, type OrderEvent } from "@pos/core";
-import { canDo, permissionsOf, PERMISSION_OPTIONS, loadRolePermissions, rolePermissions, saveRolePermissions, setRolePermissions, CASHIER_TOPUP_LIMIT_CENTS, audit, checkStaffPin, authenticate, authenticateAgent, can, createAgent, createConnectCode, redeemConnectCode, createStaff, listAgents, login, loginByPhone, logout, normalisePhone, setStaffPhone, recentAudit, revokeAgent, type Permission, type Role, type Staff, checkStaffBy } from "./auth.js";
+import { canDo, permissionsOf, PERMISSION_OPTIONS, loadRolePermissions, rolePermissions, saveRolePermissions, setRolePermissions, CASHIER_TOPUP_LIMIT_CENTS, audit, checkStaffPin, authenticate, authenticateAgent, can, createAgent, createConnectCode, redeemConnectCode, createStaff, listAgents, login, loginByPhone, logout, normalisePhone, setStaffPhone, recentAudit, revokeAgent, type Permission, type Role, type Staff, checkStaffBy, customRoles, setCustomRoles } from "./auth.js";
 import type { CatalogStore, ChangeResult, PgCatalogStore } from "./catalog.js";
 import type { Db } from "./db/pool.js";
 import { adjustTo, sweepLapsed, balanceOf, cleanCreditRules, creditBlockedFor, creditExemptIds, creditFrozen, creditSpendable, creditState, loadCreditRules, refund, saveCreditRules, setCreditExempt, setCreditFrozen, spend, topUp, writeOffLapsed } from "./ledger.js";
@@ -417,7 +417,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
         agentFailures.fail(req.ip);
         return reply.code(401).send({ error: "invalid_agent_key" });
       }
-      if (!can(agent.role, permission)) return reply.code(403).send({ error: "not_allowed", needs: permission });
+      if (!can(agent.role, permission, merchantId)) return reply.code(403).send({ error: "not_allowed", needs: permission });
       req.staff = agent;
       req.agentActor = String(req.headers["x-agent-actor"] ?? "").trim().slice(0, 60) || "unknown";
       return;
@@ -444,7 +444,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       if (r.reason === "invalid") loginFailures.fail(who);
       return reply.code(r.reason === "locked" ? 429 : 401).send({ error: r.reason });
     }
-    return { token: r.token, expiresAt: r.expiresAt, staff: { name: r.staff.name, code: r.staff.code, role: r.staff.role, franchiseId: r.staff.franchiseId ?? null, outletId: r.staff.outletId ?? null, phoneHint: r.staff.phoneHint ?? null, permissions: permissionsOf(r.staff) } };
+    return { token: r.token, expiresAt: r.expiresAt, staff: { name: r.staff.name, code: r.staff.code, role: r.staff.role, roleName: customRoles(merchantId).find((x) => x.id === r.staff.roleId)?.name ?? null, franchiseId: r.staff.franchiseId ?? null, outletId: r.staff.outletId ?? null, phoneHint: r.staff.phoneHint ?? null, permissions: permissionsOf(r.staff) } };
   });
 
   // ---- a person's own colour for the staff screens (Q&A F-2); anyone who has not chosen follows the merchant's theme ------------------
@@ -490,21 +490,29 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     return { prefs: cleanPrefs(row?.prefs) };
   });
 
-  app.get("/api/auth/me", { preHandler: needs("wallet.read") }, async (req) => ({ name: req.staff!.name, code: req.staff!.code, role: req.staff!.role, franchiseId: req.staff!.franchiseId ?? null, outletId: req.staff!.outletId ?? null, permissions: permissionsOf(req.staff!) }));
+  app.get("/api/auth/me", { preHandler: needs("wallet.read") }, async (req) => ({ name: req.staff!.name, code: req.staff!.code, role: req.staff!.role, roleName: customRoles(merchantId).find((x) => x.id === req.staff!.roleId)?.name ?? null, franchiseId: req.staff!.franchiseId ?? null, outletId: req.staff!.outletId ?? null, permissions: permissionsOf(req.staff!) }));
 
   // ---- what cashiers and managers may do: the owner's choice ----
   if (db) await loadRolePermissions(db, merchantId);
-  const permissionView = () => ({ roles: { cashier: rolePermissions("cashier"), manager: rolePermissions("manager") }, options: PERMISSION_OPTIONS });
+  const permissionView = () => ({ roles: { cashier: rolePermissions("cashier", merchantId), manager: rolePermissions("manager", merchantId) }, custom: customRoles(merchantId), options: PERMISSION_OPTIONS });
   app.get("/api/settings/permissions", { preHandler: needs("wallet.read") }, async () => permissionView());
-  app.put<{ Body: { cashier?: unknown; manager?: unknown } }>("/api/settings/permissions", { preHandler: needs("staff.manage") }, async (req, reply) => {
+  app.put<{ Body: { cashier?: unknown; manager?: unknown; custom?: unknown } }>("/api/settings/permissions", { preHandler: needs("staff.manage") }, async (req, reply) => {
     const b = req.body ?? {};
     const list = (v: unknown) => v === undefined || (Array.isArray(v) && v.length <= 40 && v.every((x) => typeof x === "string"));
     if (!list(b.cashier) || !list(b.manager)) return reply.code(400).send({ error: "cashier and manager are lists of permission names" });
     if ((await visibleOutletIds(db, merchantId, req.staff!)) !== null) return reply.code(403).send({ error: "brand_only" });
-    if (b.cashier !== undefined) setRolePermissions("cashier", b.cashier as string[]);
-    if (b.manager !== undefined) setRolePermissions("manager", b.manager as string[]);
+    if (b.cashier !== undefined) setRolePermissions("cashier", b.cashier as string[], merchantId);
+    if (b.manager !== undefined) setRolePermissions("manager", b.manager as string[], merchantId);
+    if (b.custom !== undefined) {
+      const before = customRoles(merchantId);
+      const r = setCustomRoles(merchantId, b.custom);
+      if (!r.ok) { setCustomRoles(merchantId, before); return reply.code(400).send({ error: r.error }); }
+      // People on a role that is gone go back to their base role; people on a role whose base changed move with it.
+      await db.query("UPDATE staff SET role_id=NULL WHERE merchant_id=$1 AND role_id IS NOT NULL AND NOT (role_id = ANY($2::text[]))", [merchantId, r.roles.map((x) => x.id)]);
+      for (const x of r.roles) await db.query("UPDATE staff SET role=$3 WHERE merchant_id=$1 AND role_id=$2 AND role IN ('cashier','manager') AND role<>$3", [merchantId, x.id, x.base]);
+    }
     await saveRolePermissions(db, merchantId);
-    await audit(db, merchantId, req.staff!.id, "settings.permissions", permissionView().roles);
+    await audit(db, merchantId, req.staff!.id, "settings.permissions", { ...permissionView().roles, custom: customRoles(merchantId) });
     return permissionView();
   });
 
@@ -529,8 +537,11 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     return { ok: true };
   });
 
-  app.post<{ Body: { code?: string; name?: string; role?: Role; pin?: string; phone?: string; franchiseId?: string | null; outletId?: string | null } }>("/api/staff", { preHandler: needs("staff.manage") }, async (req, reply) => {
-    const b = req.body ?? {};
+  app.post<{ Body: { code?: string; name?: string; role?: string; pin?: string; phone?: string; franchiseId?: string | null; outletId?: string | null } }>("/api/staff", { preHandler: needs("staff.manage") }, async (req, reply) => {
+    const b = { ...(req.body ?? {}) };
+    // A shop's own named role is given by its id: the person gets its base role, and the named role on top.
+    const named = b.role ? customRoles(merchantId).find((r) => r.id === b.role) : undefined;
+    if (named) b.role = named.base;
     if (!b.code || !b.name || !b.pin || !b.role || !["cashier", "manager", "owner"].includes(b.role)) {
       return reply.code(400).send({ error: "code, name, pin and a valid role are required" });
     }
@@ -548,10 +559,11 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     }
     try {
       if (b.phone !== undefined && !normalisePhone(b.phone)) return reply.code(400).send({ error: "not_a_phone_number" });
-      const s = await createStaff(db, { merchantId, code: b.code, name: b.name, role: b.role, pin: b.pin, franchiseId, outletId });
+      const s = await createStaff(db, { merchantId, code: b.code, name: b.name, role: b.role as Role, pin: b.pin, franchiseId, outletId });
+      if (named) await db.query("UPDATE staff SET role_id=$3 WHERE merchant_id=$1 AND id=$2", [merchantId, s.id, named.id]);
       if (b.phone !== undefined && (await setStaffPhone(db, merchantId, s.code, b.phone)) === "taken") return reply.code(409).send({ error: "phone_in_use", message: "The account was made, but that phone number belongs to someone else." });
-      await audit(db, merchantId, req.staff!.id, "staff.create", { code: s.code, role: s.role, franchiseId, outletId });
-      return { code: s.code, name: s.name, role: s.role, franchiseId, outletId };
+      await audit(db, merchantId, req.staff!.id, "staff.create", { code: s.code, role: s.role, roleName: named?.name ?? null, franchiseId, outletId });
+      return { code: s.code, name: s.name, role: s.role, roleId: named?.id ?? null, franchiseId, outletId };
     } catch (e) {
       return reply.code(400).send({ error: e instanceof Error ? e.message : "could not create staff" });
     }

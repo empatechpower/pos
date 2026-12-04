@@ -102,7 +102,9 @@ describe("the timesheet", () => {
     await call("/api/time/punch", { body: { card: "04A2B9C1D7" } });
     await age(30);
     await call("/api/time/punch", { body: { card: "04A2B9C1D7" } });
-    const t = (await call(`/api/time/entries?from=${today()}&to=${today()}`, { staff: mgr })).json;
+    // From yesterday: the backdated clock-ins cross midnight when this runs in the first hours of a Singapore day.
+    const since = new Date(Date.now() - 24 * 3600_000).toLocaleDateString("en-CA", { timeZone: "Asia/Singapore" });
+    const t = (await call(`/api/time/entries?from=${since}&to=${today()}`, { staff: mgr })).json;
     const catTotal = t.totals.find((x: any) => x.name === "Cat");
     expect(catTotal).toMatchObject({ minutes: 155, spells: 2, open: false });
     expect(t.totals.find((x: any) => x.name === "Max")).toMatchObject({ spells: 1, open: true });

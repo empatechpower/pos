@@ -154,44 +154,157 @@ function PaymentSound({ onMsg }: { onMsg: (m: string) => void }) {
  * What cashiers and managers may do without a manager (handout 4.10: per-permission gates). The owner ticks; the server enforces it.
  * A change reaches a person the next time they sign in.
  */
+type CustomRole = { id: string; name: string; base: "cashier" | "manager"; perms: string[] };
+type PermOption = { id: string; label: string; help: string; roles: Array<"cashier" | "manager">; family: "till" | "office" };
+type PermView = { roles: { cashier: string[]; manager: string[] }; custom: CustomRole[]; options: PermOption[] };
+
+/**
+ * What staff may do (the Revel model, TengSern 29 Nov 2026): roles across the top (Cashier, Manager, and the shop's own named roles such as
+ * Supervisor), permissions down the side in two groups, on the till and in the back office. Where a box is empty the till asks for the code
+ * and PIN of someone who may, never a dead button. Each tick saves at once and applies the next time that person signs in.
+ */
 function PermissionsCard() {
-  type View = { roles: { cashier: string[]; manager: string[] }; options: Array<{ id: string; label: string; help: string; roles: Array<"cashier" | "manager"> }> };
-  const [v, setV] = useState<View | null>(null);
+  const [v, setV] = useState<PermView | null>(null);
   const [msg, setMsg] = useState("");
-  useEffect(() => { void staffFetch("/api/settings/permissions").then(async (r) => { if ("res" in r && r.res.ok) setV((await r.res.json()) as View); }); }, []);
+  const [newRole, setNewRole] = useState<{ name: string; base: "cashier" | "manager" } | null>(null);
+  useEffect(() => { void staffFetch("/api/settings/permissions").then(async (r) => { if ("res" in r && r.res.ok) setV((await r.res.json()) as PermView); }); }, []);
   if (!v) return null;
-  const toggle = async (role: "cashier" | "manager", id: string) => {
-    const next = v.roles[role].includes(id) ? v.roles[role].filter((x) => x !== id) : [...v.roles[role], id];
-    const r = await staffFetch("/api/settings/permissions", { method: "PUT", body: { [role]: next } });
+  const put = async (body: object, ok: string) => {
+    const r = await staffFetch("/api/settings/permissions", { method: "PUT", body });
     if (!("res" in r)) return setMsg(r.problem);
-    if (!r.res.ok) return setMsg(r.res.status === 403 ? "Only the brand owner can change what staff may do." : "That was not saved.");
-    setV((await r.res.json()) as View);
-    setMsg("Saved. It applies the next time that person signs in.");
+    const j = (await r.res.json().catch(() => ({}))) as PermView & { error?: string };
+    if (!r.res.ok) return setMsg(r.res.status === 403 ? "Only the brand owner can change what staff may do." : `Not saved: ${j.error ?? "try again"}.`);
+    setV(j); setMsg(ok);
+    window.dispatchEvent(new Event("pos:roles-changed")); // the Staff list below shows the roles as they are now
   };
+  const toggle = (role: "cashier" | "manager", id: string) => void put({ [role]: v.roles[role].includes(id) ? v.roles[role].filter((x) => x !== id) : [...v.roles[role], id] }, "Saved. It applies the next time that person signs in.");
+  const toggleCustom = (rid: string, id: string) => void put({ custom: v.custom.map((r) => (r.id === rid ? { ...r, perms: r.perms.includes(id) ? r.perms.filter((x) => x !== id) : [...r.perms, id] } : r)) }, "Saved. It applies the next time that person signs in.");
+  const addRole = () => {
+    if (!newRole?.name.trim()) return;
+    // A new role starts with what its base has now.
+    void put({ custom: [...v.custom, { name: newRole.name.trim(), base: newRole.base, perms: v.roles[newRole.base].filter((p) => v.options.some((o) => o.id === p)) }] }, `${newRole.name.trim()} added. Tick what it may do, then give it to people under Staff.`);
+    setNewRole(null);
+  };
+  const removeRole = async (r: CustomRole) => {
+    if (!(await askConfirm({ title: `Remove the role ${r.name}?`, message: `People who have it go back to ${r.base === "manager" ? "Manager" : "Cashier"}.`, ok: "Remove", cancel: "Keep" }))) return;
+    void put({ custom: v.custom.filter((x) => x.id !== r.id) }, `${r.name} removed.`);
+  };
+  const columns: Array<{ key: string; label: string; base: "cashier" | "manager"; has: (id: string) => boolean; flip: (id: string) => void; custom?: CustomRole }> = [
+    { key: "cashier", label: "Cashier", base: "cashier", has: (id) => v.roles.cashier.includes(id), flip: (id) => toggle("cashier", id) },
+    { key: "manager", label: "Manager", base: "manager", has: (id) => v.roles.manager.includes(id), flip: (id) => toggle("manager", id) },
+    ...v.custom.map((r) => ({ key: r.id, label: r.name, base: r.base, has: (id: string) => r.perms.includes(id), flip: (id: string) => toggleCustom(r.id, id), custom: r })),
+  ];
+  const family = (f: "till" | "office", title: string) => (
+    <>
+      <tr><th colSpan={columns.length + 1} style={{ textAlign: "left", paddingTop: 14 }}>{title}</th></tr>
+      {v.options.filter((o) => o.family === f).map((o) => (
+        <tr key={o.id} style={{ borderTop: "1px solid var(--line)" }}>
+          <td style={{ padding: "8px 0" }}>{o.label}{o.help ? <div className="muted" style={{ fontSize: ".85em" }}>{o.help}</div> : null}</td>
+          {columns.map((c) => <td key={c.key} style={{ textAlign: "center" }}>{o.roles.includes(c.base) ? <input type="checkbox" aria-label={`${c.label}: ${o.label}`} checked={c.has(o.id)} onChange={() => c.flip(o.id)} /> : <span className="muted" title="Not for this role">—</span>}</td>)}
+        </tr>
+      ))}
+    </>
+  );
   return (
     <section className="e2e-card" style={{ marginTop: 16 }}>
       <h3>What staff may do</h3>
-      <p className="muted">Tick what a cashier or a manager may do on their own. Where a box is empty, the till asks for the code and PIN of someone who may. The owner may always do everything.</p>
+      <p className="muted">Tick what each role may do on its own. Where a box is empty, the till asks for the code and PIN of someone who may. The owner may always do everything. Add a role of your own (Supervisor, Barista…) for people between Cashier and Manager.</p>
       {msg && <p className="flash" role="status">{msg}</p>}
-      <table className="perm-table" style={{ width: "100%", borderCollapse: "collapse" }}>
-        <thead><tr><th style={{ textAlign: "left" }}>Permission</th><th>Cashier</th><th>Manager</th></tr></thead>
-        <tbody>
-          {v.options.map((o) => (
-            <tr key={o.id} style={{ borderTop: "1px solid var(--line)" }}>
-              <td style={{ padding: "8px 0" }}>{o.label}{o.help ? <div className="muted" style={{ fontSize: ".85em" }}>{o.help}</div> : null}</td>
-              {(["cashier", "manager"] as const).map((role) => <td key={role} style={{ textAlign: "center" }}>{o.roles.includes(role) ? <input type="checkbox" aria-label={`${role === "cashier" ? "Cashier" : "Manager"}: ${o.label}`} checked={v.roles[role].includes(o.id)} onChange={() => void toggle(role, o.id)} /> : <span className="muted" title="Not offered for this role">—</span>}</td>)}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      <OnePerson options={v.options} roles={v.roles} />
+      <div style={{ overflowX: "auto" }}>
+        <table className="perm-table" style={{ width: "100%", borderCollapse: "collapse" }}>
+          <thead><tr><th style={{ textAlign: "left" }}>Permission</th>{columns.map((c) => <th key={c.key}>{c.label}{c.custom ? <><div className="muted" style={{ fontSize: ".75em", fontWeight: 400 }}>like {c.base === "manager" ? "Manager" : "Cashier"}</div><button className="secondary sm" style={{ marginTop: 4 }} aria-label={`Remove the role ${c.label}`} onClick={() => void removeRole(c.custom!)}>Remove</button></> : null}</th>)}</tr></thead>
+          <tbody>
+            {family("till", "On the till")}
+            {family("office", "Back office")}
+          </tbody>
+        </table>
+      </div>
+      {newRole ? (
+        <div className="row" style={{ marginTop: 10, gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <input aria-label="New role name" placeholder="e.g. Supervisor" maxLength={30} value={newRole.name} onChange={(e) => setNewRole({ ...newRole, name: e.target.value })} />
+          <select aria-label="New role based on" value={newRole.base} onChange={(e) => setNewRole({ ...newRole, base: e.target.value as "cashier" | "manager" })}><option value="cashier">based on Cashier</option><option value="manager">based on Manager</option></select>
+          <button className="primary sm" disabled={!newRole.name.trim()} onClick={addRole}>Add role</button>
+          <button className="secondary sm" onClick={() => setNewRole(null)}>Cancel</button>
+        </div>
+      ) : v.custom.length < 12 && <button className="secondary sm" style={{ marginTop: 10 }} onClick={() => setNewRole({ name: "", base: "cashier" })}>Add a role…</button>}
+      <OnePerson options={v.options} roles={v.roles} custom={v.custom} />
+    </section>
+  );
+}
+
+/**
+ * The shop's staff: who they are, their role, and adding someone. The owner types the new person's PIN here (it is kept only as a hash) and
+ * tells them; they can change it later. Changing a role applies the next time that person signs in.
+ */
+function StaffCard() {
+  type Person = { id: string; code: string; name: string; role: string; roleId: string | null; outletId: string | null; active: boolean };
+  const [people, setPeople] = useState<Person[]>([]);
+  const [custom, setCustom] = useState<CustomRole[]>([]);
+  const [outlets, setOutlets] = useState<Array<{ id: string; name: string }>>([]);
+  const [f, setF] = useState<{ name: string; code: string; pin: string; role: string; outletId: string; phone: string } | null>(null);
+  const [msg, setMsg] = useState("");
+  const load = async () => {
+    const [a, b, c] = await Promise.all([staffFetch("/api/staff"), staffFetch("/api/settings/permissions"), staffFetch("/api/outlets")]);
+    if ("res" in a && a.res.ok) setPeople(((await a.res.json()) as { staff: Person[] }).staff.filter((p) => p.active));
+    if ("res" in b && b.res.ok) setCustom(((await b.res.json()) as PermView).custom ?? []);
+    if ("res" in c && c.res.ok) { const j = (await c.res.json()) as { outlets?: Array<{ id: string; name: string }> } | Array<{ id: string; name: string }>; setOutlets(Array.isArray(j) ? j : j.outlets ?? []); }
+  };
+  useEffect(() => { void load(); const on = () => void load(); window.addEventListener("pos:roles-changed", on); return () => window.removeEventListener("pos:roles-changed", on); }, []);
+  const roleOf = (p: Person) => (p.roleId && custom.some((r) => r.id === p.roleId) ? p.roleId : p.role);
+  const roleName = (id: string) => custom.find((r) => r.id === id)?.name ?? (id === "manager" ? "Manager" : id === "owner" ? "Owner" : "Cashier");
+  const setRole = async (p: Person, role: string) => {
+    const r = await staffFetch(`/api/staff/${p.id}/role`, { method: "PUT", body: { role } });
+    if (!("res" in r)) return setMsg(r.problem);
+    if (!r.res.ok) return setMsg(r.res.status === 403 ? "Only the owner can change roles." : "That was not saved.");
+    setMsg(`${p.name} is now ${roleName(role)}. It applies the next time they sign in.`);
+    void load();
+  };
+  const add = async () => {
+    if (!f) return;
+    const r = await staffFetch("/api/staff", { body: { name: f.name.trim(), code: f.code.trim().toUpperCase(), pin: f.pin, role: f.role, ...(f.outletId ? { outletId: f.outletId } : {}), ...(f.phone.trim() ? { phone: f.phone.trim() } : {}) } });
+    if (!("res" in r)) return setMsg(r.problem);
+    const j = (await r.res.json().catch(() => ({}))) as { error?: string; message?: string };
+    if (!r.res.ok) return setMsg(`Not added: ${j.message ?? j.error ?? "check the details"}.`);
+    setMsg(`${f.name.trim()} added as ${roleName(f.role)}. They sign in with the code ${f.code.trim().toUpperCase()} and the PIN you chose; tell them in person.`);
+    setF(null); void load();
+  };
+  const pinOk = (pin: string, role: string) => /^\d{4,8}$/.test(pin) && (custom.find((r) => r.id === role)?.base ?? role) !== "owner";
+  return (
+    <section className="e2e-card" style={{ marginTop: 16 }}>
+      <h3>Staff</h3>
+      <p className="muted">Everyone who signs in, and their role. Change a role here; what each role may do is set in the table above.</p>
+      {msg && <p className="flash" role="status">{msg}</p>}
+      {people.map((p) => (
+        <div className="arr-row" key={p.id}>
+          <label style={{ flex: 1 }}><b>{p.name}</b> <span className="muted">· {p.code}{p.outletId ? ` · ${outlets.find((o) => o.id === p.outletId)?.name ?? p.outletId} only` : ""}</span></label>
+          {p.role === "owner" ? <span className="muted">Owner</span> : (
+            <select aria-label={`${p.name}: role`} value={roleOf(p)} onChange={(e) => void setRole(p, e.target.value)}>
+              <option value="cashier">Cashier</option>
+              <option value="manager">Manager</option>
+              {custom.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+            </select>
+          )}
+        </div>
+      ))}
+      {f ? (
+        <div className="row" style={{ marginTop: 10, gap: 8, flexWrap: "wrap", alignItems: "flex-end" }}>
+          <label className="field">Name<input value={f.name} maxLength={40} onChange={(e) => setF({ ...f, name: e.target.value })} /></label>
+          <label className="field">Staff code<input value={f.code} maxLength={12} placeholder="e.g. AMY" onChange={(e) => setF({ ...f, code: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "") })} /></label>
+          <label className="field">PIN (4 to 8 digits)<input type="password" inputMode="numeric" autoComplete="new-password" value={f.pin} maxLength={8} onChange={(e) => setF({ ...f, pin: e.target.value.replace(/\D/g, "") })} /></label>
+          <label className="field">Role<select value={f.role} onChange={(e) => setF({ ...f, role: e.target.value })}><option value="cashier">Cashier</option><option value="manager">Manager</option>{custom.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}</select></label>
+          {outlets.length > 1 && <label className="field">Outlet<select value={f.outletId} onChange={(e) => setF({ ...f, outletId: e.target.value })}><option value="">Every outlet</option>{outlets.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}</select></label>}
+          <label className="field">Phone (optional)<input value={f.phone} placeholder="+65 8111 1111" onChange={(e) => setF({ ...f, phone: e.target.value })} /></label>
+          <button className="primary sm" disabled={!f.name.trim() || f.code.length < 2 || !pinOk(f.pin, f.role)} onClick={() => void add()}>Add</button>
+          <button className="secondary sm" onClick={() => setF(null)}>Cancel</button>
+        </div>
+      ) : <button className="secondary sm" style={{ marginTop: 10 }} onClick={() => setF({ name: "", code: "", pin: "", role: "cashier", outletId: "", phone: "" })}>Add a person…</button>}
     </section>
   );
 }
 
 /** One person who differs from their role: for each permission, follow the role, always allow, or never allow. */
-function OnePerson({ options, roles }: { options: Array<{ id: string; label: string }>; roles: { cashier: string[]; manager: string[] } }) {
-  type Person = { id: string; name: string; role: string; active: boolean; allow: string[]; deny: string[] };
+function OnePerson({ options, roles, custom = [] }: { options: Array<{ id: string; label: string }>; roles: { cashier: string[]; manager: string[] }; custom?: CustomRole[] }) {
+  type Person = { id: string; name: string; role: string; roleId?: string | null; active: boolean; allow: string[]; deny: string[] };
   const [people, setPeople] = useState<Person[]>([]);
   const [id, setId] = useState("");
   const [msg, setMsg] = useState("");
@@ -217,13 +330,14 @@ function OnePerson({ options, roles }: { options: Array<{ id: string; label: str
       <label className="field">Person
         <select aria-label="Person" value={id} onChange={(e) => { setId(e.target.value); setMsg(""); }}>
           <option value="">Choose a person…</option>
-          {people.map((p) => <option key={p.id} value={p.id}>{p.name} · {p.role}{changed(p) ? ` · ${changed(p)} of their own` : ""}</option>)}
+          {people.map((p) => <option key={p.id} value={p.id}>{p.name} · {custom.find((r) => r.id === p.roleId)?.name ?? p.role}{changed(p) ? ` · ${changed(p)} of their own` : ""}</option>)}
         </select>
       </label>
       {msg && <p className="flash" role="status">{msg}</p>}
       {who && options.map((o) => {
         const how = who.deny.includes(o.id) ? "deny" : who.allow.includes(o.id) ? "allow" : "role";
-        const byRole = (roles[who.role as "cashier" | "manager"] ?? []).includes(o.id);
+        const named = custom.find((r) => r.id === who.roleId && r.base === who.role);
+        const byRole = (named ? named.perms : roles[who.role as "cashier" | "manager"] ?? []).includes(o.id);
         return (
           <div className="arr-row" key={o.id}>
             <label style={{ flex: 1 }}>{o.label}</label>
@@ -554,6 +668,7 @@ export function Settings({ catalog }: { catalog?: Catalog | null } = {}) {
             <Arrange title={scope === "till" ? "Order actions · this till" : "Order actions · every till"} help="Which buttons show on the till's action strip, and in what order. Pay is always there." pool={[...ACTION_POOL, ...(till.customActions ?? []).filter((a) => a.where !== "dashboard").map((a) => ({ id: a.id, label: a.label, note: "Your own button" }))]} pref={scope === "till" ? actionsPref(till) : till.actions} onChange={(p) => void save(scope === "till" ? { thisTill: { ...(till.thisTill ?? {}), actions: p } } : { actions: p })} />
             <CustomTendersEditor tenders={till.customTenders ?? []} onSave={(t) => void save({ customTenders: t })} />
             {staff.role === "owner" && <PermissionsCard />}
+            {staff.role === "owner" && <StaffCard />}
             {staff.role === "owner" && <CreditRulesCard />}
             {staff.role === "owner" && <SigninCard />}
             <StationsEditor stations={till.stations ?? []} categories={categories} onSave={(s) => void save({ stations: s })} />

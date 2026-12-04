@@ -527,7 +527,7 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
     const fileId = m.photo?.length ? [...m.photo].filter((x) => !x.file_size || x.file_size <= MAX_PHOTO_BYTES).sort((a, b) => (b.file_size ?? 0) - (a.file_size ?? 0))[0]?.file_id : m.document?.mime_type?.startsWith("image/") && (m.document.file_size ?? 0) <= MAX_PHOTO_BYTES ? m.document.file_id : undefined;
     if (!m.text && (m.photo?.length || m.document)) {
       const who = await linkedStaff(m.from.id, m.from);
-      if (!who || !can(who.role, "catalog.manage")) return send(chatId, "I don't know you, or you can't change the menu.");
+      if (!who || !can(who.role, "catalog.manage", d.merchantId)) return send(chatId, "I don't know you, or you can't change the menu.");
       if (!fileId) return send(chatId, "That photo is too big. Send one under 300 KB (a smaller or compressed picture), as a normal photo.");
       const name = (m.caption ?? "").replace(/^\/photo(?:@\S+)?\s*/i, "").trim();
       if (!name) return send(chatId, "Send the photo again with the item's name as the caption, for example: kaya toast");
@@ -561,7 +561,7 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
     if (cmd === "/start" || cmd === "/help") {
       const who = await linkedStaff(m.from.id, m.from);
       if (!who) return send(chatId, `Hello! I manage the ${merchantLabel} menu. To use me, link your account: on the shop's staff site open Manager > Telegram, press “Link my Telegram”, and send me the code like this:\n\n/link ABCD2345`);
-      if (!can(who.role, "catalog.manage")) return send(chatId, `Hello ${who.name}. To sign in and clock in, press “Scan QR with Telegram” on the till's sign-in screen and scan the code with your phone's camera.`);
+      if (!can(who.role, "catalog.manage", d.merchantId)) return send(chatId, `Hello ${who.name}. To sign in and clock in, press “Scan QR with Telegram” on the till's sign-in screen and scan the code with your phone's camera.`);
       return help(chatId);
     }
     if (cmd === "/link") {
@@ -586,13 +586,13 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
       await audit(d.db, d.merchantId, s.rows[0].id, "telegram.link", { telegramId: m.from.id });
       await send(chatId, `✅ Linked. Hello ${s.rows[0].name}! You are a ${s.rows[0].role}.`);
       // Anyone can sign in at a till by QR; only managers and owners run the menu from here.
-      if (!can(s.rows[0].role, "catalog.manage")) return send(chatId, "To sign in and clock in, press “Scan QR with Telegram” on the till's sign-in screen and scan the code.");
+      if (!can(s.rows[0].role, "catalog.manage", d.merchantId)) return send(chatId, "To sign in and clock in, press “Scan QR with Telegram” on the till's sign-in screen and scan the code.");
       return help(chatId);
     }
 
     const who = await linkedStaff(m.from.id, m.from);
     if (!who) return send(chatId, "I don't know you yet. On the shop's staff site open Manager > Telegram, press “Link my Telegram”, and send me the code with /link CODE.");
-    if (!can(who.role, "catalog.manage")) return send(chatId, "Only managers and owners can change the menu.");
+    if (!can(who.role, "catalog.manage", d.merchantId)) return send(chatId, "Only managers and owners can change the menu.");
 
     const cat = await d.cat.load();
     switch (cmd) {
@@ -641,10 +641,10 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
         return send(chatId, `Rename which item to “${rn.to}”?`, items.map((p) => [{ text: p.name, callback_data: `rn:${id}:${p.id}` }]));
       }
       case "/sales":
-        if (!can(who.role, "audit.read")) return send(chatId, "Only managers and owners can see sales.");
+        if (!can(who.role, "audit.read", d.merchantId)) return send(chatId, "Only managers and owners can see sales.");
         return showSales(chatId, arg);
       case "/settings":
-        if (!can(who.role, "staff.manage")) return send(chatId, "Only the owner can change settings.");
+        if (!can(who.role, "staff.manage", d.merchantId)) return send(chatId, "Only the owner can change settings.");
         return showSettings(chatId);
       case "/tabs":
         return showTabs(chatId);
@@ -657,7 +657,7 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
         try { return send(chatId, `Moved to ${await d.tabs.move(id, m[2]!.trim(), who.staffId)}.`); } catch (e) { return send(chatId, String((e as { body?: { message?: string; error?: string } }).body?.message ?? (e as { body?: { error?: string } }).body?.error ?? "That did not work.")); }
       }
       case "/orders":
-        if (!can(who.role, "audit.read")) return send(chatId, "Only managers and owners can see orders.");
+        if (!can(who.role, "audit.read", d.merchantId)) return send(chatId, "Only managers and owners can see orders.");
         return sendOrders(chatId, arg);
       case "/newpricebook": {
         const name = arg.replace(/\s+/g, " ").slice(0, 40);
@@ -697,7 +697,7 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
     const key = `g${m.from!.id}`;
     if (linkFails.blocked(key)) return send(m.chat.id, "Too many wrong codes. Wait ten minutes and try again.");
     const who = await linkedStaff(m.from!.id, m.from);
-    if (!who || !can(who.role, "catalog.manage")) return send(m.chat.id, `Only a manager or the owner of ${merchantLabel}, with their own Telegram linked to the shop, can link a group.`);
+    if (!who || !can(who.role, "catalog.manage", d.merchantId)) return send(m.chat.id, `Only a manager or the owner of ${merchantLabel}, with their own Telegram linked to the shop, can link a group.`);
     const used = await d.db.query("UPDATE telegram_codes SET used_at=now() WHERE code_hash=$1 AND merchant_id=$2 AND kind='group' AND used_at IS NULL AND expires_at > now() RETURNING staff_id", [sha256(code), d.merchantId]);
     if (!used.rows[0]) { linkFails.fail(key); return send(m.chat.id, "That code is wrong or has expired. Make a new one under Manager > Telegram > Link a group."); }
     await d.db.query("INSERT INTO telegram_groups (merchant_id, chat_id, title, linked_by) VALUES ($1,$2,$3,$4) ON CONFLICT (merchant_id, chat_id) DO UPDATE SET title=EXCLUDED.title", [d.merchantId, m.chat.id, m.chat.title ?? null, who.staffId]);
@@ -710,7 +710,7 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
     const chatId = q.message?.chat.id;
     if (!chatId || !q.data || q.message?.chat.type !== "private") return;
     const who = await linkedStaff(q.from.id, q.from);
-    if (!who || !can(who.role, "catalog.manage")) return send(chatId, "I don't know you, or you can't change the menu.");
+    if (!who || !can(who.role, "catalog.manage", d.merchantId)) return send(chatId, "I don't know you, or you can't change the menu.");
     const parts = q.data.split(":");
     if (["tb", "tr", "ta", "tp", "tx", "ty"].includes(parts[0]!)) {
       if (!d.tabs) return send(chatId, "Tables aren't available here.");
@@ -728,7 +728,7 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
       }
     }
     if (parts[0] === "st" || parts[0] === "so") {
-      if (!can(who.role, "staff.manage") || !d.settings) return send(chatId, "Only the owner can change settings.");
+      if (!can(who.role, "staff.manage", d.merchantId) || !d.settings) return send(chatId, "Only the owner can change settings.");
       if (parts[0] === "st") {
         if (!(await d.settings.setBrand(parts[1]!, parts[2] === "1", who.staffId))) return send(chatId, "I don't know that setting.");
       } else {
@@ -911,7 +911,7 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
       return reply.code(401).send({ error: "invalid_or_expired_code" });
     }
     const staff = await d.db.query("SELECT id, name, role FROM staff WHERE id=$1 AND active", [used.rows[0].staff_id]);
-    if (!staff.rows[0] || !can(staff.rows[0].role, "catalog.manage")) return reply.code(403).send({ error: "not_allowed" });
+    if (!staff.rows[0] || !can(staff.rows[0].role, "catalog.manage", d.merchantId)) return reply.code(403).send({ error: "not_allowed" });
     let device: Awaited<ReturnType<typeof createLinkedDevice>>;
     try { device = await createLinkedDevice(d.db, d.merchantId, d.outletId, `Telegram (${staff.rows[0].name})`, staff.rows[0].id); }
     catch (e) { if (e instanceof DeviceLimitReached) return reply.code(409).send({ error: "device_limit", limit: e.limit }); throw e; }

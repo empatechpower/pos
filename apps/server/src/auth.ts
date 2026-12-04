@@ -18,36 +18,75 @@ const DEFAULTS: Record<Role, Permission[]> = {
   agent: ["wallet.read", "audit.read", "catalog.manage", "print.reprint"],
 };
 /**
- * What each role may do. Cashiers and managers can be changed by the owner (handout 4.10: staff roles and per-permission gates); the owner
- * and agents are fixed. One server runs one brand, so the shop's choice is held here for the life of the process and loaded at start.
+ * What each role may do, per merchant. Cashiers and managers can be changed by the owner (handout 4.10: staff roles and per-permission
+ * gates); the owner and agents are fixed. Several merchants run in one server (tenants.ts), so each merchant's choice is kept under its
+ * own id: one shop's choice can never change what another shop's cashier may do (found 4 Dec 2026: it was one table for the server). A
+ * merchant with no table here gets the defaults, never another merchant's.
  */
-const PERMISSIONS: Record<Role, Permission[]> = { cashier: [...DEFAULTS.cashier], manager: [...DEFAULTS.manager], owner: [...DEFAULTS.owner], agent: [...DEFAULTS.agent] };
-export const can = (role: Role, p: Permission) => PERMISSIONS[role].includes(p);
-export const rolePermissions = (role: Role): Permission[] => [...PERMISSIONS[role]];
+const fresh = (): Record<Role, Permission[]> => ({ cashier: [...DEFAULTS.cashier], manager: [...DEFAULTS.manager], owner: [...DEFAULTS.owner], agent: [...DEFAULTS.agent] });
+const TABLES = new Map<string, Record<Role, Permission[]>>();
+const tableOf = (merchantId?: string | null): Record<Role, Permission[]> => (merchantId ? TABLES.get(merchantId) : undefined) ?? DEFAULTS;
+export const can = (role: Role, p: Permission, merchantId?: string | null) => tableOf(merchantId)[role].includes(p);
+export const rolePermissions = (role: Role, merchantId?: string | null): Permission[] => [...tableOf(merchantId)[role]];
 
 /** The permissions an owner can switch for a role, in the words the settings screen shows. Selling itself (signing in, taking payment) is never switched off. */
-export const PERMISSION_OPTIONS: Array<{ id: Permission; label: string; help: string; roles: Array<"cashier" | "manager"> }> = [
-  { id: "order.refund", label: "Refund and void orders", help: "Without it, a manager's code and PIN is asked for each time.", roles: ["cashier", "manager"] },
-  { id: "discount.approve", label: "Give any discount or change a price", help: "Without it, discounts above the cashier's limit need a manager's code and PIN.", roles: ["cashier", "manager"] },
-  { id: "shift.approve", label: "Close a shift whose cash does not match, and close other people's shifts", help: "Without it, a manager approves the difference.", roles: ["cashier", "manager"] },
-  { id: "wallet.topup", label: "Top up member credit and add members", help: "", roles: ["cashier", "manager"] },
-  { id: "print.reprint", label: "Reprint receipts and kitchen tickets, open the cash drawer", help: "", roles: ["cashier", "manager"] },
-  { id: "audit.read", label: "See the back-office reports and the audit log", help: "", roles: ["cashier", "manager"] },
-  { id: "catalog.manage", label: "Change the menu and prices", help: "", roles: ["cashier", "manager"] },
-  { id: "wallet.refund", label: "Adjust member credit and points, freeze credit", help: "", roles: ["manager"] },
-  { id: "device.manage", label: "Set up tills, outlets and the floor plan", help: "", roles: ["manager"] },
-  { id: "print.manage", label: "Set up printers", help: "", roles: ["manager"] },
+/** `family`: on the till, or in the back office. Revel keeps the two apart (POS role permissions, console permission sets); so do we. */
+export const PERMISSION_OPTIONS: Array<{ id: Permission; label: string; help: string; roles: Array<"cashier" | "manager">; family: "till" | "office" }> = [
+  { id: "order.refund", label: "Refund and void orders", help: "Without it, a manager's code and PIN is asked for each time.", roles: ["cashier", "manager"], family: "till" },
+  { id: "discount.approve", label: "Give any discount or change a price", help: "Without it, discounts above the cashier's limit need a manager's code and PIN.", roles: ["cashier", "manager"], family: "till" },
+  { id: "shift.approve", label: "Close a shift whose cash does not match, and close other people's shifts", help: "Without it, a manager approves the difference.", roles: ["cashier", "manager"], family: "till" },
+  { id: "wallet.topup", label: "Top up member credit and add members", help: "", roles: ["cashier", "manager"], family: "till" },
+  { id: "print.reprint", label: "Reprint receipts and kitchen tickets, open the cash drawer", help: "", roles: ["cashier", "manager"], family: "till" },
+  { id: "audit.read", label: "See the back-office reports and the audit log", help: "", roles: ["cashier", "manager"], family: "office" },
+  { id: "catalog.manage", label: "Change the menu and prices", help: "", roles: ["cashier", "manager"], family: "office" },
+  { id: "wallet.refund", label: "Adjust member credit and points, freeze credit", help: "", roles: ["manager"], family: "office" },
+  { id: "device.manage", label: "Set up tills, outlets and the floor plan", help: "", roles: ["manager"], family: "office" },
+  { id: "print.manage", label: "Set up printers", help: "", roles: ["manager"], family: "office" },
 ];
+
+/**
+ * A shop's own named role (Supervisor, Barista...): based on Cashier or Manager, with its own permissions from the options that base may
+ * have. Someone holding it does what it allows, plus or minus their own differences. Taking a role away leaves its people on their base.
+ */
+export interface CustomRole { id: string; name: string; base: "cashier" | "manager"; perms: Permission[] }
+const CUSTOM = new Map<string, CustomRole[]>();
+export const MAX_CUSTOM_ROLES = 12;
+export const customRoles = (merchantId: string): CustomRole[] => (CUSTOM.get(merchantId) ?? []).map((r) => ({ ...r, perms: [...r.perms] }));
+const roleIdOk = (id: string) => /^r-[a-z0-9-]{1,40}$/.test(id);
+/** Check and keep a shop's named roles. A role sent without an id is new and gets one. Null, with what is wrong, when something is not allowed. */
+export function setCustomRoles(merchantId: string, raw: unknown): { ok: true; roles: CustomRole[] } | { ok: false; error: string } {
+  if (!Array.isArray(raw) || raw.length > MAX_CUSTOM_ROLES) return { ok: false, error: `a shop has up to ${MAX_CUSTOM_ROLES} roles of its own` };
+  const out: CustomRole[] = [];
+  for (const x of raw as Array<Record<string, unknown>>) {
+    const name = typeof x?.name === "string" ? x.name.replace(/\s+/g, " ").trim() : "";
+    if (!name || name.length > 30) return { ok: false, error: "a role needs a name of up to 30 characters" };
+    if (["cashier", "manager", "owner", "agent"].includes(name.toLowerCase())) return { ok: false, error: `"${name}" is a built-in role` };
+    if (out.some((r) => r.name.toLowerCase() === name.toLowerCase())) return { ok: false, error: `two roles are called "${name}"` };
+    const base = x.base === "manager" ? "manager" : x.base === "cashier" ? "cashier" : null;
+    if (!base) return { ok: false, error: `${name}: based on cashier or manager` };
+    const offered = PERMISSION_OPTIONS.filter((o) => o.roles.includes(base)).map((o) => o.id);
+    const perms = Array.isArray(x.perms) ? [...new Set((x.perms as unknown[]).filter((p): p is Permission => typeof p === "string" && offered.includes(p as Permission)))] : [];
+    let id = typeof x.id === "string" && roleIdOk(x.id) ? x.id : "";
+    if (!id) { const b = `r-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24) || "role"}`; id = b; for (let n = 2; out.some((r) => r.id === id) || (CUSTOM.get(merchantId) ?? []).some((r) => r.id === id && r.name.toLowerCase() !== name.toLowerCase()); n++) id = `${b}-${n}`; }
+    if (out.some((r) => r.id === id)) return { ok: false, error: "two roles have the same id" };
+    out.push({ id, name, base, perms });
+  }
+  CUSTOM.set(merchantId, out);
+  return { ok: true, roles: customRoles(merchantId) };
+}
 const ALWAYS: Permission[] = ["wallet.read", "wallet.spend"];
 
 /**
  * What one person may do: their role's permissions, plus what they were given on top, less what was taken away from them. The owner is
  * never changed, selling is never taken away, and managing staff is never given. Takes a staff object or a raw staff row.
  */
-type Who = { role: Role; permAllow?: readonly string[]; permDeny?: readonly string[]; perm_allow?: readonly string[] | null; perm_deny?: readonly string[] | null };
+type Who = { role: Role; roleId?: string | null; role_id?: string | null; merchantId?: string | null; merchant_id?: string | null; permAllow?: readonly string[]; permDeny?: readonly string[]; perm_allow?: readonly string[] | null; perm_deny?: readonly string[] | null };
 const GIVABLE = () => PERMISSION_OPTIONS.map((o) => o.id);
 export function permissionsOf(s: Who): Permission[] {
-  const base = rolePermissions(s.role);
+  const m = s.merchantId ?? s.merchant_id;
+  // A named role of the shop's own, when the person holds one that still exists; else their base role.
+  const named = m && (s.roleId ?? s.role_id) ? (CUSTOM.get(m) ?? []).find((r) => r.id === (s.roleId ?? s.role_id) && r.base === s.role) : undefined;
+  const base = named ? [...ALWAYS, ...named.perms] : rolePermissions(s.role, m);
   if (s.role === "owner" || s.role === "agent") return base;
   const allow = (s.permAllow ?? s.perm_allow ?? []).filter((p): p is Permission => GIVABLE().includes(p as Permission));
   const deny = new Set((s.permDeny ?? s.perm_deny ?? []).filter((p) => !ALWAYS.includes(p as Permission)));
@@ -64,23 +103,28 @@ export function cleanOverrides(allow: unknown, deny: unknown): { allow: Permissi
   return { allow: a.filter((p): p is Permission => ok.includes(p as Permission) && !denyOut.includes(p as Permission)), deny: denyOut };
 }
 
-/** Set what a role may do. Only the options offered for that role count; anything else in the list is ignored. */
-export function setRolePermissions(role: "cashier" | "manager", perms: readonly string[]): Permission[] {
+/** Set what a role may do at one merchant. Only the options offered for that role count; anything else in the list is ignored. */
+export function setRolePermissions(role: "cashier" | "manager", perms: readonly string[], merchantId: string): Permission[] {
   const allowed = PERMISSION_OPTIONS.filter((o) => o.roles.includes(role)).map((o) => o.id);
-  PERMISSIONS[role] = [...ALWAYS, ...allowed.filter((p) => perms.includes(p))];
-  return rolePermissions(role);
+  const t = TABLES.get(merchantId) ?? fresh();
+  t[role] = [...ALWAYS, ...allowed.filter((p) => perms.includes(p))];
+  TABLES.set(merchantId, t);
+  return rolePermissions(role, merchantId);
 }
-export function resetRolePermissions(): void { PERMISSIONS.cashier = [...DEFAULTS.cashier]; PERMISSIONS.manager = [...DEFAULTS.manager]; }
-/** The shop's saved choice, read at start. Nothing saved = the defaults. */
+/** Back to the defaults: for one merchant, or (tests) for all. */
+export function resetRolePermissions(merchantId?: string): void { if (merchantId) { TABLES.set(merchantId, fresh()); CUSTOM.delete(merchantId); } else { TABLES.clear(); CUSTOM.clear(); } }
+/** The shop's saved choice, read when its application starts. Nothing saved = the defaults. */
 export async function loadRolePermissions(db: Db, merchantId: string): Promise<void> {
-  resetRolePermissions();
+  resetRolePermissions(merchantId);
   const r = await db.query("SELECT value FROM merchant_settings WHERE merchant_id=$1 AND key='permissions'", [merchantId]);
   const v = (r.rows[0]?.value ?? null) as { cashier?: unknown; manager?: unknown } | null;
-  if (Array.isArray(v?.cashier)) setRolePermissions("cashier", v!.cashier as string[]);
-  if (Array.isArray(v?.manager)) setRolePermissions("manager", v!.manager as string[]);
+  if (Array.isArray(v?.cashier)) setRolePermissions("cashier", v!.cashier as string[], merchantId);
+  if (Array.isArray(v?.manager)) setRolePermissions("manager", v!.manager as string[], merchantId);
+  const named = (v as { custom?: unknown } | null)?.custom;
+  if (Array.isArray(named)) setCustomRoles(merchantId, named);
 }
 export async function saveRolePermissions(db: Db, merchantId: string): Promise<void> {
-  await db.query("INSERT INTO merchant_settings (merchant_id, key, value) VALUES ($1,'permissions',$2::jsonb) ON CONFLICT (merchant_id, key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()", [merchantId, JSON.stringify({ cashier: rolePermissions("cashier"), manager: rolePermissions("manager") })]);
+  await db.query("INSERT INTO merchant_settings (merchant_id, key, value) VALUES ($1,'permissions',$2::jsonb) ON CONFLICT (merchant_id, key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()", [merchantId, JSON.stringify({ cashier: rolePermissions("cashier", merchantId), manager: rolePermissions("manager", merchantId), custom: customRoles(merchantId) })]);
 }
 
 /** Largest single top-up a cashier may add. Managers and owners are not capped. An assumption to confirm with the client. */
@@ -102,6 +146,8 @@ export interface Staff {
   /** The sign-in phone number with the middle hidden, like "+65 •••• 1111", for the staff buttons on the sign-in screen. */
   phoneHint?: string | null;
   /** This person's own differences from their role: permissions given on top of it, and taken away from it. */
+  /** A named role of the shop's own that this person holds (on top of their base role, cashier or manager). */
+  roleId?: string;
   permAllow?: Permission[];
   permDeny?: Permission[];
 }
@@ -199,6 +245,7 @@ const toStaff = (r: Record<string, unknown>): Staff => ({
   franchiseId: (r.franchise_id as string | null) ?? null,
   outletId: (r.outlet_id as string | null) ?? null,
   phoneHint: phoneHint(r.phone),
+  ...(typeof r.role_id === "string" && r.role_id ? { roleId: r.role_id } : {}),
   ...(Array.isArray(r.perm_allow) && r.perm_allow.length ? { permAllow: r.perm_allow as Permission[] } : {}),
   ...(Array.isArray(r.perm_deny) && r.perm_deny.length ? { permDeny: r.perm_deny as Permission[] } : {}),
 });
