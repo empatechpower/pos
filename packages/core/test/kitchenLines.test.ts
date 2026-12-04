@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { kitchenLines, reduceOrder, type OrderEvent } from "../src/events.js";
+import { kitchenLines, kitchenRounds, reduceOrder, type OrderEvent } from "../src/events.js";
 
 let n = 0;
 const ev = (body: object) => ({ id: `k-${++n}`, orderId: "o", deviceId: "t", ts: 1000 + n, seq: n, ...body }) as unknown as OrderEvent;
@@ -72,9 +72,45 @@ describe("handing an order over", () => {
 
 describe("taking over an order", () => {
   it("is on the order's record and changes nothing about the order", () => {
-    const before = reduceOrder("o", open())!;
-    const after = reduceOrder("o", [...open(), ev({ type: "OrderTakenOver", from: "Olive", byName: "Cat" })])!;
+    const evs = open();
+    const before = reduceOrder("o", evs)!;
+    const after = reduceOrder("o", [...evs, ev({ type: "OrderTakenOver", from: "Olive", byName: "Cat" })])!;
     expect(after.lines).toEqual(before.lines);
     expect(after.stage).toBe(before.stage);
   });
+
+  it("a cook starts an item (with the station), finishes it, and it can be recalled: back to waiting, and the order back to the kitchen", () => {
+    const started = reduceOrder("o", [...open(), ev({ type: "LinesStarted", lineIds: ["soup"], station: "Hot" })])!;
+    expect(started.lines.find((l) => l.lineId === "soup")).toMatchObject({ startedStation: "Hot" });
+    expect(kitchenLines(started).toMake.map((l) => l.lineId)).toContain("soup"); // started is still to make
+    const made = [...open(), ev({ type: "LinesStarted", lineIds: ["soup"], station: "Hot" }), ev({ type: "LinesReady", lineIds: ["soup", "tea"], station: "Hot" }), ev({ type: "StageSet", stage: "ready" }), ev({ type: "LinesServed", lineIds: ["soup", "tea"] }), ev({ type: "StageSet", stage: "completed" })];
+    const done = reduceOrder("o", made)!;
+    expect([done.stage, done.lines.find((l) => l.lineId === "soup")?.readyStation]).toEqual(["completed", "Hot"]);
+    const back = reduceOrder("o", [...made, ev({ type: "LinesRecalled", lineIds: ["soup"] })])!;
+    expect(back.stage).toBe("preparing");
+    expect(back.lines.find((l) => l.lineId === "soup")).not.toHaveProperty("readyAt");
+    expect(back.lines.find((l) => l.lineId === "soup")).not.toHaveProperty("startedAt");
+    expect(kitchenLines(back).toMake.map((l) => l.lineId)).toEqual(["soup"]);
+    expect(kitchenLines(back).served.map((l) => l.lineId)).toEqual(["tea"]); // the other item stays handed over
+    expect(back.readyAt).toBe(done.readyAt); // when it was first ready is history and stays
+    // Starting an item already made changes nothing; recalling one never made changes nothing.
+    const again = reduceOrder("o", [...made, ev({ type: "LinesStarted", lineIds: ["tea"], station: "Bar" })])!;
+    expect(again.lines.find((l) => l.lineId === "tea")?.startedAt).toBeUndefined();
+    expect(reduceOrder("o", [...open(), ev({ type: "LinesRecalled", lineIds: ["soup"] })])!.stage).toBe(reduceOrder("o", open())!.stage);
+  });
+
+  it("items added after the order reached the kitchen are a ticket of their own: A012-1, A012-2 (Revel's sub-tickets)", () => {
+    let t = 1_000_000;
+    const at = (body: object, gap = 1000) => ({ ...ev(body), ts: (t += gap) }) as OrderEvent;
+    const evs = [
+      at({ type: "OrderOpened", fulfilment: "dine_in", spot: "T5", queueNumber: "A012" }),
+      at({ type: "ItemAdded", lineId: "a", productId: "p1", name: "Noodle", unitCents: 750, qty: 1 }),
+      at({ type: "ItemAdded", lineId: "b", productId: "p2", name: "Kopi", unitCents: 230, qty: 1 }), // same send
+      at({ type: "ItemAdded", lineId: "c", productId: "p3", name: "Fried Wanton", unitCents: 600, qty: 1 }, 10 * 60_000), // ten minutes later
+      at({ type: "ItemAdded", lineId: "d", productId: "p1", name: "Noodle", unitCents: 750, qty: 1, hold: true }, 60_000),
+      at({ type: "LineFired", lineId: "d" }, 5 * 60_000), // held, then sent
+    ];
+    expect(kitchenRounds(reduceOrder("o", evs)!).map((r) => `${r.label}:${r.lines.map((l) => l.lineId).join("")}`)).toEqual(["A012:ab", "A012-1:c", "A012-2:d"]);
+  });
 });
+

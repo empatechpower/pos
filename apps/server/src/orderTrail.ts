@@ -28,6 +28,8 @@ export function eventTrail(events: readonly OrderEvent[], deviceName: (id: strin
       case "LinePriceOverridden": add("price", `Price set to ${formatMoney(x.unitCents)} · ${x.reason}`, `${x.byName ?? dev}${x.approvedByName ? `, approved by ${x.approvedByName}` : ""}`); break;
       case "TaxRemovalSet": add("tax", x.removed ? `Tax removed · ${x.reason}` : "Tax put back", `${x.byName ?? dev}${x.approvedByName ? `, approved by ${x.approvedByName}` : ""}`); break;
       case "LinesReady": add("kitchen", `Kitchen finished ${x.lineIds?.length ?? 0} item${x.lineIds?.length === 1 ? "" : "s"}${x.station ? ` · ${x.station}` : ""}`, x.byName ?? dev); break;
+      case "LinesStarted": add("kitchen", `Started ${x.lineIds?.length ?? 0} item${x.lineIds?.length === 1 ? "" : "s"}${x.station ? ` · ${x.station}` : ""}`, x.byName ?? dev); break;
+      case "LinesRecalled": add("kitchen", `Recalled ${x.lineIds?.length ?? 0} item${x.lineIds?.length === 1 ? "" : "s"} to the kitchen${x.station ? ` · ${x.station}` : ""}`, x.byName ?? dev); break;
       case "LinesServed": add("kitchen", `Served ${x.lineIds?.length ?? 0} item${x.lineIds?.length === 1 ? "" : "s"}`, x.byName ?? dev); break;
       case "OrderTakenOver": add("takeover", `Took over from ${x.from}`, x.byName ?? dev); break;
       case "OrderHandedOver": add("handover", `Handed to ${x.to}${x.ref ? ` (${x.ref})` : ""}`, x.byName ?? dev); break;

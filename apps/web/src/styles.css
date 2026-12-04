@@ -766,3 +766,29 @@ html.training-on body { box-shadow: inset 0 0 0 5px #c62828; }
 .printwatch .inboxrow { border-top: 1px solid rgba(0,0,0,.12); padding: 10px 0; }
 .printwatch .inboxrow:first-of-type { border-top: 0; }
 .printwatch .inboxrow .choices { margin-top: 6px; }
+
+/* Kitchen screen: items tapped to start (station colour) and made; the expo's station progress; recently done, to recall. */
+.kds-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+.ticket li.kds-line { border-left: 4px solid transparent; padding: 4px 6px; border-radius: 6px; }
+.ticket li.kds-line.tappable { cursor: pointer; }
+.ticket li.kds-line.tappable:hover { background: #f3f6f9; }
+.ticket li.kds-line.made { color: #5b6b7b; text-decoration: line-through; text-decoration-color: #9aa7b4; }
+.kds-who { display: inline-block; margin-left: 6px; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 700; color: #fff; vertical-align: middle; text-decoration: none; }
+.kds-who.made { background: #e3f4e7; color: #1d6b34; }
+.kds-tick { color: #1d6b34; font-weight: 800; margin-right: 4px; }
+.kds-progress { display: flex; flex-wrap: wrap; gap: 6px; width: 100%; }
+.kds-progress span { border: 2px solid; border-radius: 999px; padding: 2px 10px; font-size: 13px; font-weight: 700; background: #fff; }
+.kds-progress span.ok { background: #e3f4e7; color: #1d6b34; }
+.kds-recent { margin-top: 18px; background: #fff; border: 1.5px solid var(--line); border-radius: var(--radius); padding: 10px 14px; }
+.kds-recent summary { font-weight: 700; cursor: pointer; }
+.kds-recent-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 0; border-top: 1px solid var(--line); }
+.kds-recent-lines { display: flex; flex-wrap: wrap; gap: 6px; flex: 1; }
+
+/* Kitchen screen tools (sound, dining filter, all-day count), the dining-type header, added-item tickets. */
+.kds-tools { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 10px; }
+.kds-tools button { border: 1.5px solid var(--line); background: #fff; border-radius: 999px; padding: 6px 14px; font-weight: 600; color: #5b6b7b; }
+.kds-tools button.on { color: var(--ink, #1c2530); border-color: var(--ink, #1c2530); }
+.ticket .th { margin: -12px -12px 4px; padding: 10px 12px; border-radius: var(--radius) var(--radius) 0 0; }
+.ticket .th .muted { color: inherit; opacity: .8; }
+.kds-added { display: inline-block; margin-left: 6px; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 800; background: #1c2530; color: #fff; vertical-align: middle; }
+.kds-allday { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: baseline; background: #fff; border: 1.5px solid var(--line); border-radius: var(--radius); padding: 10px 14px; margin: 0 0 10px; }

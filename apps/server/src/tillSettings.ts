@@ -19,6 +19,8 @@ export interface TillSettings {
   layout: MenuLayout | null;
   /** Kitchen stations (hot kitchen, bar...): each makes the items of its categories. The kitchen display can show one station's work. */
   stations?: KitchenStation[];
+  /** Kitchen screen timers (minutes): a ticket turns amber, then red. For every screen, and the expo's own (it can wait longer). A station can have its own. */
+  kds?: KdsTimers;
   /** The shop's own ways to pay (a delivery platform, a gift certificate): recorded only, like Card. */
   customTenders?: CustomTender[];
   /** The shop's own buttons (handout 4.11): a name, a colour, an icon and a web address to open; on the action strip, the dashboard, or both. */
@@ -55,7 +57,17 @@ export function cleanCustomActions(v: unknown): CustomAction[] | null {
   }
   return out;
 }
-export interface KitchenStation { id: string; name: string; categories: string[] }
+export interface KitchenStation { id: string; name: string; categories: string[]; /** This station's own amber and red minutes. */ slowMin?: number; lateMin?: number }
+export interface KdsTimers { slowMin: number; lateMin: number; expoSlowMin: number; expoLateMin: number }
+export const DEFAULT_KDS: KdsTimers = { slowMin: 10, lateMin: 20, expoSlowMin: 15, expoLateMin: 30 };
+const minutes = (v: unknown) => (Number.isInteger(v) && (v as number) >= 1 && (v as number) <= 240 ? (v as number) : null);
+/** Amber before red, both 1 to 240 minutes. Null when the shape is wrong. */
+export function cleanKds(v: unknown): KdsTimers | null {
+  const o = (v ?? {}) as Record<string, unknown>;
+  const t = { slowMin: minutes(o.slowMin), lateMin: minutes(o.lateMin), expoSlowMin: minutes(o.expoSlowMin), expoLateMin: minutes(o.expoLateMin) };
+  if (Object.values(t).some((x) => x === null) || t.slowMin! >= t.lateMin! || t.expoSlowMin! >= t.expoLateMin!) return null;
+  return t as KdsTimers;
+}
 export const PAGE_CELLS = 25;
 
 /** Up to 8 stations, each a name and the menu categories it makes. Null when the shape is wrong. */
@@ -66,7 +78,10 @@ export function cleanStations(v: unknown): KitchenStation[] | null {
     const id = typeof x?.id === "string" && /^[a-z0-9_-]{1,30}$/i.test(x.id) ? x.id : null;
     const name = typeof x?.name === "string" ? x.name.trim().slice(0, 30) : "";
     if (!id || !name || out.some((o) => o.id === id) || !Array.isArray(x.categories) || x.categories.length > 80 || !x.categories.every((c) => typeof c === "string" && c.length > 0 && c.length <= 60)) return null;
-    out.push({ id, name, categories: [...new Set(x.categories)] });
+    // Its own timers: both, amber before red, or neither.
+    const slow = x.slowMin === undefined || x.slowMin === null ? undefined : minutes(x.slowMin), late = x.lateMin === undefined || x.lateMin === null ? undefined : minutes(x.lateMin);
+    if (slow === null || late === null || (slow === undefined) !== (late === undefined) || (slow !== undefined && slow >= late!)) return null;
+    out.push({ id, name, categories: [...new Set(x.categories)], ...(slow !== undefined ? { slowMin: slow, lateMin: late } : {}) });
   }
   return out;
 }
@@ -121,6 +136,7 @@ export async function loadTill(db: Db, merchantId: string): Promise<TillSettings
     lineRemove: v.lineRemove === "swipe" ? "swipe" : "bin",
     layout: v.layout ? cleanLayout(v.layout) : null,
     stations: cleanStations(v.stations ?? []) ?? [],
+    kds: cleanKds(v.kds) ?? DEFAULT_KDS,
     devices: cleanDevices(v.devices),
     customTenders: cleanCustomTenders(v.customTenders ?? []) ?? [],
     customActions: cleanCustomActions(v.customActions ?? []) ?? [],
@@ -138,6 +154,7 @@ export function mergeTill(cur: TillSettings, b: Partial<Record<keyof TillSetting
   if (b.customTenders !== undefined) { const ct = cleanCustomTenders(b.customTenders); if (!ct) return null; next.customTenders = ct; }
   if (b.customActions !== undefined) { const ca = cleanCustomActions(b.customActions); if (!ca) return null; next.customActions = ca; }
   if (b.stations !== undefined) { const st = cleanStations(b.stations); if (!st) return null; next.stations = st; }
+  if (b.kds !== undefined) { const k = cleanKds(b.kds); if (!k) return null; next.kds = k; }
   if (b.layout !== undefined) { if (b.layout === null) next.layout = null; else { const l = cleanLayout(b.layout); if (!l) return null; next.layout = l; } }
   return next;
 }

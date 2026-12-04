@@ -100,6 +100,10 @@ export type OrderEventBody =
   | { type: "MemberAttached"; memberId: string; byName?: string }
   /** The kitchen finished these lines (a station pressed Done), and later the floor served or handed them over. */
   | { type: "LinesReady"; lineIds: string[]; station?: string; byName?: string }
+  /** A cook tapped these lines on the kitchen screen: someone is making them now (the station's colour shows on them, at the expo too). */
+  | { type: "LinesStarted"; lineIds: string[]; station?: string; byName?: string }
+  /** Lines finished or handed over by mistake are brought back to the kitchen to make: they are waiting again, and so is the order. */
+  | { type: "LinesRecalled"; lineIds: string[]; station?: string; byName?: string }
   | { type: "LinesServed"; lineIds: string[]; byName?: string }
   /** Add/Remove Tax: staff took the tax off the whole order, or put it back. Only where the country's tax pack allows it; a manager approves. */
   | { type: "TaxRemovalSet"; removed: boolean; reason: string; byName?: string; approvedBy?: string; approvedByName?: string }
@@ -137,6 +141,13 @@ export interface OrderLine extends PricedLine {
   /** When the kitchen finished it, and when it was served or collected. */
   readyAt?: number;
   servedAt?: number;
+  /** When it reached the kitchen: added (not held), released from hold, or its course fired. Groups later additions into their own ticket. */
+  sentAt?: number;
+  /** When a cook started it on the kitchen screen, and at which station. Cleared when it is recalled. */
+  startedAt?: number;
+  startedStation?: string;
+  /** The station that pressed Done for it (none: done for the whole order at once). */
+  readyStation?: string;
 }
 
 export interface OrderState {
@@ -245,7 +256,7 @@ export function reduceOrder(orderId: string, events: readonly OrderEvent[]): Ord
       case "ItemAdded": {
         if (state.lines.some((l) => l.lineId === e.lineId)) break;
         state.lines.push({ lineId: e.lineId, productId: e.productId, name: e.name, ...(typeof e.sku === "string" && e.sku ? { sku: e.sku.slice(0, 40) } : {}), ...(e.channelId && typeof e.serviceCharge === "boolean" ? { serviceCharge: e.serviceCharge } : {}), unitCents: e.unitCents, qty: e.qty, bcrs: e.bcrs, pointsExempt: e.pointsExempt, ...(e.taxInclusive !== undefined ? { taxInclusive: e.taxInclusive } : {}), ...(e.taxGroup ? { taxGroup: e.taxGroup } : {}), ...(e.build ? { build: e.build } : {}), ...(e.course ? { course: e.course } : {}), ...(e.seat ? { seat: e.seat } : {}), ...(e.carried ? { carried: true } : {}), ...(e.channelId ? { channelId: e.channelId, ...(e.channelName ? { channelName: e.channelName } : {}) } : {}), ...(e.hold ? { held: true } : {}), options: e.options });
-        if (!e.carried && !e.hold) state.lastSentAt = e.ts;
+        if (!e.carried && !e.hold) { state.lastSentAt = e.ts; state.lines[state.lines.length - 1]!.sentAt = e.ts; }
         break;
       }
       case "ItemQtySet": {
@@ -313,7 +324,11 @@ export function reduceOrder(orderId: string, events: readonly OrderEvent[]): Ord
         break;
       }
       case "CourseFired":
-        if (Number.isInteger(e.course) && e.course >= 1 && !(state.firedCourses ?? []).includes(e.course)) state.firedCourses = [...(state.firedCourses ?? []), e.course].sort((a, b) => a - b);
+        if (Number.isInteger(e.course) && e.course >= 1 && !(state.firedCourses ?? []).includes(e.course)) {
+          state.firedCourses = [...(state.firedCourses ?? []), e.course].sort((a, b) => a - b);
+          // A course's lines reach the kitchen when it is fired.
+          for (const l of state.lines) if (l.course === e.course && !l.held) l.sentAt = e.ts;
+        }
         break;
       case "FeeApplied":
         if (state.fees?.some((f) => f.id === e.feeId) || !(e.value > 0) || (e.kind === "percent" && e.value > 100)) break;
@@ -324,7 +339,7 @@ export function reduceOrder(orderId: string, events: readonly OrderEvent[]): Ord
         break;
       case "LineFired": {
         const l = state.lines.find((x) => x.lineId === e.lineId);
-        if (l?.held) { delete l.held; state.lastSentAt = e.ts; }
+        if (l?.held) { delete l.held; state.lastSentAt = e.ts; l.sentAt = e.ts; }
         break;
       }
       case "GuestsChanged":
@@ -382,8 +397,22 @@ export function reduceOrder(orderId: string, events: readonly OrderEvent[]): Ord
         if (typeof e.memberId === "string" && e.memberId) state.memberId = e.memberId.slice(0, 64); else delete state.memberId;
         break;
       case "LinesReady":
-        for (const l of state.lines) if (Array.isArray(e.lineIds) && e.lineIds.includes(l.lineId)) l.readyAt ??= e.ts;
+        for (const l of state.lines) if (Array.isArray(e.lineIds) && e.lineIds.includes(l.lineId) && l.readyAt === undefined) { l.readyAt = e.ts; if (typeof e.station === "string" && e.station) l.readyStation = e.station.slice(0, 60); }
         break;
+      case "LinesStarted":
+        for (const l of state.lines) if (Array.isArray(e.lineIds) && e.lineIds.includes(l.lineId) && l.readyAt === undefined && l.startedAt === undefined) { l.startedAt = e.ts; if (typeof e.station === "string" && e.station) l.startedStation = e.station.slice(0, 60); }
+        break;
+      case "LinesRecalled": {
+        let back = false;
+        for (const l of state.lines) {
+          if (!Array.isArray(e.lineIds) || !e.lineIds.includes(l.lineId) || l.readyAt === undefined) continue;
+          delete l.readyAt; delete l.servedAt; delete l.readyStation; delete l.startedAt; delete l.startedStation;
+          back = true;
+        }
+        // The order goes back to the kitchen. (When it was first ready, and when it was first closed, are kept: they are history.)
+        if (back && (state.stage === "ready" || state.stage === "completed")) state.stage = "preparing";
+        break;
+      }
       case "LinesServed":
         for (const l of state.lines) if (Array.isArray(e.lineIds) && e.lineIds.includes(l.lineId)) { l.readyAt ??= e.ts; l.servedAt ??= e.ts; }
         break;
@@ -476,6 +505,25 @@ export function checkStanding(state: OrderState, checkId: string): { totalCents:
 export function kitchenLines(state: OrderState): { toMake: OrderLine[]; ready: OrderLine[]; served: OrderLine[] } {
   const live = state.voided || state.stage === "cancelled" ? [] : state.lines.filter((l) => l.qty > 0 && lineFired(state, l));
   return { toMake: live.filter((l) => !l.readyAt), ready: live.filter((l) => l.readyAt && !l.servedAt), served: live.filter((l) => l.servedAt) };
+}
+
+/** Lines sent within this long of the first line of a round are the same round (one press of Send can record several lines). */
+export const ROUND_GAP_MS = 90_000;
+/**
+ * The kitchen's tickets for one order, as Revel's sub-tickets: what was sent first is the order's ticket; anything added after it reached
+ * the kitchen is a ticket of its own, A012-1, A012-2..., so additions are never lost among what is already being made. Only lines the
+ * kitchen has been given count (see kitchenLines).
+ */
+export function kitchenRounds(state: OrderState): Array<{ round: number; sentAt: number; label: string; lines: OrderLine[] }> {
+  const live = state.voided || state.stage === "cancelled" ? [] : state.lines.filter((l) => l.qty > 0 && lineFired(state, l));
+  const at = (l: OrderLine) => l.sentAt ?? state.openedAt;
+  const rounds: Array<{ round: number; sentAt: number; label: string; lines: OrderLine[] }> = [];
+  for (const l of [...live].sort((a, b) => at(a) - at(b))) {
+    const cur = rounds[rounds.length - 1];
+    if (cur && at(l) - cur.sentAt <= ROUND_GAP_MS) cur.lines.push(l);
+    else { const round = rounds.length; rounds.push({ round, sentAt: at(l), label: `${state.queueNumber ?? state.spot ?? "—"}${round ? `-${round}` : ""}`, lines: [l] }); }
+  }
+  return rounds;
 }
 
 export const COURSE_NAMES: Record<number, string> = { 1: "Starter", 2: "Main", 3: "Dessert" };

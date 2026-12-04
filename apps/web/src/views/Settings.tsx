@@ -5,7 +5,7 @@ import { deviceRole, setDeviceRole } from "../device";
 import { go } from "../nav";
 import { hasPerm, staffFetch, useStaff } from "../auth";
 import { TEXT_SCALE, setPref, usePrefs } from "../prefs";
-import { ACTION_POOL, TENDER_POOL, actionsPref, tendersPref, arrangeAll, isHidden, loadTillSettings, saveTill, useTillSettings, type ArrangePref, type CustomAction, type CustomTender, type KitchenStation, type TillSettings } from "../till/tillSettings";
+import { ACTION_POOL, DEFAULT_KDS, TENDER_POOL, actionsPref, tendersPref, arrangeAll, isHidden, loadTillSettings, saveTill, useTillSettings, type ArrangePref, type CustomAction, type CustomTender, type KdsTimers, type KitchenStation, type TillSettings } from "../till/tillSettings";
 import { appVersion, checkForUpdate, useUpdatePending } from "../pwaUpdate";
 import { FloorPanel } from "./FloorPanel";
 import { ShiftsPanel } from "./ShiftsPanel";
@@ -363,6 +363,38 @@ function CreditRulesCard() {
 }
 
 /** Kitchen stations: a name and the menu categories it makes. The kitchen display can then show one station's work. */
+/**
+ * Kitchen screen timers: after how many minutes a ticket turns amber, then red. For every screen, the expo's own pair (the pass can wait
+ * longer than a cook), and any station that needs its own (a grill is slower than the drinks counter). Saved when a box is left.
+ */
+function KdsTimersEditor({ timers, stations, onSave, onStations }: { timers: KdsTimers; stations: KitchenStation[]; onSave: (t: KdsTimers) => void; onStations: (s: KitchenStation[]) => void }) {
+  const [t, setT] = useState(timers);
+  const [problem, setProblem] = useState("");
+  useEffect(() => setT(timers), [timers]);
+  const pair = (label: string, slow: number | undefined, late: number | undefined, set: (slow: number | undefined, late: number | undefined) => void, optional = false) => (
+    <div className="row" style={{ alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+      <span style={{ minWidth: 140 }}>{label}</span>
+      amber after <input type="number" min={1} max={240} style={{ width: 70 }} aria-label={`${label}: amber after minutes`} placeholder={optional ? String(t.slowMin) : undefined} defaultValue={slow ?? ""} onBlur={(e) => set(e.target.value ? Number(e.target.value) : undefined, late)} />
+      min, red after <input type="number" min={1} max={240} style={{ width: 70 }} aria-label={`${label}: red after minutes`} placeholder={optional ? String(t.lateMin) : undefined} defaultValue={late ?? ""} onBlur={(e) => set(slow, e.target.value ? Number(e.target.value) : undefined)} /> min
+    </div>
+  );
+  const ok = (slow?: number, late?: number) => slow !== undefined && late !== undefined && Number.isInteger(slow) && Number.isInteger(late) && slow >= 1 && late <= 240 && slow < late;
+  return (
+    <section className="e2e-card" style={{ marginTop: 16 }}>
+      <h3>Kitchen screen timers</h3>
+      <p className="muted">How long a ticket waits before it turns amber, then red. The expo has its own, usually longer. A station left empty uses the first line.</p>
+      {problem && <div className="flash warn">{problem}</div>}
+      {pair("Every screen", t.slowMin, t.lateMin, (slow, late) => { if (!ok(slow, late)) return setProblem("Amber must come before red, both between 1 and 240 minutes."); setProblem(""); const n = { ...t, slowMin: slow!, lateMin: late! }; setT(n); onSave(n); })}
+      {pair("Expo", t.expoSlowMin, t.expoLateMin, (slow, late) => { if (!ok(slow, late)) return setProblem("Amber must come before red, both between 1 and 240 minutes."); setProblem(""); const n = { ...t, expoSlowMin: slow!, expoLateMin: late! }; setT(n); onSave(n); })}
+      {stations.map((st) => <div key={st.id}>{pair(st.name, st.slowMin, st.lateMin, (slow, late) => {
+        if (slow === undefined && late === undefined) { setProblem(""); return onStations(stations.map((x) => (x.id === st.id ? { id: x.id, name: x.name, categories: x.categories } : x))); }
+        if (!ok(slow, late)) return setProblem(`${st.name}: give both minutes, amber before red (or leave both empty).`);
+        setProblem(""); onStations(stations.map((x) => (x.id === st.id ? { ...x, slowMin: slow, lateMin: late } : x)));
+      }, true)}</div>)}
+    </section>
+  );
+}
+
 function StationsEditor({ stations, categories, onSave }: { stations: KitchenStation[]; categories: string[]; onSave: (s: KitchenStation[]) => void }) {
   const [name, setName] = useState("");
   const takenBy = (c: string, except: string) => stations.find((s) => s.id !== except && s.categories.includes(c))?.name;
@@ -525,6 +557,7 @@ export function Settings({ catalog }: { catalog?: Catalog | null } = {}) {
             {staff.role === "owner" && <CreditRulesCard />}
             {staff.role === "owner" && <SigninCard />}
             <StationsEditor stations={till.stations ?? []} categories={categories} onSave={(s) => void save({ stations: s })} />
+            <KdsTimersEditor timers={till.kds ?? DEFAULT_KDS} stations={till.stations ?? []} onSave={(kds) => void save({ kds })} onStations={(s) => void save({ stations: s })} />
             <Arrange title={scope === "till" ? "Payment options · this till" : "Payment options · every till"} help="Which ways to pay show on the payment panel, and in what order." pool={[...TENDER_POOL, ...(till.customTenders ?? []).map((t) => ({ id: t.id, label: t.name, note: "Your own payment type" }))]} pref={scope === "till" ? tendersPref(till) : till.tenders} onChange={(p) => void save(scope === "till" ? { thisTill: { ...(till.thisTill ?? {}), tenders: p } } : { tenders: p })} />
             <FloorPanel />
             <ShiftsPanel />

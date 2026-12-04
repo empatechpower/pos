@@ -13,6 +13,7 @@ export interface TillSettings {
   layout: MenuLayout | null;
   /** Kitchen stations: each makes the items of its categories. */
   stations?: KitchenStation[];
+  kds?: KdsTimers;
   /** The shop's own ways to pay (a delivery platform, a gift certificate): recorded only. */
   customTenders?: CustomTender[];
   /** The shop's own buttons: a name, a colour, an icon and a web address to open. */
@@ -27,7 +28,10 @@ export interface CustomTender { id: string; name: string }
 export interface CustomAction { id: string; label: string; icon: string; color: string; url: string; where: "strip" | "dashboard" | "both" }
 /** Open a custom button's web address in a new tab. Only web addresses open; the new page cannot reach back into the till. */
 export function openCustomAction(a: CustomAction): void { if (/^https?:\/\//i.test(a.url)) window.open(a.url, "_blank", "noopener,noreferrer"); }
-export interface KitchenStation { id: string; name: string; categories: string[] }
+export interface KitchenStation { id: string; name: string; categories: string[]; /** This station's own amber and red minutes. */ slowMin?: number; lateMin?: number }
+/** Kitchen screen timers (minutes): amber, then red; the expo's own pair. */
+export interface KdsTimers { slowMin: number; lateMin: number; expoSlowMin: number; expoLateMin: number }
+export const DEFAULT_KDS: KdsTimers = { slowMin: 10, lateMin: 20, expoSlowMin: 15, expoLateMin: 30 };
 export const DEFAULT_TILL: TillSettings = { actions: { order: [], hidden: [] }, tenders: { order: [], hidden: [], shown: [] }, dashboard: true, lineRemove: "bin", layout: null };
 
 /** Every action button the till knows, in its natural order. The settings screen lists these; Pay is always pinned and not one of them. */
