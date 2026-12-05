@@ -1436,6 +1436,17 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       return changed(req, reply, "category", () => cat.renameCategory(from, to, names));
     });
 
+    /** A copy of an item under a new name and price: everything else comes with it, except its barcode/SKU (catalog.ts, cloneProduct). */
+    app.post<{ Params: { id: string }; Body: { name?: string; priceCents?: number } }>("/api/catalog/products/:id/clone", manage, async (req, reply) => {
+      const name = String(req.body?.name ?? "").replace(/\s+/g, " ").trim();
+      const price = req.body?.priceCents;
+      if (!name || name.length > 80) return reply.code(400).send({ error: "a name of up to 80 characters is needed" });
+      if (!Number.isInteger(price) || price! < 0 || price! > 10_000_000) return reply.code(400).send({ error: "priceCents is whole cents of zero or more" });
+      const r = await catalogAdmin.cloneProduct(req.params.id, name, price!);
+      if (!r.ok) return reply.code(r.problems.some((x) => /not found/.test(x)) ? 404 : 409).send({ error: "not_cloned", problems: r.problems });
+      await audit(db, merchantId, req.staff!.id, "catalog.clone", { from: req.params.id, to: r.detail.id, name, priceCents: price });
+      return { ok: true, id: r.detail.id, version: r.version };
+    });
     app.post<{ Body: { id?: string; name?: string; category?: string; soldOut?: boolean; pointsExempt?: boolean; bcrs?: boolean; priceCents?: number; description?: string; altName?: string; names?: Record<string, string>; builder?: BuilderSpec | null; taxInclusive?: boolean | null; taxGroup?: string | null; stock?: ProductStock | null; options?: OptionGroup[]; byWeight?: boolean } }>(
       "/api/catalog/products",
       manage,

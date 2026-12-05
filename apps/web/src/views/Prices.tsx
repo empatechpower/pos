@@ -63,6 +63,17 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
   const book = catalog.pricebooks.find((b) => b.id === bookId) ?? catalog.pricebooks[0]!;
 
   /** One call for every change: sends it, reports problems in plain words, asks the POS to reload. */
+  /** Clone: ask the new item's name and its main price; everything else is copied (the other price lists move by the same amount). */
+  async function clone(p: { id: string; name: string }) {
+    const name = await askText({ title: `Clone ${p.name}`, message: "A copy with all its options, modifiers, photo and prices, but not its barcode/SKU. Name it:", label: "New name", initial: `${p.name} (copy)`, ok: "Next" });
+    if (!name) return;
+    const main = catalog.pricebooks.find((b) => b.id === catalog.defaultPricebookId)?.prices[p.id];
+    const priced = await askText({ title: `Price of ${name}`, message: `Its price in ${catalog.pricebooks.find((b) => b.id === catalog.defaultPricebookId)?.name ?? "the main price list"}. The other price lists move by the same amount.`, label: "Price (S$)", initial: main === undefined ? "" : (main / 100).toFixed(2), inputMode: "decimal", ok: "Clone" });
+    if (priced === null) return;
+    const cents = Math.round(Number(priced.replace(/^s?\$/i, "")) * 100);
+    if (!Number.isFinite(cents) || cents < 0 || !/^\s*s?\$?\d+(\.\d{1,2})?\s*$/i.test(priced)) return setMsg("That price is not a number. Nothing was cloned.");
+    void send("POST", `products/${p.id}/clone`, { name, priceCents: cents }, `${name} added: a copy of ${p.name} at ${formatMoney(cents)}. Give it a barcode if it needs one.`);
+  }
   async function send(method: string, path: string, body: object, done: string) {
     setMsg(null);
     const res = await fetch(`/api/catalog/${path}`, { method, headers: { "content-type": "application/json", ...authHeader() }, body: JSON.stringify(body) }).catch(() => null);
@@ -200,6 +211,7 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
               <button className="secondary sm" title="Variants, modifiers and combo parts for this item" onClick={() => setEditingOptions(p.id)}>
                 {isCombo(p.options) ? "Combo" : p.options?.length ? `Options (${p.options.length})` : "Options"}
               </button>
+              <button className="secondary sm" title="A copy of this item with everything (options, modifiers, photo, prices in every price list), except its barcode/SKU. You give the new name and price." onClick={() => void clone(p)}>Clone</button>
               <button className={p.byWeight ? "primary sm" : "secondary sm"} aria-pressed={!!p.byWeight} title="Sold by weight: its prices are per kg and the till weighs each sale. Not sold online or at the kiosk." onClick={() => void send("POST", "products", { id: p.id, name: p.name, category: p.category, byWeight: !p.byWeight }, p.byWeight ? `${p.name} is sold by the piece again.` : `${p.name} is now sold by weight: its prices are per kg.`)}>
                 {p.byWeight ? "By weight (per kg)" : "By weight"}
               </button>

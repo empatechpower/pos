@@ -550,6 +550,52 @@ export class PgCatalogStore implements CatalogStore {
     });
   }
 
+  /**
+   * A copy of an item under a new name and price (Prices > Clone): everything comes with it (options and modifiers, category,
+   * description, photo, tax, deposit, sold by weight, recipe stock, cost, each outlet's switches and time windows, and its price in every
+   * price list), except what makes an item itself: its barcode or SKU (and its variants'), its names in other languages, its dated
+   * promotions. The main price becomes `priceCents`; every other price list moves by the same amount, so a takeaway premium stays.
+   */
+  cloneProduct(fromId: string, name: string, priceCents: number) {
+    return this.change(async (c) => {
+      const m = this.merchantId;
+      const src = (await c.query("SELECT * FROM products WHERE merchant_id=$1 AND id=$2", [m, fromId])).rows[0];
+      if (!src) throw new ChangeError("product not found");
+      const id = shortId("item");
+      const def = (await c.query("SELECT default_pricebook_id FROM catalog_meta WHERE merchant_id=$1", [m])).rows[0].default_pricebook_id as string;
+      const options = (src.options as OptionGroup[] | null)?.map((g) => ({ ...g, choices: g.choices.map(({ barcode: _b, ...ch }) => ch) })) ?? null;
+      // Stock: a recipe's ingredients come with it; an item counted as itself (its own stock item) starts uncounted.
+      const stock = src.stock && (src.stock as ProductStock).basis !== "finished" ? src.stock : null;
+      await c.query(
+        `INSERT INTO products (merchant_id,id,name,category,sold_out,points_exempt,sort,description,options,image_version,bcrs,builder,tax_inclusive,tax_group,stock,by_weight)
+         VALUES ($1,$2,$3,$4,false,$5,$6,$7,$8::jsonb,$9,$10,$11::jsonb,$12,$13,$14::jsonb,$15)`,
+        [m, id, name, src.category, src.points_exempt, src.sort, src.description, options ? JSON.stringify(options) : null, src.image_version, src.bcrs, src.builder ? JSON.stringify(src.builder) : null, src.tax_inclusive, src.tax_group, stock ? JSON.stringify(stock) : null, src.by_weight],
+      );
+      if (src.image_version) await c.query("INSERT INTO product_images (merchant_id,product_id,bytes,type,version) SELECT merchant_id,$3,bytes,type,version FROM product_images WHERE merchant_id=$1 AND product_id=$2", [m, fromId, id]);
+      const prices = (await c.query("SELECT pricebook_id, price_cents, member_price_cents FROM pricebook_prices WHERE merchant_id=$1 AND product_id=$2", [m, fromId])).rows;
+      const oldMain = prices.find((r) => r.pricebook_id === def);
+      const delta = oldMain ? priceCents - Number(oldMain.price_cents) : 0;
+      if (!oldMain) await c.query("INSERT INTO pricebook_prices (merchant_id,pricebook_id,product_id,price_cents) VALUES ($1,$2,$3,$4)", [m, def, id, priceCents]);
+      for (const r of prices) {
+        const price = r.pricebook_id === def ? priceCents : Math.max(0, Number(r.price_cents) + delta);
+        const member = r.member_price_cents === null ? null : Math.min(price, Math.max(0, Number(r.member_price_cents) + delta));
+        await c.query("INSERT INTO pricebook_prices (merchant_id,pricebook_id,product_id,price_cents,member_price_cents) VALUES ($1,$2,$3,$4,$5)", [m, r.pricebook_id, id, price, member]);
+      }
+      await c.query("INSERT INTO pricebook_off (merchant_id,pricebook_id,product_id) SELECT merchant_id,pricebook_id,$3 FROM pricebook_off WHERE merchant_id=$1 AND product_id=$2", [m, fromId, id]);
+      await c.query("INSERT INTO product_costs (merchant_id,product_id,cost_cents) SELECT merchant_id,$3,cost_cents FROM product_costs WHERE merchant_id=$1 AND product_id=$2", [m, fromId, id]);
+      // Each outlet's switches for it (off there, sold out there...) and its own time windows.
+      const touched = (await c.query("INSERT INTO outlet_menu_overrides (merchant_id,outlet_id,product_id,data) SELECT merchant_id,outlet_id,$3,data FROM outlet_menu_overrides WHERE merchant_id=$1 AND product_id=$2 RETURNING outlet_id", [m, fromId, id])).rows.map((r) => r.outlet_id as string);
+      for (const o of (await c.query("SELECT id, windows FROM outlets WHERE merchant_id=$1 AND windows IS NOT NULL", [m])).rows) {
+        const w = o.windows as { products?: Record<string, unknown> } | null;
+        if (!w?.products?.[fromId]) continue;
+        await c.query("UPDATE outlets SET windows=$3::jsonb WHERE merchant_id=$1 AND id=$2", [m, o.id, JSON.stringify({ ...w, products: { ...w.products, [id]: w.products[fromId] } })]);
+        touched.push(o.id as string);
+      }
+      if (touched.length) await c.query("UPDATE outlets SET menu_version = menu_version + 1 WHERE merchant_id=$1 AND id = ANY($2::text[])", [m, [...new Set(touched)]]);
+      return { id, from: fromId, name };
+    });
+  }
+
   /** Rename a category: every item in it moves, and printers that list it keep printing it. Naming an existing category merges the two. */
   renameCategory(from: string, to: string, names?: Record<string, string>) {
     return this.change(async (c) => {
