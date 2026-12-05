@@ -8,6 +8,7 @@ import { ImportPanel } from "./ImportPanel";
 import { PromoPanel } from "./PromoPanel";
 import { ZonesPanel } from "./ZonesPanel";
 import { PromoPricesPanel } from "./PromoPricesPanel";
+import { PriceChangesPanel } from "./PriceChangesPanel";
 import { hasPerm, authHeader, staffFetch, useStaff } from "../auth";
 import { markDeviceRejected } from "../device";
 
@@ -63,6 +64,18 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
   const book = catalog.pricebooks.find((b) => b.id === bookId) ?? catalog.pricebooks[0]!;
 
   /** One call for every change: sends it, reports problems in plain words, asks the POS to reload. */
+  /** Seasonal dates: the first and last day of sale (Singapore days). Both empty = sold all year. */
+  const day = (ms: number) => new Date(ms + 8 * 3600_000).toISOString().slice(0, 10);
+  const sellLabel = (p: { sellFrom?: number; sellUntil?: number }) => `${p.sellFrom ? day(p.sellFrom) : "…"} to ${p.sellUntil ? day(p.sellUntil - 1) : "…"}`;
+  async function sellDates(p: { id: string; name: string; category: string; sellFrom?: number; sellUntil?: number }) {
+    const first = await askText({ title: `${p.name}: first day of sale`, message: "Year-month-day, e.g. 2026-09-01. Leave empty for no start.", label: "First day", initial: p.sellFrom ? day(p.sellFrom) : "", ok: "Next" });
+    const last = await askText({ title: `${p.name}: last day of sale`, message: "Year-month-day, e.g. 2026-09-30 (sold all that day). Leave empty for no end.", label: "Last day", initial: p.sellUntil ? day(p.sellUntil - 1) : "", ok: "Save" });
+    const ok = (d: string | null) => d === null || /^\d{4}-\d{2}-\d{2}$/.test(d);
+    if (!ok(first) || !ok(last)) return setMsg("Dates are written year-month-day, like 2026-09-01. Nothing was changed.");
+    const sellFrom = first ? Date.parse(`${first}T00:00:00+08:00`) : null;
+    const sellUntil = last ? Date.parse(`${last}T00:00:00+08:00`) + 86_400_000 : null;
+    void send("POST", "products", { id: p.id, name: p.name, category: p.category, sellFrom, sellUntil }, sellFrom || sellUntil ? `${p.name} is sold ${first ?? "…"} to ${last ?? "…"}.` : `${p.name} is sold all year.`);
+  }
   /** Clone: ask the new item's name and its main price; everything else is copied (the other price lists move by the same amount). */
   async function clone(p: { id: string; name: string }) {
     const name = await askText({ title: `Clone ${p.name}`, message: "A copy with all its options, modifiers, photo and prices, but not its barcode/SKU. Name it:", label: "New name", initial: `${p.name} (copy)`, ok: "Next" });
@@ -211,6 +224,7 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
               <button className="secondary sm" title="Variants, modifiers and combo parts for this item" onClick={() => setEditingOptions(p.id)}>
                 {isCombo(p.options) ? "Combo" : p.options?.length ? `Options (${p.options.length})` : "Options"}
               </button>
+              <button className={p.sellFrom || p.sellUntil ? "primary sm" : "secondary sm"} title="Seasonal: the first and last day this item is sold" onClick={() => void sellDates(p)}>{p.sellFrom || p.sellUntil ? `Sold ${sellLabel(p)}` : "Dates"}</button>
               <button className="secondary sm" title="A copy of this item with everything (options, modifiers, photo, prices in every price list), except its barcode/SKU. You give the new name and price." onClick={() => void clone(p)}>Clone</button>
               <button className={p.byWeight ? "primary sm" : "secondary sm"} aria-pressed={!!p.byWeight} title="Sold by weight: its prices are per kg and the till weighs each sale. Not sold online or at the kiosk." onClick={() => void send("POST", "products", { id: p.id, name: p.name, category: p.category, byWeight: !p.byWeight }, p.byWeight ? `${p.name} is sold by the piece again.` : `${p.name} is now sold by weight: its prices are per kg.`)}>
                 {p.byWeight ? "By weight (per kg)" : "By weight"}
@@ -414,6 +428,7 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
       <StockPanel catalog={catalog} outletId={outletId} />
       <ZonesPanel catalog={catalog} />
       <PromoPricesPanel catalog={catalog} />
+      <PriceChangesPanel catalog={catalog} />
       <PromoPanel />
       <p className="muted">Outlet: {outletId}. To price one outlet differently, create a pricebook and assign it to that outlet through the API for now.</p>
     </div>

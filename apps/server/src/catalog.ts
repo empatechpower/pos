@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { validateCatalog, withComboAvailability, type BuilderSpec, type Catalog, type Channel, type ChannelKind, type OptionGroup, type PricebookAssignment, type PriceOverride, type PriceZone, type Product, type ProductStock } from "@pos/core";
+import { validateCatalog, withComboAvailability, type BuilderSpec, type Catalog, type Channel, type ChannelKind, type OptionGroup, type PricebookAssignment, type PriceChange, type PriceOverride, type PriceZone, type Product, type ProductStock } from "@pos/core";
 import { MAX_IMAGE_BYTES, sniffImage } from "./brand.js";
 import type pg from "pg";
 import type { Db } from "./db/pool.js";
@@ -87,9 +87,9 @@ export class PgCatalogStore implements CatalogStore {
 
   private async read(q: Pick<pg.Pool, "query">): Promise<Catalog> {
     const m = this.merchantId;
-    const [meta, products, books, prices, channels, assigns, offs, catNames, zoneRows, zoneOutlets, zoneBooks, overrideRows] = await Promise.all([
+    const [meta, products, books, prices, channels, assigns, offs, catNames, zoneRows, zoneOutlets, zoneBooks, overrideRows, changeRows] = await Promise.all([
       q.query("SELECT version, default_pricebook_id FROM catalog_meta WHERE merchant_id=$1", [m]),
-      q.query("SELECT barcode,id,name,category,sold_out,points_exempt,description,alt_name,options,image_version,bcrs,names,builder,tax_inclusive,tax_group,stock,by_weight FROM products WHERE merchant_id=$1 ORDER BY sort", [m]),
+      q.query("SELECT barcode,id,name,category,sold_out,points_exempt,description,alt_name,options,image_version,bcrs,names,builder,tax_inclusive,tax_group,stock,by_weight,extract(epoch from sell_from)*1000 AS sell_from_ms,extract(epoch from sell_until)*1000 AS sell_until_ms FROM products WHERE merchant_id=$1 ORDER BY sort", [m]),
       q.query("SELECT id,name,missing FROM pricebooks WHERE merchant_id=$1 ORDER BY name", [m]),
       q.query("SELECT pricebook_id, product_id, price_cents, member_price_cents FROM pricebook_prices WHERE merchant_id=$1", [m]),
       q.query("SELECT id,name,kind,service_charge,active,commission_rate_pct FROM channels WHERE merchant_id=$1 ORDER BY sort", [m]),
@@ -100,6 +100,7 @@ export class PgCatalogStore implements CatalogStore {
       q.query("SELECT outlet_id, zone_id FROM price_zone_outlets WHERE merchant_id=$1 ORDER BY outlet_id", [m]),
       q.query("SELECT zone_id, channel_id, pricebook_id FROM price_zone_books WHERE merchant_id=$1", [m]),
       q.query("SELECT id, title, product_id, pricebook_id, price_cents, starts_at, ends_at FROM price_overrides WHERE merchant_id=$1 ORDER BY starts_at, id", [m]),
+      q.query("SELECT id, product_id, pricebook_id, price_cents, extract(epoch from effective_at)*1000 AS from_ms FROM price_changes WHERE merchant_id=$1 ORDER BY effective_at, id", [m]),
     ]);
     const liveCategories = new Set(products.rows.map((p) => p.category as string));
     const categoryNames: Record<string, Record<string, string>> = {};
@@ -136,6 +137,8 @@ export class PgCatalogStore implements CatalogStore {
           ...(p.tax_group ? { taxGroup: p.tax_group as string } : {}),
           ...(p.stock ? { stock: p.stock as ProductStock } : {}),
           ...(p.by_weight ? { byWeight: true } : {}),
+          ...(p.sell_from_ms !== null && p.sell_from_ms !== undefined ? { sellFrom: Number(p.sell_from_ms) } : {}),
+          ...(p.sell_until_ms !== null && p.sell_until_ms !== undefined ? { sellUntil: Number(p.sell_until_ms) } : {}),
         }),
       ),
       pricebooks: books.rows.map((b) => ({ id: b.id, name: b.name, missing: b.missing, prices: pb.get(b.id)!, ...(offBy.get(b.id)?.length ? { off: offBy.get(b.id)! } : {}), ...(memberBy.get(b.id) ? { memberPrices: memberBy.get(b.id)! } : {}) })),
@@ -151,6 +154,7 @@ export class PgCatalogStore implements CatalogStore {
             })),
           }
         : {}),
+      ...(changeRows.rows.length ? { priceChanges: changeRows.rows.map((r): PriceChange => ({ id: r.id, productId: r.product_id, pricebookId: r.pricebook_id, priceCents: Number(r.price_cents), from: Number(r.from_ms) })) } : {}),
       ...(overrideRows.rows.length
         ? { overrides: overrideRows.rows.map((o): PriceOverride => ({ id: o.id, title: o.title, productId: o.product_id, ...(o.pricebook_id ? { pricebookId: o.pricebook_id as string } : {}), priceCents: Number(o.price_cents), startsAt: new Date(o.starts_at).getTime(), endsAt: new Date(o.ends_at).getTime() })) }
         : {}),
@@ -452,7 +456,7 @@ export class PgCatalogStore implements CatalogStore {
    * sent are left as they are, so a quick "mark sold out" can never wipe a description or its options.
    * To clear one, send an empty string (text) or an empty list (options).
    */
-  upsertProduct(p: { id?: string; name: string; category: string; soldOut?: boolean; pointsExempt?: boolean; bcrs?: boolean; priceCents?: number; description?: string; altName?: string; names?: Record<string, string>; builder?: BuilderSpec | null; taxInclusive?: boolean | null; taxGroup?: string | null; stock?: ProductStock | null; options?: OptionGroup[]; byWeight?: boolean }) {
+  upsertProduct(p: { id?: string; name: string; category: string; soldOut?: boolean; pointsExempt?: boolean; bcrs?: boolean; priceCents?: number; description?: string; altName?: string; names?: Record<string, string>; builder?: BuilderSpec | null; taxInclusive?: boolean | null; taxGroup?: string | null; stock?: ProductStock | null; options?: OptionGroup[]; byWeight?: boolean; sellFrom?: number | null; sellUntil?: number | null }) {
     return this.change(async (c) => {
       const m = this.merchantId;
       const id = p.id ?? shortId("item");
@@ -494,6 +498,13 @@ export class PgCatalogStore implements CatalogStore {
       );
       // Sold by weight: sent = set, not sent = left as it is.
       if (p.byWeight !== undefined) await c.query("UPDATE products SET by_weight=$3 WHERE merchant_id=$1 AND id=$2", [m, id, !!p.byWeight]);
+      // Seasonal dates: sent = set (null clears), not sent = left as they are. The end must come after the start.
+      if (p.sellFrom !== undefined) await c.query("UPDATE products SET sell_from=$3 WHERE merchant_id=$1 AND id=$2", [m, id, p.sellFrom === null ? null : new Date(p.sellFrom)]);
+      if (p.sellUntil !== undefined) await c.query("UPDATE products SET sell_until=$3 WHERE merchant_id=$1 AND id=$2", [m, id, p.sellUntil === null ? null : new Date(p.sellUntil)]);
+      if (p.sellFrom !== undefined || p.sellUntil !== undefined) {
+        const d = (await c.query("SELECT sell_from < sell_until AS ok, sell_from IS NULL OR sell_until IS NULL AS open FROM products WHERE merchant_id=$1 AND id=$2", [m, id])).rows[0];
+        if (d && !d.open && !d.ok) throw new ChangeError("the item's last day of sale must come after its first");
+      }
       if (p.priceCents !== undefined) {
         const def = (await c.query("SELECT default_pricebook_id FROM catalog_meta WHERE merchant_id=$1", [m])).rows[0].default_pricebook_id as string;
         await c.query(
@@ -550,6 +561,50 @@ export class PgCatalogStore implements CatalogStore {
     });
   }
 
+  /** A price change for one item in one price list, from a later moment (core PriceChange). Replaces one already set for the same moment. */
+  schedulePriceChange(x: { productId: string; pricebookId: string; priceCents: number; from: number; by?: string }) {
+    return this.change(async (c) => {
+      const m = this.merchantId;
+      if (!(await c.query("SELECT 1 FROM products WHERE merchant_id=$1 AND id=$2", [m, x.productId])).rowCount) throw new ChangeError("product not found");
+      if (!(await c.query("SELECT 1 FROM pricebooks WHERE merchant_id=$1 AND id=$2", [m, x.pricebookId])).rowCount) throw new ChangeError("pricebook not found");
+      if (!Number.isSafeInteger(x.priceCents) || x.priceCents < 0 || x.priceCents > 10_000_000) throw new ChangeError("invalid price");
+      if (!Number.isFinite(x.from) || x.from <= Date.now()) throw new ChangeError("the date must be in the future (for a change now, edit the price)");
+      await c.query("DELETE FROM price_changes WHERE merchant_id=$1 AND product_id=$2 AND pricebook_id=$3 AND effective_at=$4", [m, x.productId, x.pricebookId, new Date(x.from)]);
+      const id = shortId("pc");
+      await c.query("INSERT INTO price_changes (merchant_id,id,product_id,pricebook_id,price_cents,effective_at,created_by) VALUES ($1,$2,$3,$4,$5,$6,$7)", [m, id, x.productId, x.pricebookId, x.priceCents, new Date(x.from), x.by ?? null]);
+      return { id };
+    });
+  }
+  cancelPriceChange(id: string) {
+    return this.change(async (c) => {
+      if (!(await c.query("DELETE FROM price_changes WHERE merchant_id=$1 AND id=$2", [this.merchantId, id])).rowCount) throw new ChangeError("price change not found");
+      return { id };
+    });
+  }
+  /**
+   * Price changes whose moment has passed are written into their price lists and dropped (devices already priced by them, also offline;
+   * this makes the price lists themselves show the new price). Nothing due = nothing changes (no new menu version).
+   */
+  async applyDuePriceChanges(now = Date.now()): Promise<number> {
+    const due = (await this.db.query("SELECT 1 FROM price_changes WHERE merchant_id=$1 AND effective_at <= $2 LIMIT 1", [this.merchantId, new Date(now)])).rowCount;
+    if (!due) return 0;
+    const r = await this.change(async (c) => {
+      const m = this.merchantId;
+      // Oldest first, so the latest one that has started is what stays.
+      const rows = (await c.query("DELETE FROM price_changes WHERE merchant_id=$1 AND effective_at <= $2 RETURNING product_id, pricebook_id, price_cents, effective_at", [m, new Date(now)])).rows.sort((a, b) => +a.effective_at - +b.effective_at);
+      for (const x of rows) {
+        await c.query(
+          `INSERT INTO pricebook_prices (merchant_id,pricebook_id,product_id,price_cents) VALUES ($1,$2,$3,$4)
+           ON CONFLICT (merchant_id,pricebook_id,product_id) DO UPDATE SET price_cents=EXCLUDED.price_cents,
+             member_price_cents = CASE WHEN pricebook_prices.member_price_cents > EXCLUDED.price_cents THEN NULL ELSE pricebook_prices.member_price_cents END`,
+          [m, x.pricebook_id, x.product_id, x.price_cents],
+        );
+      }
+      return { applied: rows.length };
+    });
+    return r.ok ? Number(r.detail.applied ?? 0) : 0;
+  }
+
   /**
    * A copy of an item under a new name and price (Prices > Clone): everything comes with it (options and modifiers, category,
    * description, photo, tax, deposit, sold by weight, recipe stock, cost, each outlet's switches and time windows, and its price in every
@@ -567,9 +622,9 @@ export class PgCatalogStore implements CatalogStore {
       // Stock: a recipe's ingredients come with it; an item counted as itself (its own stock item) starts uncounted.
       const stock = src.stock && (src.stock as ProductStock).basis !== "finished" ? src.stock : null;
       await c.query(
-        `INSERT INTO products (merchant_id,id,name,category,sold_out,points_exempt,sort,description,options,image_version,bcrs,builder,tax_inclusive,tax_group,stock,by_weight)
-         VALUES ($1,$2,$3,$4,false,$5,$6,$7,$8::jsonb,$9,$10,$11::jsonb,$12,$13,$14::jsonb,$15)`,
-        [m, id, name, src.category, src.points_exempt, src.sort, src.description, options ? JSON.stringify(options) : null, src.image_version, src.bcrs, src.builder ? JSON.stringify(src.builder) : null, src.tax_inclusive, src.tax_group, stock ? JSON.stringify(stock) : null, src.by_weight],
+        `INSERT INTO products (merchant_id,id,name,category,sold_out,points_exempt,sort,description,options,image_version,bcrs,builder,tax_inclusive,tax_group,stock,by_weight,sell_from,sell_until)
+         VALUES ($1,$2,$3,$4,false,$5,$6,$7,$8::jsonb,$9,$10,$11::jsonb,$12,$13,$14::jsonb,$15,$16,$17)`,
+        [m, id, name, src.category, src.points_exempt, src.sort, src.description, options ? JSON.stringify(options) : null, src.image_version, src.bcrs, src.builder ? JSON.stringify(src.builder) : null, src.tax_inclusive, src.tax_group, stock ? JSON.stringify(stock) : null, src.by_weight, src.sell_from, src.sell_until],
       );
       if (src.image_version) await c.query("INSERT INTO product_images (merchant_id,product_id,bytes,type,version) SELECT merchant_id,$3,bytes,type,version FROM product_images WHERE merchant_id=$1 AND product_id=$2", [m, fromId, id]);
       const prices = (await c.query("SELECT pricebook_id, price_cents, member_price_cents FROM pricebook_prices WHERE merchant_id=$1 AND product_id=$2", [m, fromId])).rows;

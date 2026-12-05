@@ -68,3 +68,39 @@ describe("cloning an item", () => {
   });
 });
 
+describe("effective dates", () => {
+  it("a price change from a later date: kept until then, written into the price list once its moment has passed, and can be cancelled", async () => {
+    const c = await cat.load();
+    const item = c.products[3]!;
+    const before = c.pricebooks.find((b) => b.id === "standard")!.prices[item.id];
+    expect(await cat.schedulePriceChange({ productId: item.id, pricebookId: "standard", priceCents: 999, from: Date.now() - 1000 })).toMatchObject({ ok: false }); // not in the past
+    const r = await cat.schedulePriceChange({ productId: item.id, pricebookId: "standard", priceCents: 999, from: Date.now() + 3_600_000 });
+    expect(r.ok).toBe(true);
+    let now = await cat.load();
+    expect(now.priceChanges).toEqual([expect.objectContaining({ productId: item.id, pricebookId: "standard", priceCents: 999 })]);
+    expect(now.pricebooks.find((b) => b.id === "standard")!.prices[item.id]).toBe(before); // not yet
+    expect(await cat.applyDuePriceChanges()).toBe(0);
+    // An hour later.
+    expect(await cat.applyDuePriceChanges(Date.now() + 3_600_001)).toBe(1);
+    now = await cat.load();
+    expect(now.pricebooks.find((b) => b.id === "standard")!.prices[item.id]).toBe(999);
+    expect(now.priceChanges).toBeUndefined();
+    // Cancelled before its date: nothing changes.
+    const again = await cat.schedulePriceChange({ productId: item.id, pricebookId: "standard", priceCents: 5, from: Date.now() + 3_600_000 });
+    expect(await cat.cancelPriceChange((again as { detail: { id: string } }).detail.id)).toMatchObject({ ok: true });
+    expect(await cat.applyDuePriceChanges(Date.now() + 7_200_000)).toBe(0);
+    expect((await cat.load()).pricebooks.find((b) => b.id === "standard")!.prices[item.id]).toBe(999);
+  });
+
+  it("a seasonal item keeps its dates; an end before the start is refused; clearing them sells it all year", async () => {
+    const item = (await cat.load()).products[4]!;
+    const from = Date.parse("2026-09-01T00:00:00+08:00"), until = Date.parse("2026-10-01T00:00:00+08:00");
+    expect(await cat.upsertProduct({ id: item.id, name: item.name, category: item.category, sellFrom: from, sellUntil: until })).toMatchObject({ ok: true });
+    expect((await cat.load()).products.find((p) => p.id === item.id)).toMatchObject({ sellFrom: from, sellUntil: until });
+    expect(await cat.upsertProduct({ id: item.id, name: item.name, category: item.category, sellUntil: from - 1 })).toMatchObject({ ok: false });
+    expect(await cat.upsertProduct({ id: item.id, name: item.name, category: item.category, sellFrom: null, sellUntil: null })).toMatchObject({ ok: true });
+    const p = (await cat.load()).products.find((x) => x.id === item.id)!;
+    expect([p.sellFrom, p.sellUntil]).toEqual([undefined, undefined]);
+  });
+});
+

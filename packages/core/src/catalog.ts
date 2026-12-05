@@ -57,6 +57,9 @@ export interface Product {
    * till). Not sold online or at the kiosk, where nothing can be weighed. See weight.ts.
    */
   byWeight?: boolean;
+  /** Sold only from / until these moments (ms; until excluded): a seasonal item. Outside them it is not sold anywhere. */
+  sellFrom?: number;
+  sellUntil?: number;
 }
 
 export interface Pricebook {
@@ -130,9 +133,18 @@ export interface Catalog {
   zones?: PriceZone[];
   /** Promotional prices that run for a stretch of time. Absent = none. */
   overrides?: PriceOverride[];
+  /** Price changes that take effect at a later moment (see PriceChange). */
+  priceChanges?: PriceChange[];
   /** The merchant's own name for a category in each language: category -> (language code -> name). Never machine-translated; a language with no entry shows the category as entered. */
   categoryNames?: Record<string, Record<string, string>>;
 }
+
+/**
+ * A price that changes for good from a moment on (a new price list price from 1 January), unlike a promotion, which ends. Until that moment
+ * the price list's price applies; from it, this one, on every device, also offline. The server writes it into the price list once its
+ * moment has passed and then drops it (catalog.ts, applyDuePriceChanges).
+ */
+export interface PriceChange { id: string; productId: string; pricebookId: string; priceCents: Cents; from: number }
 
 export interface PriceContext {
   outletId: string;
@@ -181,17 +193,24 @@ export interface ResolvedPrice {
 }
 
 /** The price of one product here, or null when it is not sold in this context. */
-export function resolvePrice(catalog: Catalog, productId: string, ctx: PriceContext): ResolvedPrice | null {
+export function resolvePrice(catalog: Catalog, productId: string, ctx: PriceContext, product?: Product): ResolvedPrice | null {
   const book = pricebookChain(catalog, ctx)[0];
   if (!book || !Object.prototype.hasOwnProperty.call(book.prices, productId)) return null;
   if (book.off?.includes(productId)) return null;
   const at = ctx.at ?? Date.now();
+  // A seasonal item outside its dates is not sold.
+  const p = product ?? catalog.products.find((x) => x.id === productId);
+  if (p && ((p.sellFrom !== undefined && at < p.sellFrom) || (p.sellUntil !== undefined && at >= p.sellUntil))) return null;
+  // The price list's price, or the latest price change for it that has taken effect.
+  let base = book.prices[productId]!;
+  let since = -Infinity;
+  for (const c of catalog.priceChanges ?? []) if (c.productId === productId && c.pricebookId === book.id && c.from <= at && c.from > since) { base = c.priceCents; since = c.from; }
   let promo: PriceOverride | undefined;
   for (const o of catalog.overrides ?? []) {
     if (o.productId !== productId || (o.pricebookId && o.pricebookId !== book.id) || at < o.startsAt || at >= o.endsAt) continue;
     if (!promo || o.startsAt > promo.startsAt) promo = o;
   }
-  const open = promo ? promo.priceCents : book.prices[productId]!;
+  const open = promo ? promo.priceCents : base;
   const mp = book.memberPrices?.[productId];
   const forMember = mp !== undefined && mp < open;
   return { priceCents: forMember && ctx.member ? mp : open, pricebookId: book.id, ...(promo ? { overrideId: promo.id } : {}), ...(forMember ? { memberPriceCents: mp } : {}), ...(forMember && ctx.member ? { listPriceCents: open } : {}) };
@@ -225,7 +244,7 @@ export interface MenuEntry extends Product {
 export function menuFor(catalog: Catalog, ctx: PriceContext): MenuEntry[] {
   const out: MenuEntry[] = [];
   for (const p of catalog.products) {
-    const r = resolvePrice(catalog, p.id, ctx);
+    const r = resolvePrice(catalog, p.id, ctx, p);
     if (r) out.push({ ...p, ...r });
   }
   return out;

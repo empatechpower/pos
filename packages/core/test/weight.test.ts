@@ -30,7 +30,7 @@ describe("sold by weight", () => {
   it("is never sold online or at the kiosk: there is nothing to weigh it on", () => {
     const catalog = { version: 1, defaultPricebookId: "std", products: [{ id: "banana", name: "Bananas", category: "Fruit", byWeight: true }, { id: "kopi", name: "Kopi", category: "Drinks" }], pricebooks: [{ id: "std", name: "Standard", missing: "show", prices: { banana: 320, kopi: 230 } }], channels: [{ id: "take-away", name: "Take away", kind: "takeaway", serviceCharge: false, active: true }], assignments: [] } as unknown as Catalog;
     const config = PRESETS.fastServe("bp", "Shop", "EV");
-    expect(quoteOrder(catalog, config, { channelId: "take-away" }, [{ productId: "banana", qty: 1 }], null, null)).toMatchObject({ ok: false, error: "unavailable", productId: "banana" });
-    expect(quoteOrder(catalog, config, { channelId: "take-away" }, [{ productId: "kopi", qty: 1 }], null, null).ok).toBe(true);
+    expect(quoteOrder(catalog, config, { outletId: "EV", channelId: "take-away" }, [{ productId: "banana", qty: 1 }], null, null)).toMatchObject({ ok: false, error: "unavailable", productId: "banana" });
+    expect(quoteOrder(catalog, config, { outletId: "EV", channelId: "take-away" }, [{ productId: "kopi", qty: 1 }], null, null).ok).toBe(true);
   });
 });

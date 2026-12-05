@@ -1418,6 +1418,27 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       return changed(req, reply, "override", () => cat.saveOverride({ id: b.id, title: b.title!, productId: b.productId!, ...(b.pricebookId ? { pricebookId: b.pricebookId } : {}), priceCents: b.priceCents!, startsAt, endsAt }));
     });
 
+    /** A price change from a later moment (it then stays): one item, one price list. Devices use it from that moment, also offline. */
+    app.put<{ Body: { productId?: string; pricebookId?: string; priceCents?: number; from?: number | string } }>("/api/catalog/price-changes", manage, async (req, reply) => {
+      const b = req.body ?? {};
+      const from = typeof b.from === "string" ? Date.parse(b.from) : Number(b.from);
+      const r = await catalogAdmin.schedulePriceChange({ productId: String(b.productId ?? ""), pricebookId: String(b.pricebookId ?? ""), priceCents: Number(b.priceCents), from, by: req.staff!.id });
+      if (!r.ok) return reply.code(400).send({ error: "not_saved", problems: r.problems });
+      await audit(db, merchantId, req.staff!.id, "catalog.price_change", { productId: b.productId, pricebookId: b.pricebookId, priceCents: b.priceCents, from: new Date(from).toISOString() });
+      return { ok: true, id: r.detail.id, version: r.version };
+    });
+    app.delete<{ Params: { id: string } }>("/api/catalog/price-changes/:id", manage, async (req, reply) => {
+      const r = await catalogAdmin.cancelPriceChange(req.params.id);
+      if (!r.ok) return reply.code(404).send({ error: "not_found" });
+      await audit(db, merchantId, req.staff!.id, "catalog.price_change_cancelled", { id: req.params.id });
+      return { ok: true, version: r.version };
+    });
+    // Price changes whose moment has come are written into the price lists (devices already use them from that moment).
+    if (process.env.NODE_ENV !== "test") {
+      const applyDue = setInterval(() => { void catalogAdmin.applyDuePriceChanges().catch(() => undefined); }, 60_000);
+      applyDue.unref();
+      app.addHook("onClose", async () => clearInterval(applyDue));
+    }
     app.delete<{ Params: { id: string } }>("/api/catalog/overrides/:id", manage, async (req, reply) => {
       if ((await visibleOutletIds(db, merchantId, req.staff!)) !== null) return reply.code(403).send({ error: "brand_only" });
       return changed(req, reply, "override.delete", () => cat.deleteOverride(req.params.id));
@@ -1447,7 +1468,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       await audit(db, merchantId, req.staff!.id, "catalog.clone", { from: req.params.id, to: r.detail.id, name, priceCents: price });
       return { ok: true, id: r.detail.id, version: r.version };
     });
-    app.post<{ Body: { id?: string; name?: string; category?: string; soldOut?: boolean; pointsExempt?: boolean; bcrs?: boolean; priceCents?: number; description?: string; altName?: string; names?: Record<string, string>; builder?: BuilderSpec | null; taxInclusive?: boolean | null; taxGroup?: string | null; stock?: ProductStock | null; options?: OptionGroup[]; byWeight?: boolean } }>(
+    app.post<{ Body: { id?: string; name?: string; category?: string; soldOut?: boolean; pointsExempt?: boolean; bcrs?: boolean; priceCents?: number; description?: string; altName?: string; names?: Record<string, string>; builder?: BuilderSpec | null; taxInclusive?: boolean | null; taxGroup?: string | null; stock?: ProductStock | null; options?: OptionGroup[]; byWeight?: boolean; sellFrom?: number | null; sellUntil?: number | null } }>(
       "/api/catalog/products",
       manage,
       async (req, reply) => {
@@ -1464,7 +1485,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
         if (b.taxGroup !== undefined && b.taxGroup !== null && (typeof b.taxGroup !== "string" || b.taxGroup.length > 40)) return bad(reply, "taxGroup must be a short name or null");
         if (b.builder !== undefined && b.builder !== null && (typeof b.builder !== "object" || Array.isArray(b.builder))) return bad(reply, "builder must be an object with groups or variants, or null to remove it");
         return changed(req, reply, "product", () =>
-          cat.upsertProduct({ id: b.id, name: b.name!.trim(), category: b.category!.trim(), soldOut: b.soldOut, pointsExempt: b.pointsExempt, bcrs: b.bcrs, priceCents: b.priceCents, description: b.description, altName: b.altName, names: b.names, builder: b.builder, taxInclusive: b.taxInclusive, taxGroup: b.taxGroup, stock: b.stock, options: b.options, ...(typeof b.byWeight === "boolean" ? { byWeight: b.byWeight } : {}) }),
+          cat.upsertProduct({ id: b.id, name: b.name!.trim(), category: b.category!.trim(), soldOut: b.soldOut, pointsExempt: b.pointsExempt, bcrs: b.bcrs, priceCents: b.priceCents, description: b.description, altName: b.altName, names: b.names, builder: b.builder, taxInclusive: b.taxInclusive, taxGroup: b.taxGroup, stock: b.stock, options: b.options, ...(typeof b.byWeight === "boolean" ? { byWeight: b.byWeight } : {}), ...(b.sellFrom === null || Number.isFinite(b.sellFrom) ? { sellFrom: b.sellFrom } : {}), ...(b.sellUntil === null || Number.isFinite(b.sellUntil) ? { sellUntil: b.sellUntil } : {}) }),
         );
       },
     );
