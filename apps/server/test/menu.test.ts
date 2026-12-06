@@ -310,6 +310,30 @@ describe("container deposit (BCRS) on a new item", () => {
   });
 });
 
+describe("containers per item for the deposit (a 6-pack)", () => {
+  const find = async (name: string) => (await catalog()).products.find((p) => p.name === name);
+
+  it("is saved, read back, kept through other edits, and copied by Clone", async () => {
+    expect((await staffPost("/api/catalog/products", { name: "Test Red Bull 6-pack", category: "Beverages", priceCents: 1200, bcrs: true, bcrsUnits: 6 })).status).toBe(200);
+    const p = (await find("Test Red Bull 6-pack"))!;
+    expect(p).toMatchObject({ bcrs: true, bcrsUnits: 6 });
+    // an edit that does not send it leaves it as it is
+    expect((await staffPost("/api/catalog/products", { id: p.id, name: "Test Red Bull 6-pack", category: "Beverages", soldOut: false })).status).toBe(200);
+    expect((await find("Test Red Bull 6-pack"))?.bcrsUnits).toBe(6);
+    const c = await staffPost(`/api/catalog/products/${p.id}/clone`, { name: "Test Red Bull 6-pack Zero", priceCents: 1200 });
+    expect(c.status).toBe(200);
+    expect((await find("Test Red Bull 6-pack Zero"))?.bcrsUnits).toBe(6);
+    // back to single: no count is shown
+    expect((await staffPost("/api/catalog/products", { id: p.id, name: "Test Red Bull 6-pack", category: "Beverages", bcrsUnits: 1 })).status).toBe(200);
+    expect((await find("Test Red Bull 6-pack"))?.bcrsUnits).toBeUndefined();
+  });
+
+  it("refuses a count that is not a whole number from 1 to 99", async () => {
+    const id = (await find("Test Red Bull 6-pack"))!.id;
+    for (const bad of [0, 100, 2.5, "6"]) expect((await staffPost("/api/catalog/products", { id, name: "Test Red Bull 6-pack", category: "Beverages", bcrsUnits: bad })).status).toBe(400);
+  });
+});
+
 describe("category names in other languages (the merchant's own words)", () => {
   const cats = async () => (await catalog()).categoryNames ?? {};
   const rename = (from: string, to: string, names?: unknown) => staffPost("/api/catalog/categories/rename", { from, to, ...(names !== undefined ? { names } : {}) });

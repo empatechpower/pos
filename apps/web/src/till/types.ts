@@ -7,6 +7,8 @@ export interface BagLine {
   weight?: { grams: number; manual?: boolean };
   item: MenuEntry;
   qty: number;
+  /** A free product a promotion added at 0 (already on the order): the promotion's id. */
+  promoGift?: string;
   selection: ChosenOptionInput[];
   options: ChosenOption[];
   /**

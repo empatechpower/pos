@@ -3,6 +3,7 @@ import type { BusinessConfig } from "../config.js";
 import type { OrderLine, OrderState } from "../events.js";
 import { confirmedPaid, orderTotals } from "../events.js";
 import { formatMoney } from "../money.js";
+import { depositContainers } from "../pricing.js";
 import { customTenderName, recordedTender } from "../tenders.js";
 import { optionLines } from "../options.js";
 import { buildTicketLines } from "../builder.js";
@@ -67,12 +68,14 @@ export function receipt(order: OrderState, config: BusinessConfig, ctx: PrintCon
   if (config.paymentTiming === "prepay" && order.queueNumber && opts.showQueue !== false) b.push({ t: "text", text: `Collection #${order.queueNumber}`, align: "center", bold: true });
   b.push({ t: "rule" }, { t: "cols", left: order.queueNumber && opts.showQueue !== false ? `Order ${order.queueNumber}` : "Order", right: where(order) }, { t: "rule" });
   let depositUnits = 0;
+  const rp = repriced(order);
   for (const l of liveLines(order)) {
     // Two lines an item, as on the reference receipt (decision Q44): its SKU and NAME, then what it is (its variant, else its category),
     // the quantity and the amount.
     b.push({ t: "text", text: `${l.sku ? `${l.sku} ` : ""}${l.name.toUpperCase()}` });
     const what = (l.options ?? []).filter((o) => o.variant).map((o) => o.name).join(" ") || ctx.categoryOf?.[l.productId] || "";
-    b.push({ t: "cols", left: `  ${what}`.trimEnd() || " ", right: `${String(l.qty).padStart(3)}  ${money(l.unitCents * l.qty).padStart(9)}` });
+    b.push({ t: "cols", left: `  ${what}`.trimEnd() || " ", right: `${String(l.qty).padStart(3)}  ${money(l.unitCents * l.qty - (rp.byLine.get(l.lineId) ?? 0)).padStart(9)}` });
+    if (rp.byLine.get(l.lineId)) b.push({ t: "text", text: `  Promotion price (usual ${money(l.unitCents)} each)` });
     if (l.weight) b.push({ t: "text", text: `  ${weightText(l.weight)}` });
     if (opts.printModifiers) {
       // Options sit under the item, marked with a dash (leading spaces would be collapsed when wrapping). Free ones print by name, never as S$0.00.
@@ -82,15 +85,17 @@ export function receipt(order: OrderState, config: BusinessConfig, ctx: PrintCon
     } else if (l.build) {
       for (const o of optionLines(l.options).filter((x) => x.startsWith("Note: "))) b.push({ t: "text", text: `- ${o}` });
     } else for (const o of optionLines(l.options).filter((x) => x.startsWith("Note: "))) b.push({ t: "text", text: `- ${o}` });
-    if (l.bcrs) { depositUnits += l.qty; b.push({ t: "cols", left: `  BCRS Deposit Charge x${l.qty}`, right: `${money(l.qty * config.pricing.bcrsDepositCents)} Z` }); }
+    if (l.bcrs) { const n = depositContainers(l); depositUnits += n; b.push({ t: "cols", left: `  BCRS Deposit Charge x${n}`, right: `${money(n * config.pricing.bcrsDepositCents)} Z` }); }
   }
   if (order.note) b.push({ t: "text", text: `Note: ${order.note}` });
   // The subtotal is printed only when something is added to or taken off it; otherwise it would just repeat the total.
-  const adjusted = !!(t.couponDiscount || t.discountCents || t.pointsDiscount || t.service || t.fee || t.gst || t.taxRemoved || t.rounding);
+  const adjusted = !!(t.promoDiscount - rp.total || t.voucherDiscount || t.couponDiscount || t.discountCents || t.pointsDiscount || t.service || t.fee || t.gst || t.taxRemoved || t.rounding);
   b.push({ t: "rule" });
-  if (adjusted) b.push({ t: "cols", left: "Subtotal", right: money(t.subtotal) });
+  if (adjusted) b.push({ t: "cols", left: "Subtotal", right: money(t.subtotal - rp.total) });
   // Money taken off reads as a trailing minus, as on the 7-Eleven receipt.
+  for (const p of order.promos ?? []) { const c = p.kind === "reprice" ? 0 : Math.min(p.savingCents, t.promoDiscount); if (c > 0) b.push({ t: "cols", left: p.name.slice(0, 28), right: `${money(p.savingCents)}-` }); }
   if (t.couponDiscount) b.push({ t: "cols", left: "Coupon", right: `${money(t.couponDiscount)}-` });
+  if (t.voucherDiscount) b.push({ t: "cols", left: `Voucher${(order.vouchersRedeemed?.length ?? 0) > 1 ? `s x${order.vouchersRedeemed!.length}` : ""}`, right: `${money(t.voucherDiscount)}-` });
   if (t.discountCents) b.push({ t: "cols", left: "Discount", right: `${money(t.discountCents)}-` });
   if (t.pointsDiscount) b.push({ t: "cols", left: "Points", right: `${money(t.pointsDiscount)}-` });
   if (t.service) b.push({ t: "cols", left: `Service charge (${Math.round(config.pricing.serviceRate * 100)}%)`, right: money(t.service) });
@@ -121,6 +126,11 @@ export function receipt(order: OrderState, config: BusinessConfig, ctx: PrintCon
   const owing = order.voided ? 0 : t.total - confirmedPaid(order);
   if (owing > 0) b.push({ t: "cols", left: "Balance due", right: money(owing), bold: true });
   if (t.bcrs) b.push({ t: "rule" }, { t: "cols", left: `Total BCRS Deposit x${depositUnits}`, right: `${money(t.bcrs)} Z` });
+  // A bounce-back voucher this order earned: its code and the dates it can be used (never today).
+  for (const v of order.vouchersIssued ?? []) {
+    const day = (ms: number) => new Date(ms).toLocaleDateString("en-SG", { timeZone: ctx.timeZone ?? "Asia/Singapore", day: "numeric", month: "short", year: "numeric" });
+    b.push({ t: "rule" }, { t: "text", text: `VOUCHER ${money(v.amountCents)}`, align: "center", bold: true, size: 2 }, { t: "text", text: `Code ${v.code}`, align: "center", bold: true }, { t: "text", text: `Valid ${day(v.validFrom)} to ${day(v.validTo - 1)}`, align: "center" }, { t: "text", text: "Not valid today. One use only.", align: "center" }, { t: "barcode", data: v.code }, { t: "rule" });
+  }
   if (ctx.memberLast4) b.push({ t: "text", text: `Member ID: ***${ctx.memberLast4}` });
   if (order.queueNumber && opts.showQueue !== false) b.push({ t: "text", text: order.queueNumber, align: "center", bold: true, size: 3 });
   for (const f of ctx.footer ?? ["Thank you"]) b.push({ t: "text", text: f, align: "center" });
@@ -154,9 +164,10 @@ export function guestCheck(order: OrderState, config: BusinessConfig, ctx: Print
   if (check) b.push({ t: "cols", left: `Check ${String(check.no).padStart(2, "0")} of ${String(order.split!.checks.length).padStart(2, "0")}`, right: check.seat ? `Seat ${check.seat}` : "" });
   b.push({ t: "rule" });
   const byId = new Map(liveLines(order).map((l) => [l.lineId, l]));
+  const rp2 = repriced(order);
   if (check?.shares) for (const sh of check.shares) { const l = byId.get(sh.lineId); if (l) b.push({ t: "cols", left: `${sh.qty} x ${l.name.toUpperCase()}`, right: money(l.unitCents * sh.qty) }); }
   else if (check) b.push({ t: "text", text: order.split!.method === "even" ? "An equal share of the bill" : "An amount of the bill" });
-  else for (const l of liveLines(order)) b.push({ t: "cols", left: `${l.qty} x ${l.name.toUpperCase()}`, right: money(l.unitCents * l.qty) });
+  else for (const l of liveLines(order)) b.push({ t: "cols", left: `${l.qty} x ${l.name.toUpperCase()}`, right: money(l.unitCents * l.qty - (rp2.byLine.get(l.lineId) ?? 0)) });
   if (!check && order.note) b.push({ t: "text", text: `Note: ${order.note}` });
   b.push({ t: "rule" });
   if (check) {
@@ -165,7 +176,8 @@ export function guestCheck(order: OrderState, config: BusinessConfig, ctx: Print
     if (paid) b.push({ t: "cols", left: "Paid", right: money(paid) });
     b.push({ t: "cols", left: "Balance due", right: money(Math.max(0, check.totalCents - paid)), bold: true });
   } else {
-    b.push({ t: "cols", left: "Subtotal", right: money(t.subtotal) });
+    b.push({ t: "cols", left: "Subtotal", right: money(t.subtotal - rp2.total) });
+    for (const p of order.promos ?? []) { const c = p.kind === "reprice" ? 0 : Math.min(p.savingCents, t.promoDiscount); if (c > 0) b.push({ t: "cols", left: p.name.slice(0, 28), right: `${money(p.savingCents)}-` }); }
     if (t.couponDiscount) b.push({ t: "cols", left: "Coupon", right: `${money(t.couponDiscount)}-` });
     if (t.discountCents) b.push({ t: "cols", left: "Discount", right: `${money(t.discountCents)}-` });
     if (t.pointsDiscount) b.push({ t: "cols", left: "Points", right: `${money(t.pointsDiscount)}-` });
@@ -373,4 +385,14 @@ export function itemLabel(order: OrderState, line: OrderLine, ctx: PrintContext,
       { t: "text", xMm: 3, yMm: 24, text: `${where(order)}  ${stamp(ctx.now, ctx.timeZone)}`.slice(0, 34), heightMm: 3 },
     ],
   };
+}
+
+/**
+ * Items a promotion re-priced (handbook A3): the receipt shows them at the new price, never as a discount line. What each line has had
+ * taken off by re-pricing, and the total of it.
+ */
+function repriced(order: OrderState): { byLine: Map<string, number>; total: number } {
+  const byLine = new Map<string, number>();
+  for (const p of order.promos ?? []) if (p.kind === "reprice") for (const l of p.lines) byLine.set(l.lineId, (byLine.get(l.lineId) ?? 0) + l.cents);
+  return { byLine, total: [...byLine.values()].reduce((n, c) => n + c, 0) };
 }

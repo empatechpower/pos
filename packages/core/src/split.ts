@@ -5,7 +5,7 @@ import type { Cents } from "./money.js";
  * order total to the cent. Pure and in integer cents.
  */
 export interface CheckPlan { totalCents: Cents; seat?: number; shares?: Array<{ lineId: string; qty: number }> }
-export interface SplitLine { lineId: string; qty: number; unitCents: Cents; seat?: number }
+export interface SplitLine { lineId: string; qty: number; unitCents: Cents; seat?: number; /** What the line comes to after promotions (its allocated shares taken off). Missing = its full value. */ netCents?: Cents }
 
 /** Split evenly between n people: the remainder cents go to the earliest checks, one cent each. */
 export function splitEvenly(totalCents: Cents, n: number): CheckPlan[] | null {
@@ -31,8 +31,10 @@ export function splitByItem(lines: readonly SplitLine[], assignments: ReadonlyAr
   if (assignments.length < 2) return null;
   const live = lines.filter((l) => l.qty > 0);
   for (const l of live) if (assignments.reduce((n, a) => n + (a[l.lineId] ?? 0), 0) !== l.qty) return null;
-  const value = assignments.map((a) => live.reduce((n, l) => n + (a[l.lineId] ?? 0) * l.unitCents, 0));
-  if (value.some((v) => v <= 0)) return null;
+  // A check is worth its lines after promotions (a free unit is worth 0 to the check that carries it), so the checks carry the allocated shares.
+  const net = (l: SplitLine, qty: number) => (l.netCents === undefined ? qty * l.unitCents : Math.round((Math.max(0, l.netCents) * qty) / l.qty));
+  const value = assignments.map((a) => live.reduce((n, l) => n + net(l, a[l.lineId] ?? 0), 0));
+  if (assignments.some((a) => !live.some((l) => (a[l.lineId] ?? 0) > 0)) || value.every((v) => v <= 0)) return null;
   const sum = value.reduce((n, v) => n + v, 0);
   let given = 0;
   return assignments.map((a, i) => {
@@ -48,4 +50,12 @@ export function splitBySeat(lines: readonly SplitLine[], totalCents: Cents): Che
   if (seats.length < 2) return null;
   const plan = splitByItem(lines, seats.map((s) => Object.fromEntries(lines.filter((l) => l.qty > 0 && (l.seat ?? 1) === s).map((l) => [l.lineId, l.qty]))), totalCents);
   return plan ? plan.map((c, i) => ({ ...c, seat: seats[i]! })) : null;
+}
+
+/**
+ * Ruling 4, sharing OFF: a promotion's qualifying set stays whole on one check. Given the sets (each a list of line ids) and who takes what,
+ * the first set that would be divided across checks, or -1 when none is.
+ */
+export function dividedSet(sets: ReadonlyArray<readonly string[]>, assignments: ReadonlyArray<Readonly<Record<string, number>>>): number {
+  return sets.findIndex((set) => assignments.filter((a) => set.some((id) => (a[id] ?? 0) > 0)).length > 1);
 }

@@ -2,9 +2,9 @@ import { useEffect, useState } from "react";
 import { formatMoney } from "@pos/core";
 import { tx } from "../shopI18n";
 
-export interface AppliedPromo { code: string; title: string; discountCents: number }
+export interface AppliedPromo { code: string; title: string; discountCents: number; /** A bounce-back voucher from a receipt, not a promo code. */ voucher?: boolean }
 
-interface Verdict { ok: boolean; code?: string; title?: string; discountCents?: number; reason?: string; minSpendCents?: number; shortfallCents?: number }
+interface Verdict { ok: boolean; voucher?: boolean; validFrom?: number; code?: string; title?: string; discountCents?: number; reason?: string; minSpendCents?: number; shortfallCents?: number }
 
 /** Why a code was refused, in words. The minimum is always stated on its basis: the items, before service charge, tax and deposits. */
 function why(v: Verdict): string {
@@ -17,6 +17,10 @@ function why(v: Verdict): string {
     case "usage_exhausted": return tx("That code has been fully used.");
     case "member_limit_reached": return tx("You have already used that code.");
     case "sign_in_required": return tx("Sign in to use that code.");
+    case "voucher_used": return tx("That voucher has already been used.");
+    case "voucher_voided": return tx("That voucher was cancelled because the order that earned it was refunded.");
+    case "voucher_expired": return tx("That voucher has expired.");
+    case "voucher_not_valid_yet": return v.validFrom ? tx("That voucher is not valid yet. It can be used from {day}.", { day: new Date(v.validFrom).toLocaleDateString("en-SG", { timeZone: "Asia/Singapore", day: "numeric", month: "short" }) }) : tx("That voucher is not valid yet.");
     default: return tx("That code could not be used.");
   }
 }
@@ -39,7 +43,7 @@ export function PromoBox({ outletId, channelId, items, token, value, onChange }:
     const v = await check(text);
     setBusy(false);
     if (!v) { setMsg(tx("Could not check the code. Try again.")); return; }
-    if (v.ok && v.code) { onChange({ code: v.code, title: v.title ?? v.code, discountCents: v.discountCents ?? 0 }); setMsg(""); setText(""); }
+    if (v.ok && v.code) { onChange({ code: v.code, title: v.title ?? v.code, discountCents: v.discountCents ?? 0, ...(v.voucher ? { voucher: true } : {}) }); setMsg(""); setText(""); }
     else setMsg(why(v));
   }
 
@@ -50,14 +54,14 @@ export function PromoBox({ outletId, channelId, items, token, value, onChange }:
     void check(value.code).then((v) => {
       if (!live || !v) return;
       if (!v.ok) { onChange(null); setMsg(why(v)); }
-      else if ((v.discountCents ?? 0) !== value.discountCents) onChange({ code: value.code, title: v.title ?? value.code, discountCents: v.discountCents ?? 0 });
+      else if ((v.discountCents ?? 0) !== value.discountCents) onChange({ code: value.code, title: v.title ?? value.code, discountCents: v.discountCents ?? 0, ...(v.voucher ? { voucher: true } : {}) });
     });
     return () => { live = false; };
   }, [idsKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <div className="e2e-card" style={{ marginBottom: 12 }}>
-      <h3>{tx("Promo code")}</h3>
+      <h3>{tx("Promo code or voucher")}</h3>
       {value ? (
         <div className="sum-row"><span className="k">{value.title} · {value.code}</span><span className="v">−{formatMoney(value.discountCents)} <button className="secondary sm" onClick={() => onChange(null)}>{tx("Remove")}</button></span></div>
       ) : (

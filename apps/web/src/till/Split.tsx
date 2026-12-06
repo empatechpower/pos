@@ -1,16 +1,18 @@
 import { useState } from "react";
-import { COURSE_NAMES, checkStanding, formatMoney, newId, paymentKey, paymentLabel, splitBySeat, splitByItem, splitEvenly, splitManually, type CheckPlan, type OrderState } from "@pos/core";
+import { COURSE_NAMES, checkStanding, formatMoney, newId, paymentKey, paymentLabel, dividedSet, splitBySeat, splitByItem, splitEvenly, splitManually, type CheckPlan, type OrderState } from "@pos/core";
 import { ProtoDialog } from "../proto/ProtoDialog";
 
 type Method = "even" | "manual" | "item" | "seat";
-export interface SplitLineIn { lineId: string; name: string; qty: number; unitCents: number; seat?: number }
+export interface SplitLineIn { lineId: string; name: string; qty: number; unitCents: number; seat?: number; /** After promotions. */ netCents?: number }
+/** A promotion whose items must stay on one check (sharing a promotion discount across checks is off). */
+export interface KeepSet { name: string; lineIds: string[] }
 
 /**
  * Split Bill in the prototype's own markup (proto-reference/index.html: splitDialog, splitEvenAsk, splitManualRender, splitItemRender): four buttons, each
  * with its name and a line saying what it does; tapping one goes straight to its own dialog. Check totals are fixed when the split is made and always
  * add up to the order total.
  */
-export function SplitDialog({ totalCents, lines, guests, onCreate, onClose }: { totalCents: number; lines: SplitLineIn[]; /** The order's guest count: the starting number of people for an even split. */ guests?: number; onCreate: (method: Method, plan: CheckPlan[]) => void; onClose: () => void }) {
+export function SplitDialog({ totalCents, lines, keep = [], guests, onCreate, onClose }: { totalCents: number; lines: SplitLineIn[]; /** Promotion sets that may not be divided across checks. */ keep?: KeepSet[]; /** The order's guest count: the starting number of people for an even split. */ guests?: number; onCreate: (method: Method, plan: CheckPlan[]) => void; onClose: () => void }) {
   const [step, setStep] = useState<"pick" | "even" | "manual" | "item">("pick");
   const [n, setN] = useState(String(Math.max(2, guests ?? 2)));
   const [draft, setDraft] = useState<number[]>([]); // manual: the amounts carved out so far
@@ -22,15 +24,39 @@ export function SplitDialog({ totalCents, lines, guests, onCreate, onClose }: { 
 
   const used = draft.reduce((a, x) => a + x, 0), rem = totalCents - used;
   const taken = (id: string) => assign.reduce((c, a) => c + (a[id] ?? 0), 0);
-  const subtotal = (a: Record<string, number>) => lines.reduce((c, l) => c + (a[l.lineId] ?? 0) * l.unitCents, 0);
+  // What a check's items come to, after promotions (a line's saving is spread over its units).
+  const subtotal = (a: Record<string, number>) => lines.reduce((c, l) => c + (l.qty > 0 ? Math.round(((a[l.lineId] ?? 0) * (l.netCents ?? l.qty * l.unitCents)) / l.qty) : 0), 0);
   const unassigned = lines.some((l) => taken(l.lineId) < l.qty);
-  const move = (id: string, d: number) => setAssign((cur) => cur.map((a, i) => (i === sel ? { ...a, [id]: Math.max(0, (a[id] ?? 0) + d) } : a)));
+  const [note, setNote] = useState("");
+  /** The lines that must travel with this one: every promotion set it is part of (sets that share a line travel together). */
+  const groupOf = (id: string): { ids: string[]; names: string[] } => {
+    const ids = new Set([id]); const names = new Set<string>();
+    for (let grew = true; grew; ) { grew = false; for (const k of keep) if (k.lineIds.some((x) => ids.has(x))) { names.add(k.name); for (const x of k.lineIds) if (!ids.has(x)) { ids.add(x); grew = true; } } }
+    return { ids: [...ids].filter((x) => lines.some((l) => l.lineId === x)), names: [...names] };
+  };
+  const move = (id: string, d: number) => {
+    const g = groupOf(id);
+    setErr("");
+    // Sharing is off and this item is in a promotion set: the till keeps the whole set on one check itself, and says why.
+    if (g.ids.length > 1 || g.names.length) {
+      const all = g.ids.map((x) => lines.find((l) => l.lineId === x)!);
+      setAssign((cur) => cur.map((a, i) => { const next = { ...a }; for (const l of all) { if (i === sel && d > 0) next[l.lineId] = l.qty; else delete next[l.lineId]; } return next; }));
+      const what = all.map((l) => l.name).join(", ");
+      setNote(d > 0 ? `${g.names.join(", ")}: ${what} were put on Check ${sel + 1} together. One promotion discount is not divided across checks, so its items stay on one check.` : `${g.names.join(", ")}: ${what} were taken off Check ${sel + 1} together, because they stay on one check.`);
+      return;
+    }
+    setNote("");
+    setAssign((cur) => cur.map((a, i) => (i === sel ? { ...a, [id]: Math.max(0, (a[id] ?? 0) + d) } : a)));
+  };
   const go = (to: typeof step) => { setErr(""); setStep(to); };
+
+  /** Why a split was refused: the promotion's items have to stay on one check. */
+  const together = (k: KeepSet) => `${k.name}: ${k.lineIds.map((id) => lines.find((l) => l.lineId === id)?.name).filter(Boolean).join(", ")} must stay on one check, because one promotion discount is not divided across checks. Put them on the same check.`;
 
   /** A method was tapped: By Seat makes the checks at once; the others ask for what they need. */
   function choose(m: Method) {
     setErr("");
-    if (m === "seat") { const p = splitBySeat(lines.map((l) => ({ lineId: l.lineId, qty: l.qty, unitCents: l.unitCents, seat: l.seat })), totalCents); return p ? onCreate("seat", p) : setErr("Give items to at least two different seats first (open an item and set its seat)."); }
+    if (m === "seat") { const seatsOf = [...new Set(lines.map((l) => l.seat ?? 1))]; const bad = dividedSet(keep.map((k) => k.lineIds), seatsOf.map((st) => Object.fromEntries(lines.filter((l) => (l.seat ?? 1) === st).map((l) => [l.lineId, l.qty])))); if (bad >= 0) return setErr(together(keep[bad]!)); const p = splitBySeat(lines.map((l) => ({ lineId: l.lineId, qty: l.qty, unitCents: l.unitCents, seat: l.seat, netCents: l.netCents })), totalCents); return p ? onCreate("seat", p) : setErr("Give items to at least two different seats first (open an item and set its seat)."); }
     setStep(m);
   }
   function even() { const p = splitEvenly(totalCents, Math.round(Number(n))); return p ? onCreate("even", p) : setErr("Enter a number of people from 2 to 20."); }
@@ -40,7 +66,7 @@ export function SplitDialog({ totalCents, lines, guests, onCreate, onClose }: { 
     setDraft((d) => [...d, v]); setAmount(""); setErr("");
   }
   function manual() { const p = splitManually(totalCents, draft); return p ? onCreate("manual", p) : setErr("Those amounts do not leave anything for the last check."); }
-  function items() { const p = splitByItem(lines.map((l) => ({ lineId: l.lineId, qty: l.qty, unitCents: l.unitCents })), assign, totalCents); return p ? onCreate("item", p) : setErr("Every check needs at least one item, and there must be at least two checks."); }
+  function items() { const bad = dividedSet(keep.map((k) => k.lineIds), assign); if (bad >= 0) return setErr(together(keep[bad]!)); const p = splitByItem(lines.map((l) => ({ lineId: l.lineId, qty: l.qty, unitCents: l.unitCents, netCents: l.netCents })), assign, totalCents); return p ? onCreate("item", p) : setErr("Every check needs at least one item, and there must be at least two checks."); }
 
   return (
     <div className="proto protohead">
@@ -85,10 +111,11 @@ export function SplitDialog({ totalCents, lines, guests, onCreate, onClose }: { 
             return (
               <div className="row splitline" key={l.lineId}>
                 <span>{l.name} × {l.qty}<br /><small>{left > 0 ? `${left} not on a check yet` : "Fully assigned"} · On Check {sel + 1}: {mine}</small></span>
-                <span className="qtycontrols"><button aria-label={`Fewer ${l.name}`} disabled={!mine} onClick={() => move(l.lineId, -1)}>−</button><button aria-label={`More ${l.name}`} disabled={left <= 0} onClick={() => move(l.lineId, 1)}>+</button></span>
+                <span className="qtycontrols"><button aria-label={`Fewer ${l.name}`} disabled={!mine} onClick={() => move(l.lineId, -1)}>−</button><button aria-label={`More ${l.name}`} disabled={left <= 0 && !(keep.some((k) => k.lineIds.includes(l.lineId)) && mine < l.qty)} onClick={() => move(l.lineId, 1)}>+</button></span>
               </div>
             );
           })}
+          {note && <p className="muted" role="status">{note}</p>}
           {err && <div className="error" role="alert">{err}</div>}
           <div className="actions"><button onClick={onClose}>Cancel</button><button className="primary" disabled={unassigned} onClick={items}>Done</button></div>
         </ProtoDialog>

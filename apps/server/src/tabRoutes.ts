@@ -97,6 +97,13 @@ export function registerTabRoutes(app: FastifyInstance, d: {
     return { ok: true };
   }, reply));
 
+  /** Put a bounce-back voucher (the code on a receipt) on the shared bill. Needs only the tab credential: a guest can use one. */
+  app.post<{ Body: { code?: string } }>("/api/shop/tab/vouchers", async (req, reply) => guard(async () => {
+    const { person, tabId } = await me(req);
+    await d.tabs.applyVoucher(tabId, person, String(req.body?.code ?? ""));
+    return { ok: true };
+  }, reply));
+
   /** Only the person who applied a coupon can take it off. */
   app.delete<{ Params: { id: string } }>("/api/shop/tab/coupons/:id", async (req, reply) => guard(async () => {
     const { person, tabId } = await me(req);

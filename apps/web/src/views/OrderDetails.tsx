@@ -106,6 +106,8 @@ export function OrderDetails({ order: o, config }: { order: OrderState; config: 
         {t.service > 0 && <div className="od-row"><span>Service charge ({Math.round(config.pricing.serviceRate * 1000) / 10}%)</span><span>{formatMoney(t.service)}</span></div>}
         {t.gst > 0 && <div className="od-row"><span>GST</span><span>{formatMoney(t.gst)}</span></div>}
         {t.bcrs > 0 && <div className="od-row"><span>BCRS deposit</span><span>{formatMoney(t.bcrs)}</span></div>}
+        {t.promoDiscount > 0 && <div className="od-row"><span>Promotions</span><span>-{formatMoney(t.promoDiscount)}</span></div>}
+        {t.voucherDiscount > 0 && <div className="od-row"><span>Vouchers{o.vouchersRedeemed?.length ? ` (${o.vouchersRedeemed.map((v) => v.code).join(", ")})` : ""}</span><span>-{formatMoney(t.voucherDiscount)}</span></div>}
         {t.couponDiscount > 0 && <div className="od-row"><span>Coupon</span><span>-{formatMoney(t.couponDiscount)}</span></div>}
         {t.discountCents > 0 && <div className="od-row"><span>Discount{(o.discounts ?? []).length ? ` · ${(o.discounts ?? []).map((x) => x.reason).join(", ")}` : ""}</span><span>-{formatMoney(t.discountCents)}</span></div>}
         {t.pointsDiscount > 0 && <div className="od-row"><span>Points</span><span>-{formatMoney(t.pointsDiscount)}</span></div>}
@@ -114,7 +116,7 @@ export function OrderDetails({ order: o, config }: { order: OrderState; config: 
         {o.payments.filter((p) => p.confirmed && !p.paymentId.startsWith("refund:")).map((p, i) => <div className="od-row" key={i}><span>Paid by {recordedTender(p.tender)?.label ?? p.tenderName ?? METHOD[p.method] ?? p.method}{p.reference ? ` · ref ${p.reference}` : ""}</span><span>{formatMoney(p.amountCents)}</span></div>)}
         {o.voided ? <div className="od-row"><span>Status</span><span>Voided</span></div> : owing > 0 ? <div className="od-row od-due"><span>Balance due</span><span>{formatMoney(owing)}</span></div> : <div className="od-row"><span>Status</span><span>Paid</span></div>}
       </div>
-      <RefundPanel order={o} />
+      <RefundPanel order={o} config={config} />
       <OrderTrail orderId={o.orderId} />
     </div>
   );

@@ -771,13 +771,16 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
   useEffect(() => { if (couponId || usePoints) setRewardNote(null); }, [couponId, usePoints]);
   // The most points this order can take, then what the customer chose (all of it unless they used Edit).
   // A typed promo code adds to the coupon's discount; the shop's server judges it again when the order is placed.
-  const couponAsk = (chosen && chosenOk) || promo ? { amountCents: (chosen && chosenOk ? chosen.amountCents : 0) + (promo?.discountCents ?? 0), minSpendCents: chosen && chosenOk ? chosen.minSpendCents : 0 } : null;
-  const maxQuote = items.length && usePoints && canUsePoints ? quoteOrder(catalog, config, ctx, items, { balance: member!.pointsBalance, requested: null }, couponAsk) : null;
+  // A voucher is not part of the coupon: it comes off after it, with no minimum.
+  const codeCents = promo && !promo.voucher ? promo.discountCents : 0;
+  const voucherAsk = promo?.voucher ? promo.discountCents : undefined;
+  const couponAsk = (chosen && chosenOk) || codeCents ? { amountCents: (chosen && chosenOk ? chosen.amountCents : 0) + codeCents, minSpendCents: chosen && chosenOk ? chosen.minSpendCents : 0 } : null;
+  const maxQuote = items.length && usePoints && canUsePoints ? quoteOrder(catalog, config, ctx, items, { balance: member!.pointsBalance, requested: null }, couponAsk, voucherAsk) : null;
   const maxPts = maxQuote?.ok ? maxQuote.priced.pointsUsed : 0;
   const minPts = Math.min(config.pricing.minPointsRedeem, maxPts);
   const reqPts = pointsPts !== null && pointsPts < maxPts ? Math.max(minPts, pointsPts) : null;
   const pointsAsk = usePoints && canUsePoints ? { balance: member!.pointsBalance, requested: reqPts } : null;
-  const quote = items.length ? quoteOrder(catalog, config, ctx, items, pointsAsk, couponAsk) : null;
+  const quote = items.length ? quoteOrder(catalog, config, ctx, items, pointsAsk, couponAsk, voucherAsk) : null;
   const total = quote?.ok ? quote.priced.total : 0;
   const shownTotal = agreed ?? total;
   const inBag = (id: string) => bag.filter((l) => l.productId === id).reduce((n, l) => n + l.qty, 0);
@@ -1068,6 +1071,8 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
   const totalsRows = (q2: NonNullable<typeof quote> & { ok: true }) => (
     <>
       <div className="sum-row"><span className="k">{t("itemsSubtotal", "Items subtotal")}</span><span className="v"><RollMoney cents={q2.priced.subtotal} /></span></div>
+      {q2.promos.map((p) => (p.savingCents > 0 ? <div className="sum-row neg" key={p.promotionId}><span className="k">{p.name}</span><span className="v">−<RollMoney cents={p.savingCents} /></span></div> : null))}
+      {q2.priced.voucherDiscount > 0 && <div className="sum-row neg"><span className="k">{tx("Voucher")}</span><span className="v">−<RollMoney cents={q2.priced.voucherDiscount} /></span></div>}
       {q2.priced.couponDiscount > 0 && <div className="sum-row neg"><span className="k">{chosen?.title ?? "Coupon / voucher"}</span><span className="v">−<RollMoney cents={q2.priced.couponDiscount} /></span></div>}
       {q2.priced.pointsDiscount > 0 && <div className="sum-row neg"><span className="k">Points · {q2.priced.pointsUsed.toLocaleString()} pts</span><span className="v">−<RollMoney cents={q2.priced.pointsDiscount} /></span></div>}
       {q2.priced.service > 0 && <div className="sum-row"><span className="k">{t("pmService", "Service charge")} ({Math.round(config.pricing.serviceRate * 1000) / 10}%)</span><span className="v"><RollMoney cents={q2.priced.service} /></span></div>}
@@ -1688,6 +1693,8 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
             )}
             <div className="totals">
               <div className="row"><span>{t("subtotal", "Subtotal")}</span><span className="v"><RollMoney cents={quote.priced.subtotal} /></span></div>
+              {quote.promos.map((p) => (p.savingCents > 0 ? <div className="row coupon" key={p.promotionId}><span>{p.name}</span><span className="v">−<RollMoney cents={p.savingCents} /></span></div> : null))}
+              {quote.priced.voucherDiscount > 0 && <div className="row coupon"><span>{tx("Voucher")}</span><span className="v">−<RollMoney cents={quote.priced.voucherDiscount} /></span></div>}
               {quote.priced.couponDiscount > 0 && <div className="row coupon"><span>{chosen?.title ?? "Coupon"}</span><span className="v">−<RollMoney cents={quote.priced.couponDiscount} /></span></div>}
               {quote.priced.pointsDiscount > 0 && <div className="row coupon"><span>Points · {quote.priced.pointsUsed.toLocaleString()} pts</span><span className="v">−<RollMoney cents={quote.priced.pointsDiscount} /></span></div>}
               {quote.priced.service > 0 && <div className="row"><span>{t("pmService", "Service charge")} ({Math.round(config.pricing.serviceRate * 1000) / 10}%)</span><span className="v"><RollMoney cents={quote.priced.service} /></span></div>}

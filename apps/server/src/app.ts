@@ -2,7 +2,7 @@ import cors from "@fastify/cors";
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { mixProfit, outletCodeProblem, withTaxPack, isTaxCountry, TAX_PACKS, DEFAULT_COUNTRY, cleanTenderRounding, taxPackFor, type BuilderSpec, guestCheck, plainText, receipt, type OrderState, type PrintContext, commissionOf, tabPaymentReceipt, type ProductStock, validateProductStock, isTimeZone, validCoordinates, validateOutletOverride, validateWindows, type MenuWindows, confirmedPaid, hourly, isFullyPaid, productMix, summarize, menuFor, newId, orderTotals, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type ChannelKind, type OptionGroup, type OrderEvent } from "@pos/core";
+import { mixProfit, outletCodeProblem, withTaxPack, isTaxCountry, TAX_PACKS, DEFAULT_COUNTRY, cleanTenderRounding, taxPackFor, type BuilderSpec, guestCheck, plainText, receipt, type OrderState, replacementSaleBodies, type PrintContext, commissionOf, tabPaymentReceipt, type ProductStock, validateProductStock, isTimeZone, validCoordinates, validateOutletOverride, validateWindows, type MenuWindows, confirmedPaid, hourly, isFullyPaid, productMix, summarize, menuFor, newId, orderTotals, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type ChannelKind, type OptionGroup, type OrderEvent, cleanPromotion, type Promotion, simulateReturn, simulationCode, returnSimulationDoc, promoSettlement } from "@pos/core";
 import { canDo, permissionsOf, PERMISSION_OPTIONS, loadRolePermissions, rolePermissions, saveRolePermissions, setRolePermissions, CASHIER_TOPUP_LIMIT_CENTS, audit, checkStaffPin, authenticate, authenticateAgent, can, createAgent, createConnectCode, redeemConnectCode, createStaff, listAgents, login, loginByPhone, logout, normalisePhone, setStaffPhone, recentAudit, revokeAgent, type Permission, type Role, type Staff, checkStaffBy, customRoles, setCustomRoles } from "./auth.js";
 import type { CatalogStore, ChangeResult, PgCatalogStore } from "./catalog.js";
 import type { Db } from "./db/pool.js";
@@ -20,6 +20,7 @@ import { TabError, TabService } from "./tabs.js";
 import { registerTabRoutes } from "./tabRoutes.js";
 import { allPaynowConfigs, AmountNotAllowed, issueQr, loadPaynow, loadPaynowOverrides, savePaynow, savePaynowOverride } from "./paynow.js";
 import { alertVerified } from "./paynowMatcher.js";
+import { VOUCHER_MESSAGES, issueVouchers, judgeVoucher, redeemVouchers, voidVouchersOf } from "./vouchers.js";
 import { applyOption, cleanSignin, loadKiosk, loadSignin, saveSignin, OPTION_KEYS, optionsOf, saveKiosk, saveSetting , validServiceRatePct } from "./settings.js";
 import { openShiftOf, registerShifts } from "./shifts.js";
 import { registerFloor } from "./floor.js";
@@ -297,6 +298,40 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
 
   /** Stock follows the orders: after any change to an order, its stock movements are made to match its lines (once each; a cancel puts it back). */
   const tellManagers = async (text: string) => { await (app as unknown as { notifyManagers?: (t: string) => Promise<void> }).notifyManagers?.(text); };
+  /**
+   * Promotion redemptions, kept in step with the orders: one row per promotion per live order. A promotion that reaches its total limit is
+   * marked used up (it then fires nowhere); voiding orders or raising the limit brings it back.
+   */
+  async function reconcilePromotions(orderIds: string[]) {
+    if (!db) return;
+    try {
+      const seen = new Set<string>();
+      for (const id of orderIds) {
+        const order = reduceOrder(id, await store.eventsForOrder(id));
+        if (!order) continue;
+        const live = order.stage === "cancelled" || order.voided ? [] : (order.promos ?? []).filter((p) => p.savingCents + (p.giftCents ?? 0) > 0).map((p) => p.promotionId);
+        for (const p of order.promos ?? []) seen.add(p.promotionId);
+        // An online order's member is linked in member_orders; a till order carries it on the order.
+        const memberOf: string | null = live.length ? (order.memberId ?? ((await db.query("SELECT member_id FROM member_orders WHERE merchant_id=$1 AND order_id=$2", [merchantId, id]).catch(() => ({ rows: [] as Array<{ member_id?: string }> }))).rows[0]?.member_id as string | undefined) ?? null) : null;
+        await db.query("DELETE FROM promotion_redemptions WHERE merchant_id=$1 AND order_id=$2 AND NOT (promotion_id = ANY($3))", [merchantId, id, live]);
+        for (const pid of live) await db.query("INSERT INTO promotion_redemptions (merchant_id,order_id,promotion_id,member_id) VALUES ($1,$2,$3,$4) ON CONFLICT (merchant_id,order_id,promotion_id) DO UPDATE SET member_id=EXCLUDED.member_id", [merchantId, id, pid, memberOf]);
+      }
+      if (!seen.size || !catalogAdmin) return;
+      const limited = ((await catalog.load()).promotions ?? []).filter((p) => seen.has(p.id) && p.maxTotal);
+      for (const p of limited) {
+        const used = Number((await db.query("SELECT count(*)::int AS n FROM promotion_redemptions WHERE merchant_id=$1 AND promotion_id=$2", [merchantId, p.id])).rows[0].n);
+        if (used >= p.maxTotal! !== !!p.usedUp) await catalogAdmin.setPromotionUsedUp(p.id, used >= p.maxTotal!);
+        // A till that was offline cannot know the limit was reached: what it gave beyond it stands (the customer has paid), and managers are told.
+        if (used > p.maxTotal!) {
+          await tellManagers(`Promotion "${p.name}" was given ${used} times, over its limit of ${p.maxTotal}. A till that was offline applied it after the limit was reached. The orders stand; the promotion is now off everywhere.`).catch(() => undefined);
+          await audit(db, merchantId, null, "promotion.over_limit", { promotionId: p.id, name: p.name, used, limit: p.maxTotal, orderIds }).catch(() => undefined);
+        }
+      }
+    } catch (err) {
+      app.log.error({ err }, "could not update promotion redemptions");
+    }
+  }
+
   async function reconcileStock(orderIds: string[]) {
     try {
       const cat = await catalog.load();
@@ -334,6 +369,21 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     }
     const added = await store.append(events, outletId);
     if (added.length) for (const push of streams) push(added);
+    // Bounce-back vouchers: a bill that is now paid in full gets the vouchers it earned (before its receipt is queued, so it prints them);
+    // a voided or cancelled bill has its vouchers voided with it, and vouchers used on it are freed.
+    if (db && added.length) {
+      for (const id of [...new Set(added.filter((a) => a.event.type === "OrderVoided" || (a.event.type === "StageSet" && a.event.stage === "cancelled")).map((a) => a.event.orderId))]) await voidVouchersOf(db, merchantId, id).catch((err) => app.log.error({ err }, "could not void vouchers"));
+      for (const id of [...new Set(added.filter((a) => a.event.type === "PaymentRecorded" || a.event.type === "PaymentConfirmed").map((a) => a.event.orderId))]) {
+        try {
+          const order = reduceOrder(id, await store.eventsForOrder(id));
+          const outlet = (await store.outletOfOrder?.(id)) ?? outletId;
+          if (!order || order.voided || order.stage === "cancelled" || !order.promos?.some((p) => p.voucher) || !isFullyPaid(order, configFor(outlet))) continue;
+          const now = Date.now();
+          const issued = (await issueVouchers(db, merchantId, order, now)).map((e, i) => ({ id: `voucher-${id}-${String(e.promotionId)}`.slice(0, 120), orderId: id, deviceId: "server", ts: now, seq: now + i, ...e }) as unknown as OrderEvent);
+          if (issued.length) { const more = await store.append(issued, outlet); if (more.length) { for (const push of streams) push(more); added.push(...more); } }
+        } catch (err) { app.log.error({ err }, "could not issue vouchers"); }
+      }
+    }
     // Points spent at the till are remembered against the order, so cancelling it gives them back.
     if (db) for (const a of added) if (a.event.type === "PointsRedeemed" && a.event.points > 0) await db.query("UPDATE member_orders SET points_redeemed = GREATEST(points_redeemed, $3) WHERE order_id=$1 AND merchant_id=$2", [a.event.orderId, merchantId, Math.round(a.event.points)]).catch(() => undefined);
     const touched = [...new Set(added.map((a) => a.event.orderId))];
@@ -348,6 +398,18 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     if (added.length && print) await queuePrints(touched);
     if (added.length && kds) await kdsAfter(touched);
     if (added.length && db) await reconcileStock(touched);
+    // Promotions on a ticket: each application or removal is in the audit log with the amounts before and after, and redemptions are counted.
+    const promoOrders = [...new Set(added.filter((a) => ["PromotionsApplied", "OrderVoided", "StageSet", "MemberAttached"].includes(a.event.type)).map((a) => a.event.orderId))];
+    if (db) for (const a of added) {
+      if (a.event.type !== "PromotionsApplied") continue;
+      const all = (await store.eventsForOrder(a.event.orderId)).filter((e) => e.type === "PromotionsApplied");
+      const at = all.findIndex((e) => e.id === a.event.id);
+      const before = at > 0 ? (all[at - 1] as typeof a.event).applied : [];
+      const brief = (xs: typeof a.event.applied) => (xs ?? []).map((p) => ({ promotionId: p.promotionId, name: p.name, savingCents: p.savingCents + (p.giftCents ?? 0) }));
+      const total = (xs: typeof a.event.applied) => (xs ?? []).reduce((n, p) => n + p.savingCents + (p.giftCents ?? 0), 0);
+      await audit(db, merchantId, null, "order.promotions", { orderId: a.event.orderId, by: a.event.byName ?? (a.event.deviceId === "shop" || a.event.deviceId === "server" ? a.event.deviceId : null), before: brief(before), after: brief(a.event.applied), beforeCents: total(before), afterCents: total(a.event.applied) });
+    }
+    if (promoOrders.length) await reconcilePromotions(promoOrders);
     if (added.length && members) await settleMemberOrders(touched);
     return added;
   }
@@ -779,6 +841,111 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     return { ok: true, manual };
   });
 
+  /** Vouchers at the till: is this code good for this transaction (and why not), and use them on an order, all or none. */
+  app.post<{ Body: { code?: string; have?: string[]; orderId?: string } }>("/api/vouchers/check", { preHandler: needs("wallet.spend") }, async (req, reply) => {
+    if (!db) return reply.code(503).send({ error: "needs_a_database" });
+    const v = await judgeVoucher(db, merchantId, req.body?.code, { now: Date.now(), have: Array.isArray(req.body?.have) ? req.body!.have : [], ...(req.body?.orderId ? { orderId: String(req.body.orderId) } : {}) });
+    if (!v.ok) return reply.code(400).send({ error: "voucher_rejected", reason: v.reason, message: v.reason === "not_valid_yet" && v.validFrom ? `${VOUCHER_MESSAGES.not_valid_yet} It can be used from ${new Date(v.validFrom).toLocaleDateString("en-SG", { timeZone: "Asia/Singapore", day: "numeric", month: "short" })}.` : VOUCHER_MESSAGES[v.reason] });
+    return v;
+  });
+  app.post<{ Body: { codes?: string[]; orderId?: string } }>("/api/vouchers/redeem", { preHandler: needs("wallet.spend") }, async (req, reply) => {
+    if (!db) return reply.code(503).send({ error: "needs_a_database" });
+    const b = req.body ?? {};
+    if (!Array.isArray(b.codes) || !b.codes.length || typeof b.orderId !== "string" || !b.orderId) return reply.code(400).send({ error: "codes and orderId are required" });
+    const r = await redeemVouchers(db, merchantId, b.codes, b.orderId, Date.now());
+    if (!r.ok) return reply.code(409).send({ error: "voucher_rejected", code: r.code, reason: r.reason, message: `${r.code}: ${VOUCHER_MESSAGES[r.reason]}` });
+    await audit(db, merchantId, req.staff!.id, "voucher.redeem", { orderId: b.orderId, vouchers: r.vouchers });
+    return r;
+  });
+  /** Taken off the ticket before payment went through (or the payment failed): the vouchers can be used again. */
+  app.post<{ Body: { orderId?: string } }>("/api/vouchers/release", { preHandler: needs("wallet.spend") }, async (req, reply) => {
+    if (!db || typeof req.body?.orderId !== "string") return reply.code(400).send({ error: "orderId is required" });
+    const o = reduceOrder(req.body.orderId, await store.eventsForOrder(req.body.orderId));
+    if (o?.vouchersRedeemed?.length) return reply.code(409).send({ error: "already_on_the_order" });
+    await db.query("UPDATE promo_vouchers SET status='issued', used_order_id=NULL, used_at=NULL WHERE merchant_id=$1 AND used_order_id=$2 AND status='used'", [merchantId, req.body.orderId]);
+    return { ok: true };
+  });
+
+  /**
+   * Returns: void-and-re-ring (Promotion Engine handbook, section 7). Step 1, the simulation: works out the refund of the old bill, the new
+   * bill for the items kept (today's prices and promotions) and the difference, and can print the slip the customer signs. It commits nothing.
+   */
+  const simulateFor = async (order: OrderState, outlet: string | undefined, returns: unknown) => {
+    const asks = (Array.isArray(returns) ? returns : []).map((r) => ({ lineId: String((r as { lineId?: unknown })?.lineId ?? ""), qty: Number((r as { qty?: unknown })?.qty) }));
+    return simulateReturn(order, asks, await catalog.load(), configFor(outlet), { outletId: outlet ?? config.outletName, at: Date.now() });
+  };
+  app.post<{ Params: { id: string }; Body: { returns?: unknown; print?: boolean } }>("/api/orders/:id/return/simulate", { preHandler: needs("wallet.spend") }, async (req, reply) => {
+    const found = await orderForMoney(req, reply, req.params.id);
+    if (!found) return;
+    const r = await simulateFor(found.order, found.outlet, req.body?.returns);
+    if (!r.ok) return reply.code(400).send({ error: r.error });
+    const code = simulationCode(r.sim.fingerprint);
+    const doc = returnSimulationDoc(r.sim, { merchantName: config.name, outletName: found.outlet ?? config.outletName, now: Date.now(), billNo: found.order.queueNumber });
+    let queued = 0;
+    if (req.body?.print && print) queued = await print.enqueueDoc(found.outlet ?? config.outletName, doc, `return-sim:${found.order.orderId}:${code}:${Date.now()}`, `Return simulation ${found.order.queueNumber ?? ""}`.trim());
+    return { simulation: r.sim, code, text: plainText(doc, 42), queued };
+  });
+
+  /**
+   * Step 2, after the customer has signed the printed simulation: the old bill is voided, the new sale for the kept items is committed, and the
+   * difference is settled. A manager approves. It executes only the simulation that was signed: if any figure has changed since, nothing happens.
+   * Money: what the system can push back itself (member credit, a gift card, YeahPay) goes back in full; cash, card-machine and PayNow money
+   * already taken is carried onto the new sale up to its total, and only the rest is handed back. A top-up is left as the new sale's balance due.
+   */
+  app.post<{ Params: { id: string }; Body: { returns?: unknown; fingerprint?: string; signed?: boolean; reason?: string; returnId?: string; approverCode?: string; approverPin?: string } }>("/api/orders/:id/return", { preHandler: needs("wallet.spend") }, async (req, reply) => {
+    const b = req.body ?? {};
+    const found = await orderForMoney(req, reply, req.params.id);
+    if (!found) return;
+    const { order, outlet } = found;
+    const key = typeof b.returnId === "string" && /^[A-Za-z0-9-]{8,64}$/.test(b.returnId) ? b.returnId : newId();
+    if (order.voided) return order.voided.replacedBy && b.returnId ? { ok: true, replayed: true, newOrderId: order.voided.replacedBy } : reply.code(409).send({ error: "already_voided" });
+    if (b.signed !== true) return reply.code(400).send({ error: "signature_required" });
+    const reason = reasonOf(b);
+    if (reason.length < 3) return reply.code(400).send({ error: "reason_required" });
+    const r = await simulateFor(order, outlet, b.returns);
+    if (!r.ok) return reply.code(400).send({ error: r.error });
+    const sim = r.sim;
+    if (sim.fingerprint !== b.fingerprint) return reply.code(409).send({ error: "simulation_changed", simulation: sim, code: simulationCode(sim.fingerprint) });
+    const ap = await approvalFor(req.staff!, b);
+    if (!ap.ok) return reply.code(ap.status).send({ error: ap.error });
+    const code = simulationCode(sim.fingerprint);
+    const now = Date.now();
+    const servingShift = db ? (await openShiftOf(db, merchantId, req.staff!.id))?.id : undefined;
+    const newOrderId = sim.kept.length ? newId() : undefined;
+    const oldEvents: OrderEvent[] = [];
+    const carry: Array<{ paymentId: string; method: string; tender?: string; tenderName?: string; cents: number; shiftId?: string }> = [];
+    const manual: Array<{ method: string; amountCents: number }> = [];
+    let room = sim.newTotalCents;
+    for (const p of order.payments.filter((x) => x.confirmed && x.amountCents > 0)) {
+      const left = remainingOn(order, p.paymentId, p.amountCents);
+      if (left <= 0) continue;
+      const refundId = `${key}-${p.paymentId}`.replace(/[^A-Za-z0-9-]/g, "").slice(0, 64);
+      const back = await giveBack(order, p, left, refundId, true);
+      if (!back.ok) return reply.code(409).send({ error: back.error, paymentId: p.paymentId });
+      const shiftId = servingShift ?? p.shiftId;
+      if (back.manual) {
+        // Money staff would hand back themselves: what the new sale needs stays in the till, the rest goes back to the customer.
+        const kept = Math.min(left, room);
+        room -= kept;
+        if (kept > 0) carry.push({ paymentId: p.paymentId, method: p.method, ...(p.tender ? { tender: p.tender } : {}), ...(p.tenderName ? { tenderName: p.tenderName } : {}), cents: kept, ...(shiftId ? { shiftId } : {}) });
+        if (left - kept > 0) manual.push({ method: p.method, amountCents: left - kept });
+      }
+      oldEvents.push({ id: `refund-${refundId}`, orderId: order.orderId, deviceId: "server", ts: now, seq: now + oldEvents.length, type: "RefundRecorded", refundId, paymentId: p.paymentId, method: p.method, amountCents: left, reason, approvedBy: ap.id, approvedByName: ap.name, voided: true, ...(shiftId ? { shiftId } : {}) } as unknown as OrderEvent);
+    }
+    oldEvents.push({ id: `void-${key}`, orderId: order.orderId, deviceId: "server", ts: now, seq: now + oldEvents.length, type: "OrderVoided", reason, approvedBy: ap.id, approvedByName: ap.name, simulation: code, ...(newOrderId ? { replacedBy: newOrderId } : {}) } as unknown as OrderEvent);
+    await ingest(oldEvents, outlet);
+    if (newOrderId) {
+      let seq = 0;
+      const mk = (extra: object) => ({ id: newId(), orderId: newOrderId, deviceId: "server", ts: now, seq: ++seq, ...extra }) as unknown as OrderEvent;
+      const cfg = configFor(outlet);
+      await ingest(replacementSaleBodies(order, sim, { key, gstOn: cfg.pricing.gstOn, serviceRate: cfg.pricing.serviceRate, carry }).map(mk), outlet);
+    }
+    const carried = carry.reduce((n, c) => n + c.cents, 0);
+    const balanceDueCents = Math.max(0, sim.newTotalCents - carried);
+    await audit(db, merchantId, req.staff!.id, "order.return", { orderId: order.orderId, newOrderId: newOrderId ?? null, simulation: code, signed: true, reason, approvedBy: ap.id, returned: sim.returned, oldTotalCents: sim.oldTotalCents, refundCents: sim.refundCents, newTotalCents: sim.newTotalCents, topUpCents: sim.topUpCents, refundDueCents: sim.refundDueCents, handBack: manual, balanceDueCents });
+    return { ok: true, code, newOrderId: newOrderId ?? null, handBack: manual, balanceDueCents, simulation: sim };
+  });
+
   /** Sales summary for a date range: totals, by day, by hour, by channel, and products ranked. */
   const salesReport = async (fromDate?: string, toDate?: string, outlets: string[] | null = null) => {
     const { from, to, orders } = await ordersBetween(fromDate, toDate, false, outlets);
@@ -820,6 +987,14 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     const scope = await reportScope(req.staff!, req.query.outlet);
     if (scope === "denied") return reply.code(403).send({ error: "outside_your_scope" });
     return salesReport(req.query.from, req.query.to, scope);
+  });
+
+  /** The discount report and funder settlement (handbook test J): by promotion, by funder, by outlet, each row tracing to an order. */
+  app.get<{ Querystring: { from?: string; to?: string; outlet?: string } }>("/api/reports/promotions", { preHandler: needs("audit.read") }, async (req, reply) => {
+    const scope = await reportScope(req.staff!, req.query.outlet);
+    if (scope === "denied") return reply.code(403).send({ error: "outside_your_scope" });
+    const { from, to, orders, outletOf } = await ordersBetween(req.query.from, req.query.to, true, scope);
+    return { from, to, ...promoSettlement(orders, (id) => outletOf.get(id) ?? config.outletName) };
   });
 
   /** What each item costs the shop, for the profit in the reports: anyone who may read the reports (the menu screens have their own). */
@@ -1192,6 +1367,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
           { key: "pointsDeductService", label: "Points can pay service charge", on: o.pointsDeductService },
           { key: "pointsDeductTax", label: "Points can pay tax", on: o.pointsDeductTax },
           { key: "pointsDeductDeposit", label: "Points can pay container deposit", on: o.pointsDeductDeposit },
+          { key: "splitSharePromo", label: "Split bills can share one promotion discount", on: o.splitSharePromo },
         ];
       },
       setBrand: async (key, on, staffId) => {
@@ -1444,6 +1620,17 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       return changed(req, reply, "override.delete", () => cat.deleteOverride(req.params.id));
     });
 
+    // Promotions (handbook 8): only someone who may change the menu and prices creates or edits them. The engine's own checks decide what is valid.
+    app.put<{ Body: Partial<Promotion> }>("/api/catalog/promotions", manage, async (req, reply) => {
+      const b = req.body ?? {};
+      if (!b || typeof b !== "object" || Array.isArray(b)) return bad(reply, "a promotion is required");
+      const id = typeof b.id === "string" && /^[a-zA-Z0-9_-]{1,40}$/.test(b.id) ? b.id : `promo_${newId().slice(0, 8)}`;
+      const clean = cleanPromotion({ ...b, id });
+      if (!clean) return bad(reply, "the promotion is not in a shape the engine knows");
+      return changed(req, reply, "promotion.save", () => cat.savePromotion(clean));
+    });
+    app.delete<{ Params: { id: string } }>("/api/catalog/promotions/:id", manage, async (req, reply) => changed(req, reply, "promotion.delete", () => cat.deletePromotion(req.params.id)));
+
     app.put<{ Body: { pricebookId?: string } }>("/api/catalog/default-pricebook", manage, async (req, reply) => {
       if (!req.body?.pricebookId) return bad(reply, "pricebookId required");
       return changed(req, reply, "default", () => cat.setDefaultPricebook(req.body!.pricebookId!));
@@ -1468,7 +1655,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       await audit(db, merchantId, req.staff!.id, "catalog.clone", { from: req.params.id, to: r.detail.id, name, priceCents: price });
       return { ok: true, id: r.detail.id, version: r.version };
     });
-    app.post<{ Body: { id?: string; name?: string; category?: string; soldOut?: boolean; pointsExempt?: boolean; bcrs?: boolean; priceCents?: number; description?: string; altName?: string; names?: Record<string, string>; builder?: BuilderSpec | null; taxInclusive?: boolean | null; taxGroup?: string | null; stock?: ProductStock | null; options?: OptionGroup[]; byWeight?: boolean; sellFrom?: number | null; sellUntil?: number | null } }>(
+    app.post<{ Body: { id?: string; name?: string; category?: string; soldOut?: boolean; pointsExempt?: boolean; bcrs?: boolean; priceCents?: number; description?: string; altName?: string; names?: Record<string, string>; builder?: BuilderSpec | null; taxInclusive?: boolean | null; taxGroup?: string | null; stock?: ProductStock | null; options?: OptionGroup[]; byWeight?: boolean; bcrsUnits?: number; sellFrom?: number | null; sellUntil?: number | null } }>(
       "/api/catalog/products",
       manage,
       async (req, reply) => {
@@ -1482,10 +1669,11 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
           const problems = validateProductStock(b.stock, b.name ?? "this product", (id) => known.has(id));
           if (problems.length) return reply.code(400).send({ error: "invalid_stock", problems });
         }
+        if (b.bcrsUnits !== undefined && (!Number.isInteger(b.bcrsUnits) || b.bcrsUnits < 1 || b.bcrsUnits > 99)) return bad(reply, "bcrsUnits (containers per item) must be a whole number from 1 to 99");
         if (b.taxGroup !== undefined && b.taxGroup !== null && (typeof b.taxGroup !== "string" || b.taxGroup.length > 40)) return bad(reply, "taxGroup must be a short name or null");
         if (b.builder !== undefined && b.builder !== null && (typeof b.builder !== "object" || Array.isArray(b.builder))) return bad(reply, "builder must be an object with groups or variants, or null to remove it");
         return changed(req, reply, "product", () =>
-          cat.upsertProduct({ id: b.id, name: b.name!.trim(), category: b.category!.trim(), soldOut: b.soldOut, pointsExempt: b.pointsExempt, bcrs: b.bcrs, priceCents: b.priceCents, description: b.description, altName: b.altName, names: b.names, builder: b.builder, taxInclusive: b.taxInclusive, taxGroup: b.taxGroup, stock: b.stock, options: b.options, ...(typeof b.byWeight === "boolean" ? { byWeight: b.byWeight } : {}), ...(b.sellFrom === null || Number.isFinite(b.sellFrom) ? { sellFrom: b.sellFrom } : {}), ...(b.sellUntil === null || Number.isFinite(b.sellUntil) ? { sellUntil: b.sellUntil } : {}) }),
+          cat.upsertProduct({ id: b.id, name: b.name!.trim(), category: b.category!.trim(), soldOut: b.soldOut, pointsExempt: b.pointsExempt, bcrs: b.bcrs, priceCents: b.priceCents, description: b.description, altName: b.altName, names: b.names, builder: b.builder, taxInclusive: b.taxInclusive, taxGroup: b.taxGroup, stock: b.stock, options: b.options, ...(typeof b.byWeight === "boolean" ? { byWeight: b.byWeight } : {}), ...(b.bcrsUnits !== undefined ? { bcrsUnits: b.bcrsUnits } : {}), ...(b.sellFrom === null || Number.isFinite(b.sellFrom) ? { sellFrom: b.sellFrom } : {}), ...(b.sellUntil === null || Number.isFinite(b.sellUntil) ? { sellUntil: b.sellUntil } : {}) }),
         );
       },
     );
@@ -1975,7 +2163,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     });
 
     /** One member as the till shows them: who they are, their credit and points, and their last orders (customer history at the POS). */
-    app.get<{ Params: { id: string } }>("/api/members/:id/summary", { preHandler: needs("wallet.read") }, async (req, reply) => {
+    app.get<{ Params: { id: string }; Querystring: { order?: string } }>("/api/members/:id/summary", { preHandler: needs("wallet.read") }, async (req, reply) => {
       const m = /^[0-9a-f-]{36}$/i.test(req.params.id) ? await members.byId(req.params.id) : null;
       if (!m) return reply.code(404).send({ error: "member_not_found" });
       const recent = [];
@@ -1990,6 +2178,13 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
         credit: await creditState(db, merchantId, m.id),
         rewards: { pointsEnabled: config.rewards.pointsEnabled, minPointsRedeem: config.pricing.minPointsRedeem },
         recent,
+        promoExhausted: await (async () => {
+          // Promotions limited per customer that this member has used as often as allowed (the order on the till does not count against itself).
+          const per = ((await catalog.load()).promotions ?? []).filter((x) => x.maxPerCustomer);
+          if (!per.length) return [];
+          const used = new Map((await db.query("SELECT promotion_id, count(*)::int AS n FROM promotion_redemptions WHERE merchant_id=$1 AND member_id=$2 AND promotion_id = ANY($3) AND order_id <> $4 GROUP BY promotion_id", [merchantId, m.id, per.map((x) => x.id), String(req.query?.order ?? "")])).rows.map((r) => [r.promotion_id as string, Number(r.n)]));
+          return per.filter((x) => (used.get(x.id) ?? 0) >= x.maxPerCustomer!).map((x) => x.id);
+        })(),
       };
     });
 

@@ -1,0 +1,629 @@
+import type { Cents } from "./money.js";
+import { DEFAULT_TIME_ZONE, localParts, zonedToEpoch } from "./windows.js";
+
+/**
+ * Promotion engine (Rezein Promotion Engine handbook, 6 Dec 2026). One promotion = conditions x reward. Pure: the same basket and the same
+ * promotions give the same result on the server and on a till with no network.
+ *
+ * Fixed order (handbook 6): 1 multi-buy and pools, 2 item discounts, 3 spend thresholds (judged on the running total at that step),
+ * 4 whole-bill discounts. Vouchers, service charge and tax come after, in the price engine.
+ *
+ * Every saving is allocated back onto the lines it came from in whole cents: proportional to line value, each share rounded, the
+ * remainder on the largest line, never below zero, and the shares of one promotion sum exactly to its saving.
+ *
+ * Stacking (Ruling 2): promotions marked stackable apply together. A non-stackable promotion applies alone. When several ways qualify,
+ * the one that saves the customer most applies: each non-stackable promotion competes with the others and with the whole stackable set.
+ */
+
+/** Which items a promotion is about. Nothing listed = every item. */
+export interface PromoTarget { productIds?: string[]; categories?: string[] }
+
+export type PromoMechanic =
+  /** Percentage or amount off: on each qualifying item (an amount is per unit), or on the bill. */
+  | { kind: "discount"; scope: "item" | "bill"; percent?: number; amountCents?: Cents }
+  /** Qualifying items ring at a set price. */
+  | { kind: "reprice"; priceCents: Cents }
+  /**
+   * Buy `buy`, get `get` at `percentOff` (100 = free). `freeRule` (Ruling 1): "cheapest" = the cheapest qualifying units in the basket are
+   * the reward; "named" = `namedProductId` is given free (one already in the basket becomes free, otherwise it is added at 0).
+   */
+  | { kind: "bxgy"; buy: number; get: number; percentOff: number; freeRule: "cheapest" | "named"; namedProductId?: string }
+  /** Any `qty` from the pool for `priceCents`. Applies to a set only when that is cheaper than the set's normal prices. */
+  | { kind: "pool"; qty: number; priceCents: Cents }
+  /** Spend `thresholdCents` or more in one order (on the running total), get a percentage or an amount off. */
+  | { kind: "spend"; thresholdCents: Cents; percent?: number; amountCents?: Cents }
+  /**
+   * Purchase-with-purchase: spending `thresholdCents` or more in one order on OTHER items unlocks the target items at `priceCents` each,
+   * up to `maxPerOrder` of them. Below the threshold they ring at their normal price.
+   */
+  | { kind: "pwp"; thresholdCents: Cents; priceCents: Cents }
+  /**
+   * Bounce-back voucher: an order of `thresholdCents` or more (after promotions) earns a voucher of `voucherCents` when it is paid. The
+   * voucher is never valid on the same visit: it starts `validAfterDays` days later (1 = the next day) and runs for `validDays` days.
+   * At most `maxRedeem` of these vouchers can be used on one later transaction.
+   */
+  | { kind: "voucher"; thresholdCents: Cents; voucherCents: Cents; validAfterDays: number; validDays: number; maxRedeem?: number };
+
+/** What an earned voucher will be, frozen on the order that earned it. */
+export interface VoucherTerms {
+  amountCents: Cents; validAfterDays: number; validDays: number; maxRedeem?: number;
+  /** Who bears the voucher when it is used: the supplier's share in percent (100 = all of it), and the supplier's name. None: the merchant. */
+  supplierPct?: number; funderName?: string;
+}
+
+export type PromoFunder = { kind: "merchant" } | { kind: "supplier"; name?: string } | { kind: "shared"; supplierPct: number; name?: string };
+
+export interface Promotion {
+  id: string;
+  name: string;
+  /** Internal code. */
+  code?: string;
+  mechanic: PromoMechanic;
+  /** The qualifying items (the pool, for multi-buy). */
+  target?: PromoTarget;
+  /** Only for an order with a member attached. */
+  memberOnly?: boolean;
+  /** The most reward units (free or reduced units, or pool sets) one order can earn. */
+  maxPerOrder?: number;
+  /** Counted by the server across orders; the engine is told which promotions have run out. */
+  maxPerCustomer?: number;
+  maxTotal?: number;
+  stackable: boolean;
+  funder: PromoFunder;
+  /** Mandatory. ms since the epoch. */
+  startsAt: number;
+  /** Missing = Ongoing. Excluded: the promotion runs up to, not including, this instant. */
+  endsAt?: number;
+  /** Days of the week it runs on (0 = Sunday). Missing or empty = every day. */
+  days?: number[];
+  /** Time of day it runs, minutes from midnight on the outlet's clock: from (included) to (excluded). */
+  fromMin?: number;
+  toMin?: number;
+  status: "draft" | "active" | "disabled";
+  /** Set by the server when the total redemption limit is reached: it no longer fires anywhere. Cleared when the limit is raised. */
+  usedUp?: boolean;
+  /** Set by the server: 1 when created, one more each time the promotion is changed. A till shows the version it holds, and an order keeps the version that was applied to it. */
+  version?: number;
+}
+
+export type PromoStatus = "draft" | "disabled" | "scheduled" | "active" | "ongoing" | "expired" | "used_up";
+
+/** What the back office shows: Scheduled before its start, Expired after its end, Ongoing when it has no end. */
+export function promotionStatus(p: Pick<Promotion, "status" | "startsAt" | "endsAt" | "usedUp">, at: number): PromoStatus {
+  if (p.status !== "active") return p.status;
+  if (p.usedUp) return "used_up";
+  if (at < p.startsAt) return "scheduled";
+  if (p.endsAt !== undefined && at >= p.endsAt) return "expired";
+  return p.endsAt === undefined ? "ongoing" : "active";
+}
+
+/** Whether it can fire at this instant: active, inside its dates, on one of its days, inside its hours. */
+export function promotionRuns(p: Promotion, at: number, timeZone: string = DEFAULT_TIME_ZONE): boolean {
+  const s = promotionStatus(p, at);
+  if (s !== "active" && s !== "ongoing") return false;
+  const needClock = (p.days && p.days.length > 0) || p.fromMin !== undefined || p.toMin !== undefined;
+  if (!needClock) return true;
+  const local = localParts(at, timeZone);
+  if (p.days && p.days.length > 0 && !p.days.includes(local.day)) return false;
+  const from = p.fromMin ?? 0, to = p.toMin ?? 1440;
+  return from <= to ? local.minutes >= from && local.minutes < to : local.minutes >= from || local.minutes < to;
+}
+
+const whole = (n: unknown, lo: number, hi: number) => typeof n === "number" && Number.isInteger(n) && n >= lo && n <= hi;
+const MAX_CENTS = 100_000_000;
+
+/** Why a promotion cannot be saved, in plain words. Empty = fine. */
+export function validatePromotion(p: Promotion): string[] {
+  const out: string[] = [];
+  if (!p.name?.trim()) out.push("Give the promotion a name.");
+  if (!Number.isFinite(p.startsAt)) out.push("A start date is required.");
+  if (p.endsAt !== undefined && (!Number.isFinite(p.endsAt) || p.endsAt <= p.startsAt)) out.push("The end date must be after the start date. Leave it empty for an ongoing promotion.");
+  if (p.days && p.days.some((d) => !whole(d, 0, 6))) out.push("Days of the week are 0 (Sunday) to 6 (Saturday).");
+  for (const t of [p.fromMin, p.toMin]) if (t !== undefined && !whole(t, 0, 1440)) out.push("Times of day are minutes from midnight, 0 to 1440.");
+  if (p.maxPerOrder !== undefined && !whole(p.maxPerOrder, 1, 9999)) out.push("The limit per order must be a whole number, 1 or more.");
+  if (p.maxPerCustomer !== undefined && !whole(p.maxPerCustomer, 1, 999999)) out.push("The limit per customer must be a whole number, 1 or more.");
+  if (p.maxTotal !== undefined && !whole(p.maxTotal, 1, 99999999)) out.push("The total limit must be a whole number, 1 or more.");
+  if (p.funder?.kind === "shared" && !(typeof p.funder.supplierPct === "number" && p.funder.supplierPct > 0 && p.funder.supplierPct < 100)) out.push("For shared funding, state the supplier's share as a percentage between 0 and 100.");
+  if (!p.funder || !["merchant", "supplier", "shared"].includes(p.funder.kind)) out.push("Say who funds the promotion: the merchant, the supplier, or shared.");
+  const m = p.mechanic;
+  const rate = (pct: unknown) => typeof pct === "number" && pct > 0 && pct <= 100;
+  const money = (c: unknown, min = 1) => whole(c, min, MAX_CENTS);
+  const oneOf = (pct: unknown, amt: unknown) => (pct !== undefined) !== (amt !== undefined) && (pct !== undefined ? rate(pct) : money(amt));
+  switch (m?.kind) {
+    case "discount":
+      if (m.scope !== "item" && m.scope !== "bill") out.push("Choose item level or whole bill.");
+      if (!oneOf(m.percent, m.amountCents)) out.push("Give either a percentage (up to 100) or an amount off.");
+      break;
+    case "reprice":
+      if (!money(m.priceCents, 0)) out.push("Give the set price.");
+      break;
+    case "bxgy":
+      if (!whole(m.buy, 1, 99) || !whole(m.get, 1, 99)) out.push("Buy and get quantities must be whole numbers, 1 or more.");
+      if (!rate(m.percentOff)) out.push("The reward is a percentage off, up to 100 (100 = free).");
+      if (m.freeRule !== "cheapest" && m.freeRule !== "named") out.push("Choose the free-unit rule: cheapest free, or a named free product.");
+      if (m.freeRule === "named" && !m.namedProductId) out.push("Choose the product that is given free.");
+      if (m.freeRule === "named" && m.percentOff !== 100) out.push("A named product is given free (100% off).");
+      break;
+    case "pool":
+      if (!whole(m.qty, 2, 99)) out.push("A pool needs a quantity of 2 or more.");
+      if (!money(m.priceCents, 0)) out.push("Give the price for the set.");
+      break;
+    case "spend":
+      if (!money(m.thresholdCents)) out.push("Give the amount to spend.");
+      if (!oneOf(m.percent, m.amountCents)) out.push("Give either a percentage (up to 100) or an amount off.");
+      break;
+    case "voucher":
+      if (!money(m.thresholdCents)) out.push("Give the amount to spend.");
+      if (!money(m.voucherCents)) out.push("Give the value of the voucher.");
+      if (!whole(m.validAfterDays, 1, 365)) out.push("A voucher is never valid on the same visit: it starts 1 or more days later.");
+      if (!whole(m.validDays, 1, 3650)) out.push("Say for how many days the voucher is valid.");
+      if (m.maxRedeem !== undefined && !whole(m.maxRedeem, 1, 99)) out.push("The most vouchers per transaction must be a whole number, 1 or more.");
+      break;
+    case "pwp":
+      if (!money(m.thresholdCents)) out.push("Give the amount to spend.");
+      if (!money(m.priceCents, 0)) out.push("Give the special price.");
+      if (!(p.target?.productIds?.length || p.target?.categories?.length)) out.push("Choose the items that are unlocked at the special price.");
+      break;
+    default:
+      out.push("Choose what the promotion does.");
+  }
+  return out;
+}
+
+export interface PromoLine {
+  /** Any stable key for the line (its line id). */
+  key: string;
+  productId: string;
+  category?: string;
+  unitCents: Cents;
+  qty: number;
+}
+
+export interface PromoContext {
+  at: number;
+  timeZone?: string;
+  /** A member is attached to the order. */
+  member?: boolean;
+  /** The normal price of a product here, for a named free product that is not in the basket. Missing = it is not sold here, so it is not given. */
+  priceOf?: (productId: string) => Cents | undefined;
+  /** Promotions that reached a redemption limit (counted by the server). */
+  exhausted?: ReadonlySet<string>;
+}
+
+export interface PromoApplied {
+  promotionId: string;
+  name: string;
+  kind: PromoMechanic["kind"];
+  /** What it took off lines already in the basket. Equals the sum of `lines`. */
+  savingCents: Cents;
+  /** The saving, allocated onto the lines it came from. */
+  lines: Array<{ key: string; cents: Cents }>;
+  /** Multi-buy and pools: every line of the qualifying set (the units bought and the units rewarded). A split bill keeps them on one check unless the merchant allows sharing. */
+  set?: string[];
+  /** A bounce-back voucher this order earns when it is paid (it takes nothing off this order). */
+  voucher?: VoucherTerms;
+  /** Named free products added at 0, with what they would have cost. */
+  gifts?: Array<{ productId: string; qty: number; valueCents: Cents }>;
+  /** Re-price: the lines ring at this unit price (the receipt shows the price, not a discount line). */
+  repriceTo?: Cents;
+  /** Who bears the saving (gifts included): the merchant's part and the supplier's part. */
+  merchantCents: Cents;
+  supplierCents: Cents;
+}
+
+export interface PromoResult {
+  applied: PromoApplied[];
+  /** Taken off the lines in the basket. */
+  savingCents: Cents;
+  /** The value of free products added at 0. */
+  giftCents: Cents;
+  /** Per line key: its saving, and what is left of it. */
+  lines: Record<string, { savingCents: Cents; netCents: Cents }>;
+  /** Items after promotions (free added products are 0, so they change nothing). */
+  itemsCents: Cents;
+  /** Promotions that qualified but did not apply because another way saved the customer more. */
+  lost: Array<{ promotionId: string; name: string; savingCents: Cents }>;
+  /** Purchase-with-purchase the basket has unlocked and not fully taken: what the cashier can offer. Nothing below the threshold. */
+  offers: Array<{ promotionId: string; name: string; priceCents: Cents; left: number | null; productIds: string[]; categories: string[] }>;
+}
+
+/**
+ * Share `total` across `weights` in whole cents: proportional, each share rounded, the remainder on the largest weight, no share above its
+ * weight when `cap` is set. The shares sum exactly to `total` (or to the sum of the weights when that is less and `cap` is set).
+ */
+export function allocate(total: Cents, weights: readonly number[], cap = true): number[] {
+  const sum = weights.reduce((n, w) => n + Math.max(0, w), 0);
+  if (sum <= 0 || total <= 0) return weights.map(() => 0);
+  const t = cap ? Math.min(total, sum) : total;
+  const out = weights.map((w) => (w > 0 ? Math.round((t * w) / sum) : 0));
+  let largest = 0;
+  for (let i = 1; i < weights.length; i++) if (weights[i]! > weights[largest]!) largest = i;
+  out[largest]! += t - out.reduce((n, v) => n + v, 0);
+  if (cap) {
+    // A rounding cent can push a share over its line: move the excess to lines with room.
+    let excess = 0;
+    for (let i = 0; i < out.length; i++) { const over = out[i]! - Math.max(0, weights[i]!); if (over > 0) { out[i]! -= over; excess += over; } if (out[i]! < 0) { excess += out[i]!; out[i] = 0; } }
+    for (let i = 0; i < out.length && excess !== 0; i++) {
+      const room = Math.max(0, weights[i]!) - out[i]!;
+      const move = excess > 0 ? Math.min(room, excess) : Math.max(-out[i]!, excess);
+      out[i]! += move; excess -= move;
+    }
+  }
+  return out;
+}
+
+interface Unit { key: string; productId: string; value: number; used: boolean }
+interface Work { lines: PromoLine[]; net: Map<string, number>; units: Unit[] }
+type Fired = Omit<PromoApplied, "merchantCents" | "supplierCents">;
+
+const qualifies = (t: PromoTarget | undefined, l: { productId: string; category?: string }) => {
+  const ids = t?.productIds ?? [], cats = t?.categories ?? [];
+  if (!ids.length && !cats.length) return true;
+  return ids.includes(l.productId) || (l.category !== undefined && cats.includes(l.category));
+};
+
+const STEP: Record<string, number> = { bxgy: 1, pool: 1, "discount:item": 2, reprice: 2, spend: 3, pwp: 3, "discount:bill": 4 };
+const stepOf = (p: Promotion) => STEP[p.mechanic.kind === "discount" ? `discount:${p.mechanic.scope}` : p.mechanic.kind] ?? 9;
+
+const byKey = (shares: Array<{ key: string; cents: number }>) => {
+  const m = new Map<string, number>();
+  for (const s of shares) if (s.cents > 0) m.set(s.key, (m.get(s.key) ?? 0) + s.cents);
+  return [...m].map(([key, cents]) => ({ key, cents }));
+};
+
+/** What one multi-buy promotion would do with the units not yet in another set. Nothing is changed; `take` marks the units it uses. */
+function multiBuy(p: Promotion, w: Work, ctx: PromoContext): { fired: Fired; take: Unit[] } | null {
+  const m = p.mechanic;
+  const pool = w.units.filter((u) => !u.used && u.value > 0 && qualifies(p.target, { productId: u.productId, category: w.lines.find((l) => l.key === u.key)?.category }));
+  const cap = p.maxPerOrder ?? Infinity;
+  const base = { promotionId: p.id, name: p.name, kind: m.kind };
+  if (m.kind === "pool") {
+    const sorted = [...pool].sort((a, b) => b.value - a.value);
+    const shares: Array<{ key: string; cents: number }> = [];
+    const take: Unit[] = [];
+    for (let i = 0, sets = 0; i + m.qty <= sorted.length && sets < cap; i += m.qty, sets++) {
+      const set = sorted.slice(i, i + m.qty);
+      const sum = set.reduce((n, u) => n + u.value, 0);
+      if (sum <= m.priceCents) break; // sorted by price: no later set is dearer
+      allocate(sum - m.priceCents, set.map((u) => u.value)).forEach((c, j) => shares.push({ key: set[j]!.key, cents: c }));
+      take.push(...set);
+    }
+    const lines = byKey(shares);
+    const saving = lines.reduce((n, s) => n + s.cents, 0);
+    return saving > 0 ? { fired: { ...base, savingCents: saving, lines }, take } : null;
+  }
+  if (m.kind !== "bxgy") return null;
+  const asc = [...pool].sort((a, b) => a.value - b.value);
+  if (m.freeRule === "cheapest") {
+    // Sets are made from the dearest units down, and the cheapest of EACH set is the reward. Adding an item can then never make the
+    // bill worse (taking the cheapest units of the whole basket would let a few cheap extras replace dear free ones).
+    const desc = [...asc].reverse();
+    const size = m.buy + m.get;
+    const rewarded: Unit[] = [], bought: Unit[] = [];
+    for (let i = 0; i + size <= desc.length && rewarded.length < cap; i += size) {
+      const set = desc.slice(i, i + size);
+      const give = set.slice(m.buy).slice(-Math.min(m.get, cap - rewarded.length));
+      rewarded.push(...give);
+      bought.push(...set.filter((u) => !give.includes(u)));
+    }
+    if (!rewarded.length) return null;
+    const lines = byKey(rewarded.map((u) => ({ key: u.key, cents: Math.round((u.value * m.percentOff) / 100) })));
+    const saving = lines.reduce((n, s) => n + s.cents, 0);
+    return saving > 0 ? { fired: { ...base, savingCents: saving, lines }, take: [...rewarded, ...bought] } : null;
+  }
+  // Named free product: one already in the basket becomes free; otherwise it is added at 0.
+  const named = m.namedProductId!;
+  const have = w.units.filter((u) => !u.used && u.value > 0 && u.productId === named).sort((a, b) => a.value - b.value);
+  const price = have[0]?.value ?? ctx.priceOf?.(named);
+  if (price === undefined) return null;
+  for (let g = Math.min(Math.floor(pool.length / m.buy) * m.get, cap); g >= 1; g--) {
+    const sets = Math.ceil(g / m.get);
+    // A unit made free does not also count as bought. Make as many of the customer's own named units free as leaves enough paid units;
+    // the rest of the gifts are added at 0.
+    for (let e = Math.min(g, have.length); e >= 0; e--) {
+      const fromBasket = have.slice(0, e);
+      const buyers = pool.filter((u) => !fromBasket.includes(u));
+      if (buyers.length < sets * m.buy) continue;
+      const lines = byKey(fromBasket.map((u) => ({ key: u.key, cents: u.value })));
+      const added = g - e;
+      const bought = [...buyers].sort((a, b) => b.value - a.value).slice(0, sets * m.buy);
+      return {
+        fired: { ...base, savingCents: lines.reduce((n, s) => n + s.cents, 0), lines, ...(added > 0 ? { gifts: [{ productId: named, qty: added, valueCents: added * price }] } : {}) },
+        take: [...fromBasket, ...bought],
+      };
+    }
+  }
+  return null;
+}
+
+const worth = (f: Fired) => f.savingCents + (f.gifts ?? []).reduce((n, g) => n + g.valueCents, 0);
+
+/** Run a set of promotions that may apply together through the fixed order. */
+function run(promos: readonly Promotion[], lines: readonly PromoLine[], ctx: PromoContext): Fired[] {
+  const live = lines.filter((l) => l.qty > 0 && l.unitCents >= 0);
+  const w: Work = {
+    lines: [...live],
+    net: new Map(live.map((l) => [l.key, l.unitCents * l.qty])),
+    units: live.flatMap((l) => Array.from({ length: l.qty }, () => ({ key: l.key, productId: l.productId, value: l.unitCents, used: false }))),
+  };
+  const out: Fired[] = [];
+  const apply = (f: Fired) => {
+    for (const s of f.lines) w.net.set(s.key, Math.max(0, (w.net.get(s.key) ?? 0) - s.cents));
+    out.push(f);
+  };
+  const ordered = [...promos].sort((a, b) => stepOf(a) - stepOf(b) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+  // Step 1: multi-buy and pools. A unit belongs to one set only; the promotion that saves most takes its units first.
+  const multi = ordered.filter((p) => stepOf(p) === 1);
+  for (let left = [...multi]; left.length; ) {
+    let best: { p: Promotion; r: NonNullable<ReturnType<typeof multiBuy>> } | null = null;
+    for (const p of left) {
+      const r = multiBuy(p, w, ctx);
+      if (r && (!best || worth(r.fired) > worth(best.r.fired))) best = { p, r };
+    }
+    if (!best) break;
+    for (const u of best.r.take) u.used = true;
+    apply({ ...best.r.fired, set: [...new Set(best.r.take.map((u) => u.key))] });
+    left = left.filter((p) => p !== best!.p);
+  }
+
+  for (const p of ordered.filter((x) => stepOf(x) > 1)) {
+    const m = p.mechanic;
+    const base = { promotionId: p.id, name: p.name, kind: m.kind };
+    const mine = w.lines.filter((l) => qualifies(p.target, l) && (w.net.get(l.key) ?? 0) > 0);
+    if (!mine.length) continue;
+    if (m.kind === "pwp") {
+      // The spend is counted on everything else in the order, as it stands at this step; the unlocked items never count towards it.
+      const spent = w.lines.filter((l) => !qualifies(p.target, l)).reduce((n, l) => n + (w.net.get(l.key) ?? 0), 0);
+      if (spent < m.thresholdCents) continue;
+      let left = p.maxPerOrder ?? Infinity;
+      const alloc: Array<{ key: string; cents: number }> = [];
+      for (const l of mine) {
+        const n = Math.min(l.qty, left);
+        if (n <= 0) break;
+        const cents = Math.max(0, Math.round((w.net.get(l.key)! * n) / l.qty) - m.priceCents * n);
+        if (cents > 0) { alloc.push({ key: l.key, cents }); left -= n; }
+      }
+      const saving = alloc.reduce((n, s) => n + s.cents, 0);
+      if (saving > 0) apply({ ...base, savingCents: saving, lines: alloc, repriceTo: m.priceCents });
+      continue;
+    }
+    const nets = mine.map((l) => w.net.get(l.key)!);
+    const running = nets.reduce((n, v) => n + v, 0);
+    let shares: number[] = [];
+    if (m.kind === "reprice") {
+      shares = mine.map((l, i) => Math.max(0, nets[i]! - m.priceCents * l.qty));
+    } else if (m.kind === "discount" && m.scope === "item") {
+      shares = mine.map((l, i) => Math.min(nets[i]!, m.percent !== undefined ? Math.round((nets[i]! * m.percent) / 100) : (m.amountCents ?? 0) * l.qty));
+    } else if (m.kind === "spend" || (m.kind === "discount" && m.scope === "bill")) {
+      if (m.kind === "spend" && running < m.thresholdCents) continue;
+      const off = m.percent !== undefined ? Math.round((running * m.percent) / 100) : (m.amountCents ?? 0);
+      shares = allocate(off, nets);
+    }
+    const alloc = mine.map((l, i) => ({ key: l.key, cents: shares[i] ?? 0 })).filter((s) => s.cents > 0);
+    const saving = alloc.reduce((n, s) => n + s.cents, 0);
+    if (saving > 0) apply({ ...base, savingCents: saving, lines: alloc, ...(m.kind === "reprice" ? { repriceTo: m.priceCents } : {}) });
+  }
+  return out;
+}
+
+/** Which promotions fire on a basket, what each takes off which line, and what is left. */
+export function evaluatePromotions(lines: readonly PromoLine[], promotions: readonly Promotion[], ctx: PromoContext): PromoResult {
+  const can = promotions.filter((p) => promotionRuns(p, ctx.at, ctx.timeZone) && (!p.memberOnly || ctx.member) && !ctx.exhausted?.has(p.id) && validatePromotion(p).length === 0);
+  const total = (fs: Fired[]) => fs.reduce((n, f) => n + worth(f), 0);
+  // The stackable set together, against each non-stackable promotion alone: the larger saving applies (Ruling 2). On a tie the stackable set stays.
+  // A voucher promotion takes nothing off this order, so it never competes with the discounts: it is judged afterwards.
+  const earners = can.filter((p) => p.mechanic.kind === "voucher");
+  const discounts = can.filter((p) => p.mechanic.kind !== "voucher");
+  let best = run(discounts.filter((p) => p.stackable), lines, ctx);
+  const tried: Fired[][] = [best];
+  for (const p of discounts.filter((x) => !x.stackable).sort((a, b) => (a.id < b.id ? -1 : 1))) {
+    const alone = run([p], lines, ctx);
+    tried.push(alone);
+    if (total(alone) > total(best)) best = alone;
+  }
+  const lost = tried.filter((t) => t !== best).flat().filter((f) => worth(f) > 0).map((f) => ({ promotionId: f.promotionId, name: f.name, savingCents: worth(f) }));
+  const funderOf = new Map(promotions.map((p) => [p.id, p.funder]));
+  const applied: PromoApplied[] = best.map((f) => {
+    const fund = funderOf.get(f.promotionId) ?? { kind: "merchant" as const };
+    const all = worth(f);
+    const supplierCents = fund.kind === "supplier" ? all : fund.kind === "shared" ? Math.round((all * fund.supplierPct) / 100) : 0;
+    return { ...f, merchantCents: all - supplierCents, supplierCents };
+  });
+  const out: PromoResult["lines"] = {};
+  for (const l of lines) if (l.qty > 0) out[l.key] = { savingCents: 0, netCents: l.unitCents * l.qty };
+  for (const a of applied) for (const s of a.lines) { const o = out[s.key]; if (o) { o.savingCents += s.cents; o.netCents -= s.cents; } }
+  const savingCents = applied.reduce((n, a) => n + a.savingCents, 0);
+  // Bounce-back vouchers: the qualifying spend is what is left of the qualifying items after every promotion on this order.
+  for (const p of earners) {
+    const m = p.mechanic;
+    if (m.kind !== "voucher") continue;
+    const spent = lines.filter((l) => l.qty > 0 && qualifies(p.target, l)).reduce((n, l) => n + (out[l.key]?.netCents ?? 0), 0);
+    if (spent >= m.thresholdCents) applied.push({ promotionId: p.id, name: p.name, kind: "voucher", savingCents: 0, lines: [], voucher: { amountCents: m.voucherCents, validAfterDays: m.validAfterDays, validDays: m.validDays, ...(m.maxRedeem ? { maxRedeem: m.maxRedeem } : {}), ...(p.funder.kind === "supplier" ? { supplierPct: 100 } : p.funder.kind === "shared" ? { supplierPct: p.funder.supplierPct } : {}), ...(p.funder.kind !== "merchant" && p.funder.name?.trim() ? { funderName: p.funder.name.trim() } : {}) }, merchantCents: 0, supplierCents: 0 });
+  }
+  return {
+    applied,
+    savingCents,
+    giftCents: applied.reduce((n, a) => n + (a.gifts ?? []).reduce((k, g) => k + g.valueCents, 0), 0),
+    lines: out,
+    itemsCents: Object.values(out).reduce((n, o) => n + o.netCents, 0),
+    lost,
+    offers: can.flatMap((p) => {
+      if (p.mechanic.kind !== "pwp" || (!p.stackable && best.length > 0 && !best.some((f) => f.promotionId === p.id))) return [];
+      const live = lines.filter((l) => l.qty > 0);
+      const spent = live.filter((l) => !qualifies(p.target, l)).reduce((n, l) => n + (out[l.key]?.netCents ?? 0), 0);
+      const taken = live.filter((l) => qualifies(p.target, l)).reduce((n, l) => n + l.qty, 0);
+      const left = p.maxPerOrder === undefined ? null : Math.max(0, p.maxPerOrder - taken);
+      return spent >= p.mechanic.thresholdCents && left !== 0 ? [{ promotionId: p.id, name: p.name, priceCents: p.mechanic.priceCents, left, productIds: p.target?.productIds ?? [], categories: p.target?.categories ?? [] }] : [];
+    }),
+  };
+}
+
+/** One promotion as it is frozen on an order (events.ts OrderPromo), from the engine's result. */
+export function toOrderPromos(r: PromoResult, promotions: readonly Promotion[]): Array<{ promotionId: string; name: string; kind: string; savingCents: Cents; lines: Array<{ lineId: string; cents: Cents }>; setLineIds?: string[]; giftCents?: Cents; repriceTo?: Cents; voucher?: VoucherTerms; merchantCents: Cents; supplierCents: Cents; funderName?: string; version?: number }> {
+  return r.applied.map((a) => {
+    const def = promotions.find((p) => p.id === a.promotionId);
+    const f = def?.funder;
+    const gift = (a.gifts ?? []).reduce((n, g) => n + g.valueCents, 0);
+    const name = f && f.kind !== "merchant" ? f.name?.trim() : undefined;
+    return { promotionId: a.promotionId, name: a.name, kind: a.kind, savingCents: a.savingCents, lines: a.lines.map((l) => ({ lineId: l.key, cents: l.cents })), ...(a.set?.length ? { setLineIds: a.set } : {}), ...(gift ? { giftCents: gift } : {}), ...(a.repriceTo !== undefined ? { repriceTo: a.repriceTo } : {}), ...(a.voucher ? { voucher: a.voucher } : {}), merchantCents: a.merchantCents, supplierCents: a.supplierCents, ...(name ? { funderName: name } : {}), ...(def?.version ? { version: def.version } : {}) };
+  });
+}
+
+/**
+ * The promotions for a basket of order or bag lines. A free product a promotion added (`promoGift`) is left out of the basket, so it never
+ * earns anything itself; `gifts` says which free products the basket should now carry.
+ */
+export function promotionsForBasket(
+  lines: ReadonlyArray<{ lineId: string; productId: string; unitCents: Cents; qty: number; promoGift?: string }>,
+  promotions: readonly Promotion[] | undefined,
+  categoryOf: (productId: string) => string | undefined,
+  ctx: PromoContext,
+): PromoResult & { gifts: Array<{ promotionId: string; productId: string; qty: number }> } {
+  const basket = lines.filter((l) => !l.promoGift && l.qty > 0).map((l) => ({ key: l.lineId, productId: l.productId, category: categoryOf(l.productId), unitCents: l.unitCents, qty: l.qty }));
+  const r = evaluatePromotions(basket, promotions ?? [], ctx);
+  return { ...r, gifts: r.applied.flatMap((a) => (a.gifts ?? []).map((g) => ({ promotionId: a.promotionId, productId: g.productId, qty: g.qty }))) };
+}
+
+/** A promotion from untrusted input, with only the fields the engine knows. Null when it has no usable shape; `validatePromotion` then says what is wrong with the rest. */
+export function cleanPromotion(x: unknown): Promotion | null {
+  if (!x || typeof x !== "object") return null;
+  const b = x as Record<string, unknown>;
+  const m = b.mechanic as Record<string, unknown> | undefined;
+  if (typeof b.id !== "string" || !m || typeof m !== "object") return null;
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+  const strs = (v: unknown) => (Array.isArray(v) ? [...new Set(v.filter((s): s is string => typeof s === "string" && !!s.trim()).map((s) => s.trim()))].slice(0, 500) : []);
+  const opt = <K extends string>(k: K, v: number | undefined) => (v !== undefined ? ({ [k]: v } as Record<K, number>) : ({} as Record<K, number>));
+  let mechanic: PromoMechanic;
+  switch (m.kind) {
+    case "discount": mechanic = { kind: "discount", scope: m.scope === "bill" ? "bill" : "item", ...opt("percent", num(m.percent)), ...opt("amountCents", num(m.amountCents)) }; break;
+    case "reprice": mechanic = { kind: "reprice", priceCents: num(m.priceCents) ?? -1 }; break;
+    case "bxgy": mechanic = { kind: "bxgy", buy: num(m.buy) ?? 0, get: num(m.get) ?? 0, percentOff: num(m.percentOff) ?? 100, freeRule: m.freeRule === "named" ? "named" : "cheapest", ...(m.freeRule === "named" && typeof m.namedProductId === "string" ? { namedProductId: m.namedProductId } : {}) }; break;
+    case "pool": mechanic = { kind: "pool", qty: num(m.qty) ?? 0, priceCents: num(m.priceCents) ?? -1 }; break;
+    case "voucher": mechanic = { kind: "voucher", thresholdCents: num(m.thresholdCents) ?? 0, voucherCents: num(m.voucherCents) ?? 0, validAfterDays: num(m.validAfterDays) ?? 1, validDays: num(m.validDays) ?? 14, ...opt("maxRedeem", num(m.maxRedeem)) }; break;
+    case "pwp": mechanic = { kind: "pwp", thresholdCents: num(m.thresholdCents) ?? 0, priceCents: num(m.priceCents) ?? -1 }; break;
+    case "spend": mechanic = { kind: "spend", thresholdCents: num(m.thresholdCents) ?? 0, ...opt("percent", num(m.percent)), ...opt("amountCents", num(m.amountCents)) }; break;
+    default: return null;
+  }
+  const t = (b.target ?? {}) as Record<string, unknown>;
+  const productIds = strs(t.productIds), categories = strs(t.categories);
+  const f = (b.funder ?? {}) as Record<string, unknown>;
+  const fname = typeof f.name === "string" && f.name.trim() ? { name: f.name.trim().slice(0, 80) } : {};
+  const funder: PromoFunder = f.kind === "supplier" ? { kind: "supplier", ...fname } : f.kind === "shared" ? { kind: "shared", supplierPct: num(f.supplierPct) ?? 0, ...fname } : { kind: "merchant" };
+  const days = Array.isArray(b.days) ? [...new Set(b.days.filter((d): d is number => typeof d === "number"))].sort() : [];
+  return {
+    id: b.id,
+    name: String(b.name ?? "").trim().slice(0, 80),
+    ...(typeof b.code === "string" && b.code.trim() ? { code: b.code.trim().slice(0, 40) } : {}),
+    mechanic,
+    ...(productIds.length || categories.length ? { target: { ...(productIds.length ? { productIds } : {}), ...(categories.length ? { categories } : {}) } } : {}),
+    ...(b.memberOnly === true ? { memberOnly: true } : {}),
+    ...opt("maxPerOrder", num(b.maxPerOrder)), ...opt("maxPerCustomer", num(b.maxPerCustomer)), ...opt("maxTotal", num(b.maxTotal)),
+    stackable: b.stackable !== false,
+    funder,
+    startsAt: num(b.startsAt) ?? NaN,
+    ...opt("endsAt", num(b.endsAt)),
+    ...(days.length ? { days } : {}),
+    ...opt("fromMin", num(b.fromMin)), ...opt("toMin", num(b.toMin)),
+    status: b.status === "active" || b.status === "disabled" ? b.status : "draft",
+    ...(b.usedUp === true ? { usedUp: true } : {}),
+  };
+}
+
+/** The real examples the setup opens from (handbook 4.2). */
+export const PROMO_EXAMPLES: ReadonlyArray<{ id: string; title: string; hint: string; mechanic: PromoMechanic; days?: number[]; fromMin?: number; toMin?: number }> = [
+  { id: "b2g1", title: "Buy 2 Get 1 Free on drinks", hint: "Buy X Get Y", mechanic: { kind: "bxgy", buy: 2, get: 1, percentOff: 100, freeRule: "cheapest" } },
+  { id: "pool", title: "Any 3 for $10", hint: "Mix and match", mechanic: { kind: "pool", qty: 3, priceCents: 1000 } },
+  { id: "happy", title: "3 to 7 pm, 20% off", hint: "Scheduled discount", mechanic: { kind: "discount", scope: "item", percent: 20 }, fromMin: 900, toMin: 1140 },
+  { id: "spend", title: "Spend $50, get $5 off", hint: "Spend threshold", mechanic: { kind: "spend", thresholdCents: 5000, amountCents: 500 } },
+  { id: "bill", title: "10% off the whole bill on Tuesdays", hint: "Bill discount", mechanic: { kind: "discount", scope: "bill", percent: 10 }, days: [2] },
+  { id: "voucher", title: "Spend $50, get a $5 voucher for next visit", hint: "Bounce-back voucher", mechanic: { kind: "voucher", thresholdCents: 5000, voucherCents: 500, validAfterDays: 1, validDays: 14, maxRedeem: 2 } },
+  { id: "pwp", title: "Spend $25, get a Storage Box for $9.90", hint: "Purchase with purchase", mechanic: { kind: "pwp", thresholdCents: 2500, priceCents: 990 } },
+  { id: "price", title: "Nasi Lemak at $6 this week", hint: "Set price", mechanic: { kind: "reprice", priceCents: 600 } },
+];
+
+/**
+ * The merchant describes a promotion in their own words; this suggests the mechanism that fits, with the numbers it could read. A
+ * suggestion only: the merchant confirms every choice in the guided steps. Null when nothing fits.
+ */
+export function recommendMechanic(text: string): { mechanic: PromoMechanic; why: string } | null {
+  const t = text.toLowerCase().replace(/[,]/g, "");
+  const money = (s: string | undefined) => (s ? Math.round(Number(s) * 100) : undefined);
+  const pct = /(\d{1,3})\s*(%|percent)/.exec(t)?.[1];
+  let m: RegExpExecArray | null;
+  if ((m = /buy\s+(\d+).*?get\s+(\d+)/.exec(t)) || (m = /buy\s+(\d+).*?(free|half)/.exec(t))) {
+    const get = /^\d+$/.test(m[2] ?? "") ? Number(m[2]) : 1;
+    const half = /half|50\s*%/.test(t);
+    return { mechanic: { kind: "bxgy", buy: Number(m[1]), get, percentOff: half ? 50 : pct && !/free/.test(t) ? Number(pct) : 100, freeRule: "cheapest" }, why: "You described buying some to get more free or cheaper: that is Buy X Get Y." };
+  }
+  if ((m = /(?:any\s+)?(\d+)\s+(?:\w+\s+){0,3}?for\s+\$?\s*(\d+(?:\.\d{1,2})?)/.exec(t))) return { mechanic: { kind: "pool", qty: Number(m[1]), priceCents: money(m[2])! }, why: "You described a number of items for one price: that is a mix-and-match pool." };
+  if ((m = /spend\s+\$?\s*(\d+(?:\.\d{1,2})?)/.exec(t))) {
+    const off = /(?:get|save|less)?\s*\$\s*(\d+(?:\.\d{1,2})?)\s*(?:off|discount)/.exec(t.slice(m.index + m[0].length))?.[1];
+    return { mechanic: { kind: "spend", thresholdCents: money(m[1])!, ...(pct ? { percent: Number(pct) } : { amountCents: money(off) ?? 500 }) }, why: "You described a reward for spending an amount in one order: that is a spend threshold." };
+  }
+  if (pct) return { mechanic: { kind: "discount", scope: /bill|everything|storewide|total|whole/.test(t) ? "bill" : "item", percent: Number(pct) }, why: "You described a percentage off: that is a discount." };
+  if ((m = /\$\s*(\d+(?:\.\d{1,2})?)\s*off/.exec(t))) return { mechanic: { kind: "discount", scope: /each|every|per/.test(t) ? "item" : "bill", amountCents: money(m[1])! }, why: "You described an amount off: that is a discount." };
+  if ((m = /(?:at|for|to)\s+\$\s*(\d+(?:\.\d{1,2})?)/.exec(t))) return { mechanic: { kind: "reprice", priceCents: money(m[1])! }, why: "You described an item at a set price: that is a re-price." };
+  return null;
+}
+
+/** One redemption: a promotion on one order, with who bears it. Every row traces to a transaction and a funder (handbook test J3). */
+export interface PromoSettlementRow { orderId: string; billNo?: string; at: number; outletId: string; promotionId: string; name: string; funder: string; discountCents: Cents; merchantCents: Cents; supplierCents: Cents }
+export interface PromoSettlement {
+  rows: PromoSettlementRow[];
+  totalCents: Cents;
+  merchantCents: Cents;
+  supplierCents: Cents;
+  byPromotion: Array<{ promotionId: string; name: string; redemptions: number; discountCents: Cents; merchantCents: Cents; supplierCents: Cents }>;
+  /** What each funder bears: "Merchant", and each supplier by name. A shared promotion appears under both. */
+  byFunder: Array<{ funder: string; cents: Cents }>;
+  byOutlet: Array<{ outletId: string; redemptions: number; discountCents: Cents }>;
+}
+
+/**
+ * The discount report and funder settlement, from what is frozen on each order. A cancelled or voided order counts for nothing. The
+ * discount given is the saving on the lines plus the value of free products added; the three views sum to the same total.
+ */
+export function promoSettlement(orders: ReadonlyArray<{ orderId: string; openedAt: number; queueNumber?: string; stage?: string; voided?: unknown; promos?: ReadonlyArray<{ promotionId: string; name: string; savingCents: Cents; giftCents?: Cents; merchantCents: Cents; supplierCents: Cents; funderName?: string }>; vouchersRedeemed?: ReadonlyArray<{ code: string; amountCents: Cents; promotionId?: string; name?: string; supplierCents?: Cents; funderName?: string }> }>, outletOf: (orderId: string) => string): PromoSettlement {
+  const rows: PromoSettlementRow[] = [];
+  for (const o of orders) {
+    if (o.stage === "cancelled" || o.voided) continue;
+    for (const p of o.promos ?? []) {
+      const discountCents = p.savingCents + (p.giftCents ?? 0);
+      if (discountCents <= 0) continue;
+      rows.push({ orderId: o.orderId, ...(o.queueNumber ? { billNo: o.queueNumber } : {}), at: o.openedAt, outletId: outletOf(o.orderId), promotionId: p.promotionId, name: p.name, funder: p.supplierCents > 0 ? (p.funderName ?? "Supplier") : "Merchant", discountCents, merchantCents: p.merchantCents, supplierCents: p.supplierCents });
+    }
+  }
+  // A voucher costs something on the order it is USED on (the order that earned it gave nothing away). It is borne as its promotion says.
+  for (const o of orders) {
+    if (o.stage === "cancelled" || o.voided) continue;
+    for (const v of o.vouchersRedeemed ?? []) rows.push({ orderId: o.orderId, ...(o.queueNumber ? { billNo: o.queueNumber } : {}), at: o.openedAt, outletId: outletOf(o.orderId), promotionId: v.promotionId ? `voucher:${v.promotionId}` : "voucher-redeemed", name: v.name ? `${v.name}: voucher redeemed (${v.code})` : `Voucher redeemed (${v.code})`, funder: (v.supplierCents ?? 0) > 0 ? (v.funderName ?? "Supplier") : "Merchant", discountCents: v.amountCents, merchantCents: v.amountCents - Math.min(v.amountCents, v.supplierCents ?? 0), supplierCents: Math.min(v.amountCents, v.supplierCents ?? 0) });
+  }
+  const sum = <T,>(xs: T[], f: (x: T) => number) => xs.reduce((n, x) => n + f(x), 0);
+  const group = <K extends string>(key: (r: PromoSettlementRow) => K) => { const m = new Map<K, PromoSettlementRow[]>(); for (const r of rows) m.set(key(r), [...(m.get(key(r)) ?? []), r]); return [...m]; };
+  const funders = new Map<string, number>();
+  for (const r of rows) {
+    if (r.merchantCents) funders.set("Merchant", (funders.get("Merchant") ?? 0) + r.merchantCents);
+    if (r.supplierCents) funders.set(r.funder, (funders.get(r.funder) ?? 0) + r.supplierCents);
+  }
+  return {
+    rows,
+    totalCents: sum(rows, (r) => r.discountCents),
+    merchantCents: sum(rows, (r) => r.merchantCents),
+    supplierCents: sum(rows, (r) => r.supplierCents),
+    byPromotion: group((r) => r.promotionId).map(([promotionId, rs]) => ({ promotionId, name: promotionId === "voucher-redeemed" ? "Vouchers redeemed" : promotionId.startsWith("voucher:") ? `${rs[rs.length - 1]!.name.split(": voucher redeemed")[0]}: vouchers redeemed` : rs[rs.length - 1]!.name, redemptions: rs.length, discountCents: sum(rs, (r) => r.discountCents), merchantCents: sum(rs, (r) => r.merchantCents), supplierCents: sum(rs, (r) => r.supplierCents) })).sort((a, b) => b.discountCents - a.discountCents),
+    byFunder: [...funders].map(([funder, cents]) => ({ funder, cents })).sort((a, b) => b.cents - a.cents),
+    byOutlet: group((r) => r.outletId).map(([outletId, rs]) => ({ outletId, redemptions: rs.length, discountCents: sum(rs, (r) => r.discountCents) })).sort((a, b) => b.discountCents - a.discountCents),
+  };
+}
+
+/**
+ * When a voucher earned by an order paid at `paidAt` can be used: from the start of the day `validAfterDays` days later (never the same
+ * visit) for `validDays` whole days, on the outlet's own calendar. `validTo` is excluded.
+ */
+export function voucherWindow(paidAt: number, terms: Pick<VoucherTerms, "validAfterDays" | "validDays">, timeZone: string = DEFAULT_TIME_ZONE): { validFrom: number; validTo: number } {
+  const d = localParts(paidAt, timeZone);
+  const validFrom = zonedToEpoch(d.y, d.m, d.d + Math.max(1, terms.validAfterDays), 0, timeZone);
+  const f = localParts(validFrom, timeZone);
+  return { validFrom, validTo: zonedToEpoch(f.y, f.m, f.d + Math.max(1, terms.validDays), 0, timeZone) };
+}

@@ -96,7 +96,7 @@ export async function mergeTables(from: OrderState, into: OrderState, byName?: s
   for (const l of from.lines.filter((x) => x.qty > 0)) {
     await record(into.orderId, {
       type: "ItemAdded", lineId: newId(), productId: l.productId, name: l.name, unitCents: l.unitCents, qty: l.qty,
-      ...(l.bcrs !== undefined ? { bcrs: l.bcrs } : {}), ...(l.pointsExempt !== undefined ? { pointsExempt: l.pointsExempt } : {}),
+      ...(l.bcrs !== undefined ? { bcrs: l.bcrs } : {}), ...(l.bcrsUnits ? { bcrsUnits: l.bcrsUnits } : {}), ...(l.pointsExempt !== undefined ? { pointsExempt: l.pointsExempt } : {}),
       ...(l.taxInclusive !== undefined ? { taxInclusive: l.taxInclusive } : {}), ...(l.taxGroup ? { taxGroup: l.taxGroup } : {}),
       ...(l.options ? { options: l.options } : {}), ...(l.build ? { build: l.build } : {}),
       ...(l.course ? { course: l.course } : {}), ...(l.seat ? { seat: l.seat } : {}),

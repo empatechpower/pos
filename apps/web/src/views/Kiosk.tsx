@@ -134,7 +134,13 @@ function KioskSession({ info, catalog, config }: { info: Info; catalog: Catalog;
   const [pts, setPts] = useState<number | "max">(0);
   const [couponId, setCouponId] = useState<string | null>(null);
   const [walletOpen, setWalletOpen] = useState(false);
-  const placed = useRef<{ bag: BagLine[]; pts: number | "max"; couponId: string | null } | null>(null);
+  /** A bounce-back voucher from a receipt, scanned or typed on the checkout screen: it belongs to this order, signed in or not. */
+  const [voucher, setVoucher] = useState<KVoucher | null>(null);
+  const [vOpen, setVOpen] = useState(false);
+  const [vText, setVText] = useState("");
+  const [vMsg, setVMsg] = useState("");
+  const [vBusy, setVBusy] = useState(false);
+  const placed = useRef<{ bag: BagLine[]; pts: number | "max"; couponId: string | null; voucher: KVoucher | null } | null>(null);
   const signinFrom = useRef<Screen>("start");
   const openSignin = (from: Screen) => { signinFrom.current = from; go("signin"); };
   const [startQr, setStartQr] = useState<string | null>(null);
@@ -167,10 +173,29 @@ function KioskSession({ info, catalog, config }: { info: Info; catalog: Catalog;
   const chosenCoupon = member?.coupons.find((c) => c.id === couponId) ?? null;
   const couponAsk = chosenCoupon ? { amountCents: chosenCoupon.amountCents, minSpendCents: chosenCoupon.minSpendCents } : null;
   const canUsePts = !!member && config.rewards.pointsEnabled && member.pointsBalance > 0;
-  const maxQuote = items.length && canUsePts ? quoteOrder(catalog, config, ctx, items, { balance: member!.pointsBalance, requested: null }, couponAsk) : null;
+  const maxQuote = items.length && canUsePts ? quoteOrder(catalog, config, ctx, items, { balance: member!.pointsBalance, requested: null }, couponAsk, voucher?.cents) : null;
   const maxPts = maxQuote?.ok ? maxQuote.priced.pointsUsed : 0;
   const pointsAsk = canUsePts && pts !== 0 && maxPts > 0 ? { balance: member!.pointsBalance, requested: pts === "max" ? null : Math.min(pts, maxPts) } : null;
-  const quote = items.length ? quoteOrder(catalog, config, ctx, items, pointsAsk, couponAsk) : null;
+  const quote = items.length ? quoteOrder(catalog, config, ctx, items, pointsAsk, couponAsk, voucher?.cents) : null;
+  // An emptied bag (the order went, or the kiosk was wiped for the next customer) carries no voucher.
+  useEffect(() => { if (!items.length) { setVoucher(null); setVOpen(false); setVText(""); setVMsg(""); } }, [items.length]);
+  /** Check a scanned or typed voucher code with the shop's server; it is judged again when the order is placed. */
+  const applyVoucher = async () => {
+    if (!vText.trim() || vBusy) return;
+    setVBusy(true);
+    const r = await fetch("/api/shop/promo/validate", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ outletId: info.outletId, channelId, items, code: vText }) }).catch(() => null);
+    const v = r?.ok ? ((await r.json()) as { ok: boolean; voucher?: boolean; code?: string; discountCents?: number; reason?: string; validFrom?: number }) : null;
+    setVBusy(false);
+    if (!v) return setVMsg(tx("Could not check the code. Try again."));
+    if (v.ok && v.voucher && v.code) { setVoucher({ code: v.code, cents: v.discountCents ?? 0 }); setVOpen(false); setVText(""); setVMsg(""); return; }
+    setVMsg(
+      v.reason === "voucher_used" ? tx("That voucher has already been used.")
+      : v.reason === "voucher_voided" ? tx("That voucher was cancelled because the order that earned it was refunded.")
+      : v.reason === "voucher_expired" ? tx("That voucher has expired.")
+      : v.reason === "voucher_not_valid_yet" ? (v.validFrom ? tx("That voucher is not valid yet. It can be used from {day}.", { day: new Date(v.validFrom).toLocaleDateString("en-SG", { timeZone: "Asia/Singapore", day: "numeric", month: "short" }) }) : tx("That voucher is not valid yet."))
+      : tx("That voucher code was not found. Check the code on your receipt."),
+    );
+  };
   const pointsNow = quote?.ok ? quote.priced.pointsUsed : 0;
   const rewardsOn = config.rewards.pointsEnabled || config.rewards.welcomeVoucherCents > 0 || config.rewards.stampCard.enabled;
   const minRedeem = config.pricing.minPointsRedeem;
@@ -345,14 +370,16 @@ function KioskSession({ info, catalog, config }: { info: Info; catalog: Catalog;
       const res = await fetch("/api/shop/orders", {
         method: "POST",
         headers: { "content-type": "application/json", ...(memberToken.current ? { authorization: `Bearer ${memberToken.current}` } : {}) },
-        body: JSON.stringify({ channelId, outletId: info.outletId, items, customerName: member?.name || "Kiosk", customerPhone: "", spot: "", expectedTotalCents: total, ...(pointsAsk && pointsNow > 0 ? { usePoints: pts === "max" || pointsNow < minRedeem || pointsAsk.requested === null ? "max" : pointsAsk.requested } : {}), ...(chosenCoupon ? { couponId: chosenCoupon.id } : {}) }),
+        body: JSON.stringify({ channelId, outletId: info.outletId, items, customerName: member?.name || "Kiosk", customerPhone: "", spot: "", expectedTotalCents: total, ...(pointsAsk && pointsNow > 0 ? { usePoints: pts === "max" || pointsNow < minRedeem || pointsAsk.requested === null ? "max" : pointsAsk.requested } : {}), ...(chosenCoupon ? { couponId: chosenCoupon.id } : {}), ...(voucher ? { promoCode: voucher.code } : {}) }),
       });
       const j = (await res.json().catch(() => ({}))) as { orderId?: string; error?: string; totalCents?: number };
       if (!res.ok || !j.orderId) {
         const e = String(j.error ?? "");
         const bad = (j as { productId?: string }).productId;
+        if (e === "promo_rejected") setVoucher(null);
         setProblem(
-          /coupon_/.test(e) ? tx("That coupon can't be used on this order. Remove it and try again.")
+          e === "promo_rejected" ? tx("That voucher can no longer be used, so it was taken off. Tap Pay again to continue without it.")
+          : /coupon_/.test(e) ? tx("That coupon can't be used on this order. Remove it and try again.")
           : res.status === 401 && memberToken.current ? tx("Your sign-in ran out. Tap the member button to sign in again, or place the order as a guest.")
           : e === "sign_in_to_order" || e === "pay_with_credit" ? tx("This shop takes orders from members only. Please order at the counter.")
           : /table/i.test(e) ? tx("This shop only takes table orders, so the kiosk can't place this order yet. Please order at the counter.")
@@ -367,7 +394,7 @@ function KioskSession({ info, catalog, config }: { info: Info; catalog: Catalog;
       // PayNow: a QR the customer scans with their own banking app. Otherwise they pay at the counter.
       const made = info.payments.paynowQr || (info.payments.online && info.payments.methods.includes("paynow")) ? await makeQr(j.orderId) : null;
       const qr = made?.qr ?? null;
-      placed.current = { bag, pts, couponId };
+      placed.current = { bag, pts, couponId, voucher };
       setOrder({ id: j.orderId, qr, exp: made?.exp ?? null, payId: made?.payId ?? null, view: null, earn: earnPts });
       setBag([]);
       go(qr ? "pay" : "done");
@@ -411,7 +438,7 @@ function KioskSession({ info, catalog, config }: { info: Info; catalog: Catalog;
     setBusy(false);
     if (!r || !r.ok) return setSoon(tx("Something went wrong. Please try again.")); // (paid in the meantime? the watcher below moves on by itself)
     const back = placed.current;
-    if (back) { setBag(back.bag); setPts(back.pts); setCouponId(back.couponId); }
+    if (back) { setBag(back.bag); setPts(back.pts); setCouponId(back.couponId); setVoucher(back.voucher); }
     setOrder(null);
     if (memberToken.current) {
       await fetch("/api/shop/me", { headers: { authorization: `Bearer ${memberToken.current}` } }).then((x) => (x.ok ? x.json() : null)).then((j: { member: { pointsBalance: number }; coupons?: KCoupon[] } | null) => j && setMember((cur) => (cur ? { ...cur, pointsBalance: j.member.pointsBalance, coupons: j.coupons ?? cur.coupons } : cur))).catch(() => undefined);
@@ -543,6 +570,31 @@ function KioskSession({ info, catalog, config }: { info: Info; catalog: Catalog;
               <i aria-hidden>›</i>
             </button>
           )}
+          {bag.length > 0 && (voucher ? (
+            <div className="k-walletrow k-voucher">
+              <span className="k-wic" aria-hidden>🧾</span>
+              <span className="k-wtx"><b>{tx("Voucher")} {voucher.code}</b><small>{tx("{amt} off", { amt: formatMoney(q?.priced.voucherDiscount ?? voucher.cents) })}</small></span>
+              <button className="k-ghost" onClick={() => setVoucher(null)}>{tx("Remove")}</button>
+            </div>
+          ) : vOpen ? (
+            <div className="k-walletrow k-voucher">
+              <span className="k-wtx">
+                <b>{tx("Voucher code")}</b>
+                <span className="k-vrow">
+                  <input autoFocus value={vText} maxLength={30} placeholder={tx("Scan the receipt or type the code")} aria-label={tx("Voucher code")} enterKeyHint="done" autoComplete="off" autoCapitalize="characters" spellCheck={false} onChange={(e) => setVText(e.target.value.toUpperCase())} onKeyDown={(e) => { if (e.key === "Enter") void applyVoucher(); }} />
+                  <button className="k-ghost" disabled={vBusy || !vText.trim()} onClick={() => void applyVoucher()}>{tx("Apply")}</button>
+                  <button className="k-ghost" aria-label={tx("Cancel")} onClick={() => { setVOpen(false); setVText(""); setVMsg(""); }}>✕</button>
+                </span>
+                {vMsg && <small role="status">{vMsg}</small>}
+              </span>
+            </div>
+          ) : (
+            <button className="k-walletrow" onClick={() => setVOpen(true)}>
+              <span className="k-wic" aria-hidden>🧾</span>
+              <span className="k-wtx"><b>{tx("Have a voucher?")}</b><small>{tx("Scan the code on your receipt, or type it in.")}</small></span>
+              <i aria-hidden>›</i>
+            </button>
+          ))}
           {canUsePts && bag.length > 0 && (
             <div className="k-points">
               <h3>{tx("Use your points")}</h3>
@@ -559,7 +611,9 @@ function KioskSession({ info, catalog, config }: { info: Info; catalog: Catalog;
             : <div className="k-guestnote">{tx("Ordering as a guest — sign up as a member to earn")} <b>{earnPts.toLocaleString()}</b> {tx("points on this order.")}</div>)}
           <div className="k-totals">
             <div><span>{tx("Items")}</span><span><RollMoney cents={q?.priced.subtotal ?? 0} /></span></div>
+            {q?.promos.map((p) => (p.savingCents > 0 ? <div className="neg" key={p.promotionId}><span>{p.name}</span><span>−<RollMoney cents={p.savingCents} /></span></div> : null))}
             {q && q.priced.couponDiscount > 0 && <div className="neg"><span>{tx("Coupon")}{chosenCoupon ? ` · ${chosenCoupon.title}` : ""}</span><span>−<RollMoney cents={q.priced.couponDiscount} /></span></div>}
+            {q && q.priced.voucherDiscount > 0 && <div className="neg"><span>{tx("Voucher")}{voucher ? ` · ${voucher.code}` : ""}</span><span>−<RollMoney cents={q.priced.voucherDiscount} /></span></div>}
             {q && q.priced.service > 0 && <div><span>{t("pmService", "Service charge")} ({Math.round(config.pricing.serviceRate * 1000) / 10}%)</span><span><RollMoney cents={q.priced.service} /></span></div>}
             {q && q.priced.gst > 0 && <div><span>{tx("GST")}</span><span><RollMoney cents={q.priced.gst} /></span></div>}
             {q && q.priced.bcrs > 0 && <div><span>{t("bcrsDeposit", "BCRS Deposit")} (+{config.pricing.bcrsDepositCents}c × {q.lines.reduce((n, l) => n + (l.bcrs ? l.qty : 0), 0)})</span><span><RollMoney cents={q.priced.bcrs} /></span></div>}
@@ -618,7 +672,7 @@ function KioskSession({ info, catalog, config }: { info: Info; catalog: Catalog;
     );
   } else {
     const v = order?.view;
-    const paid = !!v && v.paidCents >= v.totalCents && v.totalCents > 0;
+    const paid = !!v && v.paidCents >= v.totalCents; // (nothing to pay counts: a voucher or points covered it all)
     body = (
       <div className="k-done">
         <div className="k-tick">✓</div>
@@ -821,7 +875,7 @@ function KioskMenu({ info, menu, categoryNames, options, channelId, setChannelId
                           <span className="k-p">{formatMoney(lo)}</span>
                         </span>
                         {m.listPriceCents !== undefined && <span className="k-bcrs" title={tx("Member price")}>{tx("Member price")} · <s>{formatMoney(m.listPriceCents)}</s></span>}
-                        {deposit && <span className="k-bcrs">+10c {tx("deposit")}</span>}
+                        {deposit && <span className="k-bcrs">+{10 * (m.bcrsUnits ?? 1)}c {tx("deposit")}</span>}
                         {n > 0 ? <span className="k-cstep" onClick={(e) => e.stopPropagation()}><button aria-label="−" onClick={() => lessOf(m)}>−</button><span>{n}</span><button className="plus" aria-label="+" onClick={() => addQuick(m, 1)}>+</button></span> : <button className="k-add" aria-label={tx("Add")} onClick={(e) => { e.stopPropagation(); addQuick(m, 1); }}>+</button>}
                       </div>
                     </div>
@@ -1000,6 +1054,9 @@ function KioskSignin({ logoUrl, name, onBack, onAttached, corner }: { logoUrl: s
 }
 
 /** The member's coupons and vouchers. A coupon's minimum spend is judged on the items before service charge, tax and deposits, and the card says so. */
+/** A bounce-back voucher on the kiosk order. */
+interface KVoucher { code: string; cents: number }
+
 function WalletSheet({ open, coupons, itemsCents, selected, onPick, onClose }: { open: boolean; coupons: KCoupon[]; itemsCents: number; selected: string | null; onPick: (id: string | null) => void; onClose: () => void }) {
   const box = useDialog(open, onClose);
   if (!open) return null;

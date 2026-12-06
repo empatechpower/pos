@@ -37,7 +37,7 @@ describe("quoteOrder", () => {
 
   it("merges repeated lines and ignores any attempt to supply a price", () => {
     const q = quoteOrder(catalog(), config, ctx("take"), [{ productId: "kaya", qty: 1 }, { productId: "kaya", qty: 2, unitCents: 1 } as never]);
-    expect(q.ok && q.lines).toEqual([{ productId: "kaya", name: "Kaya Toast", unitCents: 200, qty: 3, pointsExempt: undefined, bcrs: false, options: [] }]);
+    expect(q.ok && q.lines).toEqual([{ productId: "kaya", name: "Kaya Toast", unitCents: 200, qty: 3, pointsExempt: undefined, bcrs: false, key: "q0", options: [] }]);
   });
 
   it("freezes the item's deposit setting on the line and charges 10c a unit for it", () => {

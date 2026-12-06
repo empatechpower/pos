@@ -9,6 +9,7 @@ import { PromoPanel } from "./PromoPanel";
 import { ZonesPanel } from "./ZonesPanel";
 import { PromoPricesPanel } from "./PromoPricesPanel";
 import { PriceChangesPanel } from "./PriceChangesPanel";
+import { PromotionsPanel } from "./PromotionsPanel";
 import { hasPerm, authHeader, staffFetch, useStaff } from "../auth";
 import { markDeviceRejected } from "../device";
 
@@ -103,10 +104,10 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
   }
 
   /** Save an item's option groups and combo slots. Returns the reason in plain words when it did not work. */
-  async function saveOptions(productId: string, options: OptionGroup[], bcrs: boolean): Promise<string | null> {
+  async function saveOptions(productId: string, options: OptionGroup[], bcrs: boolean, bcrsUnits: number): Promise<string | null> {
     const p = catalog.products.find((x) => x.id === productId);
     if (!p) return "That item is gone.";
-    const res = await fetch("/api/catalog/products", { method: "POST", headers: { "content-type": "application/json", ...authHeader() }, body: JSON.stringify({ id: p.id, name: p.name, category: p.category, pointsExempt: p.pointsExempt, soldOut: p.soldOut, bcrs, options }) }).catch(() => null);
+    const res = await fetch("/api/catalog/products", { method: "POST", headers: { "content-type": "application/json", ...authHeader() }, body: JSON.stringify({ id: p.id, name: p.name, category: p.category, pointsExempt: p.pointsExempt, soldOut: p.soldOut, bcrs, bcrsUnits, options }) }).catch(() => null);
     if (!res) return "Could not reach the server. Nothing was changed.";
     if (res.status === 401) return "Your session has ended. Sign in again. Nothing was changed.";
     if (!res.ok) {
@@ -275,7 +276,7 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
 
       {editingOptions && (() => {
         const p = catalog.products.find((x) => x.id === editingOptions);
-        return p ? <OptionsEditor product={p} catalog={catalog} onSave={(groups, bcrs) => saveOptions(p.id, groups, bcrs)} onClose={() => setEditingOptions(null)} /> : null;
+        return p ? <OptionsEditor product={p} catalog={catalog} onSave={(groups, bcrs, units) => saveOptions(p.id, groups, bcrs, units)} onClose={() => setEditingOptions(null)} /> : null;
       })()}
 
       {renaming && (() => {
@@ -427,6 +428,7 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
       <ImportPanel catalog={catalog} outletId={outletId} onChanged={() => window.dispatchEvent(new Event("pos:catalog-refresh"))} />
       <StockPanel catalog={catalog} outletId={outletId} />
       <ZonesPanel catalog={catalog} />
+      <PromotionsPanel catalog={catalog} outletId={outletId} />
       <PromoPricesPanel catalog={catalog} />
       <PriceChangesPanel catalog={catalog} />
       <PromoPanel />

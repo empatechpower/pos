@@ -16,6 +16,8 @@ export interface PricingOptions {
   pointsDeductTax: boolean;
   /** Points may also pay the container deposit (off by default: the deposit is refundable cash). */
   pointsDeductDeposit: boolean;
+  /** Ruling 4: split bills may share a single promotion discount (off by default). */
+  splitSharePromo: boolean;
 }
 
 export const optionsOf = (config: BusinessConfig): PricingOptions => ({
@@ -26,6 +28,7 @@ export const optionsOf = (config: BusinessConfig): PricingOptions => ({
   pointsDeductService: config.pricing.pointsDeduct.service,
   pointsDeductTax: config.pricing.pointsDeduct.tax,
   pointsDeductDeposit: config.pricing.pointsDeduct.deposit,
+  splitSharePromo: !!config.pricing.splitSharePromo,
 });
 
 /** Applies one owner setting to the live config. Returns false for a key that is not a pricing option. */
@@ -38,10 +41,11 @@ export function applyOption(config: BusinessConfig, key: string, value: boolean)
     case "pointsDeductService": config.pricing.pointsDeduct = { ...config.pricing.pointsDeduct, service: value }; return true;
     case "pointsDeductTax": config.pricing.pointsDeduct = { ...config.pricing.pointsDeduct, tax: value }; return true;
     case "pointsDeductDeposit": config.pricing.pointsDeduct = { ...config.pricing.pointsDeduct, deposit: value }; return true;
+    case "splitSharePromo": config.pricing.splitSharePromo = value; return true;
     default: return false;
   }
 }
-export const OPTION_KEYS = ["serviceChargeOn", "gstOn", "stackable", "pointsItemsEligibleOnly", "pointsDeductService", "pointsDeductTax", "pointsDeductDeposit"] as const;
+export const OPTION_KEYS = ["serviceChargeOn", "gstOn", "stackable", "pointsItemsEligibleOnly", "pointsDeductService", "pointsDeductTax", "pointsDeductDeposit", "splitSharePromo"] as const;
 
 /** A service charge percentage: 0 to 30, to one decimal place. */
 export const validServiceRatePct = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 30 && Math.round(v * 10) === v * 10;

@@ -1,5 +1,5 @@
 import type { Cents } from "./money.js";
-import { DEFAULT_PRICING, priceOrder, type PricingConfig } from "./pricing.js";
+import { DEFAULT_PRICING, containersPer, priceOrder, type PricingConfig } from "./pricing.js";
 import { shareProRata } from "./tab.js";
 
 /**
@@ -22,8 +22,12 @@ export interface TabLineIn {
   /** Who ordered it ("Pay mine" takes the lines you own). */
   ownerId: string;
   bcrs?: boolean;
+  /** Containers in one of this item (a 6-pack = 6). Missing = 1. */
+  bcrsUnits?: number;
   taxInclusive?: boolean;
   taxGroup?: string;
+  /** What promotions took off this line (its allocated share, frozen on the round's order). The line is worth its price less this. */
+  promoCents?: Cents;
   /** Shared between these people (Share this item). Empty or missing = not shared. */
   sharedWith?: readonly string[];
 }
@@ -77,14 +81,19 @@ export interface TabBill {
 export function tabBill(lines: readonly TabLineIn[], opts: TabOpts, couponCents = 0): TabBill {
   const cfg = opts.pricing ?? DEFAULT_PRICING;
   const r = priceOrder({
-    lines: lines.filter((l) => l.qty > 0).map((l) => ({ name: l.name, unitCents: l.unitCents, qty: l.qty, bcrs: l.bcrs ?? false, taxInclusive: l.taxInclusive, taxGroup: l.taxGroup })),
+    lines: lines.filter((l) => l.qty > 0).map((l) => ({ name: l.name, unitCents: l.unitCents, qty: l.qty, bcrs: l.bcrs ?? false, ...(l.bcrsUnits ? { bcrsUnits: l.bcrsUnits } : {}), taxInclusive: l.taxInclusive, taxGroup: l.taxGroup })),
     fulfilment: "dine_in",
     serviceCharge: opts.serviceCharge,
     coupon: couponCents > 0 ? { amountCents: couponCents, minSpendCents: 0 } : null,
+    promoCents: lines.filter((l) => l.qty > 0).reduce((n, l) => n + lineNetOff(l), 0),
     config: cfg,
   });
-  return { itemsCents: r.subtotal, serviceCents: r.service, taxCents: r.gst, depositCents: r.bcrs, totalCents: r.total, taxIncludedCents: r.taxIncluded, discountCents: r.couponDiscount };
+  // Items are shown after promotions: a promotion belongs to the round it was earned in, so it is already inside each line's worth.
+  return { itemsCents: r.subtotal - r.promoDiscount, serviceCents: r.service, taxCents: r.gst, depositCents: r.bcrs, totalCents: r.total, taxIncludedCents: r.taxIncluded, discountCents: r.couponDiscount };
 }
+
+/** A line's promotion share, never more than the line. */
+const lineNetOff = (l: TabLineIn): Cents => Math.min(Math.max(0, Math.round(l.promoCents ?? 0)), l.unitCents * l.qty);
 
 /** Split `total` into k parts to the cent: the odd cents go to the first parts. */
 function splitCents(total: Cents, k: number): Cents[] {
@@ -99,11 +108,14 @@ export function tabUnits(lines: readonly TabLineIn[], opts: TabOpts): Unit[] {
   const out: Unit[] = [];
   for (const l of [...lines].filter((x) => x.qty > 0).sort((a, b) => a.round - b.round)) {
     const sharers = l.sharedWith && l.sharedWith.length > 1 ? l.sharedWith : null;
+    const off = lineNetOff(l);
     if (!sharers) {
-      for (let i = 0; i < l.qty; i++) out.push({ lineId: l.lineId, idx: i, round: l.round, ownerId: l.ownerId, items: l.unitCents, deposit: l.bcrs ? dep : 0 });
+      // With a promotion on the line, its units share what is left of it (a free unit is worth less to whoever pays it).
+      const worth = off > 0 ? splitCents(l.unitCents * l.qty - off, l.qty) : null;
+      for (let i = 0; i < l.qty; i++) out.push({ lineId: l.lineId, idx: i, round: l.round, ownerId: l.ownerId, items: worth ? worth[i]! : l.unitCents, deposit: l.bcrs ? dep * containersPer(l.bcrsUnits) : 0 });
     } else {
-      const parts = splitCents(l.unitCents * l.qty, sharers.length);
-      sharers.forEach((who, i) => out.push({ lineId: l.lineId, idx: i, round: l.round, ownerId: who, items: parts[i]!, deposit: i === 0 && l.bcrs ? dep * l.qty : 0 }));
+      const parts = splitCents(l.unitCents * l.qty - off, sharers.length);
+      sharers.forEach((who, i) => out.push({ lineId: l.lineId, idx: i, round: l.round, ownerId: who, items: parts[i]!, deposit: i === 0 && l.bcrs ? dep * l.qty * containersPer(l.bcrsUnits) : 0 }));
     }
   }
   return out;

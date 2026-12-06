@@ -2,7 +2,7 @@ import { weightText } from "./weight.js";
 import type { OrderState } from "./events.js";
 import type { BusinessConfig } from "./config.js";
 import { orderTotals } from "./events.js";
-import { totalsLines } from "./pricing.js";
+import { containersPer, totalsLines } from "./pricing.js";
 import { buildTicketLines } from "./builder.js";
 import { optionLines } from "./options.js";
 import { formatMoney } from "./money.js";
@@ -19,6 +19,8 @@ export interface DisplayLine {
   lineCents: number;
   /** The item carries a refundable deposit (shown as a small tag). */
   deposit?: boolean;
+  /** How many containers the deposit is on, when an item holds more than one (a 6-pack). */
+  containers?: number;
 }
 
 export type DisplayMode = "idle" | "sale" | "pay" | "thanks";
@@ -51,7 +53,7 @@ export function toDisplayState(order: OrderState, config: BusinessConfig, opts: 
     .map((l) => {
       const notes = optionLines(l.options).filter((o) => o.startsWith("Note: "));
       const details = l.weight ? [weightText(l.weight), ...optionLines(l.options)] : l.build ? [...buildTicketLines(l.build, false, formatMoney).map((x) => x.trim()), ...notes] : optionLines(l.options);
-      return { qty: l.qty, name: l.name, details, lineCents: l.unitCents * l.qty, ...(l.bcrs ? { deposit: true } : {}) };
+      return { qty: l.qty, name: l.name, details, lineCents: l.unitCents * l.qty, ...(l.bcrs ? { deposit: true, ...(containersPer(l.bcrsUnits) > 1 ? { containers: l.qty * containersPer(l.bcrsUnits) } : {}) } : {}) };
     });
   return {
     mode: lines.length ? (opts.mode ?? "sale") : "idle",

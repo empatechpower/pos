@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { type ChosenOptionInput, applyOutletMenu, applyStockToMenu, orderConsumption, shortfalls, availabilityOf, menuFor, priceBuild, hasBuilder, type BuildInput, type StoredBuild, isValidSlot, pickupSlots, localParts, lastBoundaryAt, menuState, cleanNote, collectionNumber, confirmedPaid, newId, optionLines, orderTotals, totalsLines, queueView, quoteOrder, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type OrderEvent, type OrderState } from "@pos/core";
+import { placeQuote, type ChosenOptionInput, applyOutletMenu, applyStockToMenu, orderConsumption, shortfalls, availabilityOf, menuFor, priceBuild, hasBuilder, type BuildInput, type StoredBuild, isValidSlot, pickupSlots, localParts, lastBoundaryAt, menuState, cleanNote, collectionNumber, confirmedPaid, newId, optionLines, orderTotals, totalsLines, queueView, quoteOrder, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type OrderEvent, type OrderState } from "@pos/core";
 import { audit, type Permission } from "./auth.js";
 import type { BrandStore } from "./brand.js";
 import type { CatalogStore, PgCatalogStore } from "./catalog.js";
@@ -9,6 +9,7 @@ import { balanceOf, creditBlockedFor, creditFrozen, creditSpendable, creditState
 import { FailureLimiter } from "./rateLimit.js";
 import { itemNames, onHandAt, stockVersion } from "./stock.js";
 import { TabError, type TabService } from "./tabs.js";
+import { judgeVoucher, redeemVouchers, type RedeemedVoucher, type VoucherVerdict } from "./vouchers.js";
 import { PROMO_BASIS, claimPromo, judgePromo, promoStacksWithCoupons, releasePromo, type PromoVerdict } from "./promo.js";
 import { normaliseEmail, type MemberStore } from "./members.js";
 import { assignUnassigned, dismissUnassigned, GmailMailbox, listUnassigned, processAlertFor, startAlertWatchMulti, type AlertMailbox, type ApplyPayment } from "./paynowMatcher.js";
@@ -721,17 +722,32 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     if (outlet.mode === "tsr" && !takeawayAtTsr && cat.channels.find((c) => c.id === b.channelId)?.kind !== "dine_in") return reply.code(400).send({ error: "this shop takes dine-in orders only" });
     // A typed promo code is judged here, again, whatever the app showed: on the items subtotal, before service charge, tax and deposits.
     let promo: Extract<PromoVerdict, { ok: true }> | null = null;
+    // The same box takes a bounce-back voucher (the code printed on a receipt). A voucher is not a promo code: it has no minimum, it can go
+    // with a coupon, and it is used once.
+    let voucher: Extract<VoucherVerdict, { ok: true }> | null = null;
     if (typeof b.promoCode === "string" && b.promoCode.trim()) {
+      const vv = await judgeVoucher(d.db, merchantId, b.promoCode, { now: nowMs });
+      if (vv.ok) voucher = vv;
+      else if (vv.reason !== "unknown") return reply.code(400).send({ error: "promo_rejected", reason: `voucher_${vv.reason}` });
+    }
+    if (!voucher && typeof b.promoCode === "string" && b.promoCode.trim()) {
       const base = quoteOrder(cat, cfgOf(outlet.id), { outletId: outlet.id, channelId: b.channelId, member: !!member }, items, null, null);
       if (!base.ok) return reply.code(400).send({ error: base.error, productId: base.productId, ...(base.validation ? { validation: base.validation } : {}) });
-      const verdict = await judgePromo(d.db, merchantId, b.promoCode, { now: nowMs, subtotalCents: base.priced.subtotal, memberId: member?.id ?? null });
+      const verdict = await judgePromo(d.db, merchantId, b.promoCode, { now: nowMs, subtotalCents: base.priced.subtotal - base.priced.promoDiscount, memberId: member?.id ?? null });
       if (!verdict.ok) return reply.code(400).send({ error: "promo_rejected", reason: verdict.reason, ...(verdict.shortfallCents !== undefined ? { shortfallCents: verdict.shortfallCents, minSpendCents: verdict.minSpendCents } : {}) });
       // One code or coupon per order unless the merchant allows both. Points are independent of both.
       if (coupon && !(await promoStacksWithCoupons(d.db, merchantId))) return reply.code(400).send({ error: "one_code_or_coupon" });
       promo = verdict;
     }
     const discountIn = coupon || promo ? { amountCents: (coupon?.amountCents ?? 0) + (promo?.discountCents ?? 0), minSpendCents: coupon?.minSpendCents ?? 0 } : null;
-    const quote = quoteOrder(cat, cfgOf(outlet.id), { outletId: outlet.id, channelId: b.channelId, member: !!member }, items, pointsAsk, discountIn);
+    // A promotion limited per customer: a member who has used it as often as allowed no longer gets it (a guest cannot be counted).
+    let promoExhausted: string[] = [];
+    const perCustomer = (cat.promotions ?? []).filter((x) => x.maxPerCustomer);
+    if (member && perCustomer.length && d.db) {
+      const used = new Map((await d.db.query("SELECT promotion_id, count(*)::int AS n FROM promotion_redemptions WHERE merchant_id=$1 AND member_id=$2 AND promotion_id = ANY($3) GROUP BY promotion_id", [merchantId, member.id, perCustomer.map((x) => x.id)])).rows.map((r) => [r.promotion_id as string, Number(r.n)]));
+      promoExhausted = perCustomer.filter((x) => (used.get(x.id) ?? 0) >= x.maxPerCustomer!).map((x) => x.id);
+    }
+    const quote = quoteOrder(cat, cfgOf(outlet.id), { outletId: outlet.id, channelId: b.channelId, member: !!member, ...(promoExhausted.length ? { promoExhausted } : {}) }, items, pointsAsk, discountIn, voucher?.amountCents);
     if (!quote.ok) return reply.code(400).send({ error: quote.error, productId: quote.productId, ...(quote.validation ? { validation: quote.validation } : {}) });
     // Stock: the whole order is covered or none of it is taken (never a partial deduction). The stock of each ingredient and linked part is counted once.
     const short = shortfalls(orderConsumption(cat, quote.lines), stockNow);
@@ -790,20 +806,20 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     const creditCents = b.payWithCredit && member ? quote.priced.total : 0;
     if (creditCents > 0) {
       const paid = await spendCredit(d.db, { merchantId, customerId: member!.id, amountCents: creditCents, idempotencyKey: `credit-order:${orderId}`, orderId, deviceId: SHOP_DEVICE, outletId: outlet.id, note: "Order paid with credit" });
-      if (!paid.ok) return reply.code(409).send({ error: "not_enough_credit", balanceCents: paid.balanceCents, neededCents: creditCents });
+      if (!paid.ok) return dropAttempt().then(() => reply.code(409).send({ error: "not_enough_credit", balanceCents: paid.balanceCents, neededCents: creditCents }));
     }
     const giveCreditBack = () => (creditCents > 0 ? refundCredit(d.db, { merchantId, customerId: member!.id, amountCents: creditCents, idempotencyKey: `credit-back:${orderId}`, orderId, deviceId: SHOP_DEVICE, outletId: outlet.id, note: "Order not placed" }) : Promise.resolve());
     const pointsUsed = quote.priced.pointsUsed;
     if (member && pointsUsed > 0) {
       // Spent before the order exists, atomically: two orders cannot spend the same points.
       const spent = await members!.post(member.id, "redeem", -pointsUsed, `redeem:${orderId}`, { orderId });
-      if (!spent) { await giveCreditBack(); return reply.code(409).send({ error: "not_enough_points", balance: (await members!.byId(member.id))?.pointsBalance ?? 0 }); }
+      if (!spent) { await giveCreditBack(); return dropAttempt().then(async () => reply.code(409).send({ error: "not_enough_points", balance: (await members!.byId(member.id))?.pointsBalance ?? 0 })); }
     }
     const couponUsed = !!coupon && quote.priced.couponDiscount > 0;
     if (member && coupon && couponUsed && !(await members!.useCoupon(member.id, coupon.id, orderId))) {
       if (pointsUsed > 0) await members!.post(member.id, "refund", pointsUsed, `refund:${orderId}`, { orderId });
       await giveCreditBack();
-      return reply.code(409).send({ error: "coupon_not_available" });
+      return dropAttempt().then(() => reply.code(409).send({ error: "coupon_not_available" }));
     }
     if (member) await members!.linkOrder(orderId, member.id, pointsUsed);
     // The code's use is recorded now, with its limits checked once more; if another order took the last use, everything taken so far is given back.
@@ -811,10 +827,25 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     if (promo && promoUsed && !(await claimPromo(d.db, merchantId, promo.promo.code, orderId, member?.id ?? null, Math.min(promo.discountCents, quote.priced.couponDiscount)))) {
       if (member) await members!.reverseForOrder(orderId);
       await giveCreditBack();
-      return reply.code(409).send({ error: "promo_rejected", reason: "usage_exhausted" });
+      return dropAttempt().then(() => reply.code(409).send({ error: "promo_rejected", reason: "usage_exhausted" }));
     }
+    // The voucher is marked used now, once more checked; if it went in the meantime, everything taken so far is given back.
+    let voucherUsed: RedeemedVoucher | null = null;
+    if (voucher && quote.priced.voucherDiscount > 0) {
+      const used = await redeemVouchers(d.db, merchantId, [voucher.code], orderId, Date.now());
+      if (!used.ok) {
+        if (member) await members!.reverseForOrder(orderId);
+        await releasePromo(d.db, merchantId, orderId);
+        await giveCreditBack();
+        return dropAttempt().then(() => reply.code(409).send({ error: "promo_rejected", reason: `voucher_${used.reason}` }));
+      }
+      voucherUsed = used.vouchers[0] ?? null;
+    }
+    const freeVoucher = () => (voucherUsed ? d.db.query("UPDATE promo_vouchers SET status='issued', used_order_id=NULL, used_at=NULL WHERE merchant_id=$1 AND used_order_id=$2 AND status='used'", [merchantId, orderId]) : Promise.resolve());
     let seq = 0;
     const mk = <T extends object>(extra: T) => ({ id: newId(), orderId, deviceId: SHOP_DEVICE, ts, seq: ++seq, ...extra }) as unknown as OrderEvent;
+    const placed = placeQuote(quote);
+    const nothingDue = quote.priced.total === 0 && creditCents === 0 && !tabCtx;
     const events: OrderEvent[] = [
       mk({
         type: "OrderOpened",
@@ -836,8 +867,12 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       // One discount slot on the order: the member's coupon, the typed code, or both (when the merchant allows) read as one line.
       ...(couponUsed || promoUsed ? [mk({ type: "CouponApplied", title: [couponUsed ? coupon!.title : "", promoUsed ? `Code ${promo!.promo.code}` : ""].filter(Boolean).join(" + "), amountCents: quote.priced.couponDiscount, minSpendCents: couponUsed ? coupon!.minSpendCents : 0 })] : []),
       ...(pointsUsed > 0 ? [mk({ type: "PointsRedeemed", points: pointsUsed })] : []),
-      ...quote.lines.map((l) => mk({ type: "ItemAdded", lineId: newId(), productId: l.productId, name: l.name, unitCents: l.unitCents, qty: l.qty, pointsExempt: l.pointsExempt, bcrs: l.bcrs, ...(l.taxInclusive !== undefined ? { taxInclusive: l.taxInclusive } : {}), ...(l.taxGroup ? { taxGroup: l.taxGroup } : {}), ...(l.build ? { build: l.build } : {}), options: l.options.length ? l.options : undefined })),
+      ...(voucherUsed ? [mk({ type: "VoucherRedeemed", ...voucherUsed })] : []),
+      ...placed.lines.map((l) => mk({ type: "ItemAdded", lineId: l.lineId, ...(l.promoGift ? { promoGift: l.promoGift } : {}), productId: l.productId, name: l.name, unitCents: l.unitCents, qty: l.qty, pointsExempt: l.pointsExempt, bcrs: l.bcrs, ...(l.bcrsUnits ? { bcrsUnits: l.bcrsUnits } : {}), ...(l.taxInclusive !== undefined ? { taxInclusive: l.taxInclusive } : {}), ...(l.taxGroup ? { taxGroup: l.taxGroup } : {}), ...(l.build ? { build: l.build } : {}), options: l.options.length ? l.options : undefined })),
+      ...(placed.promos.length ? [mk({ type: "PromotionsApplied", applied: placed.promos })] : []),
       // Paid with the member's credit: the order is paid and accepted at once, so it goes straight to the kitchen.
+      // Nothing left to pay (a voucher, points or a coupon covered all of it): the order is accepted at once too, never left waiting for a payment that cannot come.
+      ...(nothingDue ? [mk({ type: "OrderAccepted" })] : []),
       ...(creditCents > 0 ? [mk({ type: "OrderAccepted" }), mk({ type: "PaymentRecorded", paymentId: `credit:${orderId}`, method: "credit", amountCents: creditCents, confirmed: true })] : []),
     ];
     try {
@@ -845,12 +880,13 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     } catch (err) {
       await giveCreditBack(); // the order was not recorded, so the customer keeps their credit
       await releasePromo(d.db, merchantId, orderId);
+      await freeVoucher();
       throw err;
     }
     let roundNo: number | undefined;
     if (tabCtx) roundNo = await d.tabs!.addRound(tabCtx.tabId, orderId, tabCtx.participantId);
     if (pickupAt !== undefined) await d.db.query("INSERT INTO scheduled_orders (merchant_id, order_id, outlet_id, fire_at) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING", [merchantId, orderId, outlet.id, pickupAt - (outlet.prepMinutes ?? 0) * 60_000]);
-    return { orderId, queueNumber, totalCents: quote.priced.total, pointsUsed, couponDiscountCents: quote.priced.couponDiscount, ...(promoUsed ? { promoCode: promo!.promo.code } : {}), ...(tabCtx ? { tabId: tabCtx.tabId, round: roundNo } : {}), paidWithCreditCents: creditCents, creditBalanceCents: member ? await balanceOf(d.db, merchantId, member.id) : undefined, status: creditCents > 0 ? "queued" : "received" };
+    return { orderId, queueNumber, totalCents: quote.priced.total, pointsUsed, couponDiscountCents: quote.priced.couponDiscount, ...(promoUsed ? { promoCode: promo!.promo.code } : {}), ...(voucherUsed ? { voucherCode: voucherUsed.code, voucherDiscountCents: quote.priced.voucherDiscount } : {}), ...(tabCtx ? { tabId: tabCtx.tabId, round: roundNo } : {}), paidWithCreditCents: creditCents, creditBalanceCents: member ? await balanceOf(d.db, merchantId, member.id) : undefined, status: creditCents > 0 || nothingDue ? "queued" : "received" };
     });
     } catch (e) {
       await dropAttempt();
@@ -1098,7 +1134,11 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     const items = b.items.map((i) => ({ productId: String(i?.productId ?? ""), qty: Number(i?.qty), note: cleanNote(i?.note), build: cleanBuild(i?.build), options: (Array.isArray(i?.options) ? i.options.slice(0, 40) : []).map(cleanPick) }));
     const base = quoteOrder(v.cat, cfgOf(v.outlet.id), { outletId: v.outlet.id, channelId: defaultChannel(v.cat, b.channelId), member: !!member }, items, null, null);
     if (!base.ok) return reply.code(400).send({ error: base.error, productId: base.productId });
-    const verdict = await judgePromo(d.db, merchantId, b.code, { now: v.nowMs, subtotalCents: base.priced.subtotal, memberId: member?.id ?? null });
+    // A bounce-back voucher from a receipt goes in the same box.
+    const vv = await judgeVoucher(d.db, merchantId, b.code, { now: v.nowMs });
+    if (vv.ok) return { ok: true, voucher: true, code: vv.code, title: vv.title, discountCents: vv.amountCents, minSpendCents: 0, basis: PROMO_BASIS, itemsSubtotalCents: base.priced.subtotal };
+    if (vv.reason !== "unknown") return { ok: false, reason: `voucher_${vv.reason}`, ...(vv.validFrom ? { validFrom: vv.validFrom } : {}), basis: PROMO_BASIS };
+    const verdict = await judgePromo(d.db, merchantId, b.code, { now: v.nowMs, subtotalCents: base.priced.subtotal - base.priced.promoDiscount, memberId: member?.id ?? null });
     if (!verdict.ok) return { ok: false, reason: verdict.reason, basis: PROMO_BASIS, ...(verdict.shortfallCents !== undefined ? { minSpendCents: verdict.minSpendCents, shortfallCents: verdict.shortfallCents } : {}) };
     return { ok: true, code: verdict.promo.code, title: verdict.promo.title, discountCents: verdict.discountCents, minSpendCents: verdict.promo.minSpendCents, basis: PROMO_BASIS, itemsSubtotalCents: base.priced.subtotal };
   });

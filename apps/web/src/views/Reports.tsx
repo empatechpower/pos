@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { confirmedPaid, formatMoney, hourly, mixProfit, isFullyPaid, optionLines, orderTotals, productMix, reportWeekday, staffSales, summarize, type BusinessConfig, type Catalog, type OrderState, paymentKey, paymentLabel } from "@pos/core";
+import { confirmedPaid, formatMoney, hourly, mixProfit, isFullyPaid, optionLines, orderTotals, productMix, reportWeekday, staffSales, summarize, type BusinessConfig, type Catalog, type OrderState, type PromoSettlement, paymentKey, paymentLabel } from "@pos/core";
 import { staffFetch } from "../auth";
 import { logView } from "../orderViews";
 import { useOrders } from "../hooks";
@@ -25,9 +25,15 @@ type Detail = { kind: "order"; id: string } | { kind: "product"; name: string } 
 export function Reports({ config, catalog }: { config: BusinessConfig; catalog?: Catalog | null }) {
   const all = useOrders();
   const [credit, setCredit] = useState<CreditRow[] | null>(null);
-  const [tab, setTab] = useState<"overview" | "products" | "orders" | "staff" | "credit">("overview");
+  const [tab, setTab] = useState<"overview" | "products" | "orders" | "staff" | "credit" | "promotions">("overview");
+  const [promoRep, setPromoRep] = useState<(PromoSettlement & { from: string; to: string }) | null>(null);
   const [from, setFrom] = useState(() => dayKey(Date.now()));
   const [to, setTo] = useState(() => dayKey(Date.now()));
+  useEffect(() => {
+    if (tab !== "promotions") return;
+    setPromoRep(null);
+    void (async () => { const a = from <= to ? from : to, b = from <= to ? to : from; const r = await staffFetch(`/api/reports/promotions?from=${a}&to=${b}`); if ("res" in r && r.res.ok) setPromoRep((await r.res.json()) as PromoSettlement & { from: string; to: string }); })();
+  }, [tab, from, to]);
   /** Who owned each shift, for payments taken before payments carried a name. */
   const [shiftNames, setShiftNames] = useState<Map<string, string>>(new Map());
   const [stack, setStack] = useState<Detail[]>([]);
@@ -153,6 +159,7 @@ export function Reports({ config, catalog }: { config: BusinessConfig; catalog?:
               ))}
               <tr><td>Subtotal</td><td className="r">{formatMoney(r.subtotal)}</td></tr>
               {(() => { const t = orderTotals(r.o, config); return (<>
+                {(r.o.promos ?? []).map((p) => (p.savingCents > 0 ? <tr key={p.promotionId}><td>{p.name}</td><td className="r">−{formatMoney(p.savingCents)}</td></tr> : null))}
                 {t.couponDiscount > 0 && <tr><td>Coupon{r.o.coupon ? ` · ${r.o.coupon.title}` : ""}</td><td className="r">−{formatMoney(t.couponDiscount)}</td></tr>}
                 {t.discountCents > 0 && <tr><td>Discount{(r.o.discounts ?? []).length ? ` · ${(r.o.discounts ?? []).map((x) => x.reason).join(", ")}` : ""}</td><td className="r">−{formatMoney(t.discountCents)}</td></tr>}
                 {t.pointsDiscount > 0 && <tr><td>Points ({t.pointsUsed})</td><td className="r">−{formatMoney(t.pointsDiscount)}</td></tr>}
@@ -212,7 +219,9 @@ export function Reports({ config, catalog }: { config: BusinessConfig; catalog?:
   function exportRows(): { name: string; rows: Array<Array<string | number>> } {
     const label = chosen === "range" ? `${from <= to ? from : to}_to_${from <= to ? to : from}` : chosen;
     let rowsOut: Array<Array<string | number>> = [];
-    if (tab === "staff") {
+    if (tab === "promotions") {
+      rowsOut = [["Date", "Bill", "Outlet", "Promotion", "Funder", "Discount (S$)", "Merchant's part (S$)", "Supplier's part (S$)"], ...(promoRep?.rows ?? []).map((r) => [dayKey(r.at), r.billNo ?? r.orderId.slice(0, 8), r.outletId, r.name, r.funder, money(r.discountCents), money(r.merchantCents), money(r.supplierCents)])];
+    } else if (tab === "staff") {
       rowsOut = [["Staff", "Taken (S$)", "Orders", "Average order (S$)", "Cash (S$)", "PayNow (S$)", "Card (S$)", "Credit (S$)", "Refunds approved", "Refunded (S$)", "Discounts given", "Discounted (S$)", "Orders voided", "Voided (S$)", "Net (S$)"],
         ...staffRows.map((r) => [r.name, money(r.takenCents), r.orders, money(r.averageCents), money(r.byMethod.cash ?? 0), money(r.byMethod.paynow ?? 0), money(r.byMethod.card ?? 0), money(r.byMethod.credit ?? 0), r.refunds, money(r.refundedCents), r.discounts, money(r.discountCents), r.voids, money(r.voidedCents), money(r.netCents)])];
     } else if (tab === "products") {
@@ -262,7 +271,7 @@ export function Reports({ config, catalog }: { config: BusinessConfig; catalog?:
         <div className="rp-kpi"><small>Credit left</small><b>{formatMoney(left)}</b><span>{spenders} member{spenders === 1 ? "" : "s"} spent</span></div>
       </div>
       <div className="seg" style={{ margin: "6px 0 10px" }}>
-        {(["overview", "products", "orders", "staff", "credit"] as const).map((t) => <button key={t} className={tab === t ? "on" : ""} aria-pressed={tab === t} onClick={() => setTab(t)}>{t[0]!.toUpperCase() + t.slice(1)}</button>)}
+        {(["overview", "products", "orders", "staff", "credit", "promotions"] as const).map((t) => <button key={t} className={tab === t ? "on" : ""} aria-pressed={tab === t} onClick={() => setTab(t)}>{t[0]!.toUpperCase() + t.slice(1)}</button>)}
       </div>
 
       {tab === "overview" && (
@@ -369,6 +378,34 @@ export function Reports({ config, catalog }: { config: BusinessConfig; catalog?:
             </div>
           )}
         </div>
+      )}
+      {tab === "promotions" && (
+        promoRep === null ? <p className="muted">Loading promotions…</p> : (
+          <>
+            <div className="rp-card"><h3>Promotions given, {promoRep.from === promoRep.to ? promoRep.from : `${promoRep.from} to ${promoRep.to}`}</h3>
+              <div className="rp-kv">
+                <div><small>Discount given</small><b>{formatMoney(promoRep.totalCents)}</b></div>
+                <div><small>Merchant's cost</small><b>{formatMoney(promoRep.merchantCents)}</b></div>
+                <div><small>Owed by suppliers</small><b>{formatMoney(promoRep.supplierCents)}</b></div>
+                <div><small>Redemptions</small><b>{promoRep.rows.length}</b></div>
+              </div>
+              <p className="muted">From what was frozen on each order when it was sold. Voided and cancelled orders are not counted. The three tables below add up to the same total.</p>
+            </div>
+            <div className="rp-card"><h3>By promotion</h3>
+              <table className="rp-table"><thead><tr><th>Promotion</th><th className="r">Orders</th><th className="r">Discount</th><th className="r">Merchant</th><th className="r">Supplier</th></tr></thead>
+                <tbody>{promoRep.byPromotion.map((p) => <tr key={p.promotionId}><td>{p.name}</td><td className="r">{p.redemptions}</td><td className="r">{formatMoney(p.discountCents)}</td><td className="r">{formatMoney(p.merchantCents)}</td><td className="r">{formatMoney(p.supplierCents)}</td></tr>)}</tbody></table>
+              {!promoRep.byPromotion.length && <p className="muted">No promotion applied in these dates.</p>}
+            </div>
+            <div className="rp-card"><h3>By funder (settlement)</h3>
+              <table className="rp-table"><thead><tr><th>Who bears it</th><th className="r">Amount</th></tr></thead>
+                <tbody>{promoRep.byFunder.map((f) => <tr key={f.funder}><td>{f.funder === "Merchant" ? "Merchant (your own cost)" : `${f.funder} owes you`}</td><td className="r">{formatMoney(f.cents)}</td></tr>)}</tbody></table>
+            </div>
+            <div className="rp-card"><h3>By outlet</h3>
+              <table className="rp-table"><thead><tr><th>Outlet</th><th className="r">Orders</th><th className="r">Discount</th></tr></thead>
+                <tbody>{promoRep.byOutlet.map((x) => <tr key={x.outletId}><td>{x.outletId}</td><td className="r">{x.redemptions}</td><td className="r">{formatMoney(x.discountCents)}</td></tr>)}</tbody></table>
+            </div>
+          </>
+        )
       )}
       {tab === "credit" && (
         <>

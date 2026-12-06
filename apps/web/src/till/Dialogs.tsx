@@ -79,11 +79,13 @@ export interface MemberSummary {
   /** Where their credit stands under the shop's validity rules. */
   credit?: { state: "none" | "active" | "expired" | "lapsed"; expiresAt: number | null; reinstateBy: number | null };
   recent: Array<{ orderId: string; at: number; totalCents: number; status: string; items: string; where: string }>;
+  /** Promotions limited per customer that this member has already used as often as allowed. */
+  promoExhausted?: string[];
 }
 const isMemberId = (s: string) => /^[0-9a-f-]{36}$/i.test(s);
-export async function loadMember(id: string): Promise<MemberSummary | null> {
+export async function loadMember(id: string, /** The order on the till: it does not count against its own member's limits. */ orderId?: string): Promise<MemberSummary | null> {
   if (!isMemberId(id)) return null;
-  const r = await staffFetch(`/api/members/${id}/summary`);
+  const r = await staffFetch(`/api/members/${id}/summary${orderId ? `?order=${encodeURIComponent(orderId)}` : ""}`);
   return "res" in r && r.res.ok ? ((await r.res.json()) as MemberSummary) : null;
 }
 const maskPhone = (p: string | null) => (p ? `···· ${p.replace(/\D/g, "").slice(-4)}` : "");
@@ -294,18 +296,34 @@ export function TaxDialog({ name, current, onSet, onClose }: { name: string; cur
 }
 
 /** A promo code on the order as the till holds it (Scan Coupon). The amount follows the order as items change. */
+/** A bounce-back voucher on the ticket. */
+export interface TillVoucher { code: string; amountCents: number; title: string; promotionId?: string; supplierCents?: number; funderName?: string }
 export interface TillCoupon { code: string; title: string; kind: "percent" | "amount"; value: number; minSpendCents: number }
 /** What a code takes off an items subtotal: the same sum the server does. */
 export const couponCents = (c: Pick<TillCoupon, "kind" | "value">, subtotalCents: number): number => Math.max(0, Math.min(subtotalCents, c.kind === "percent" ? Math.floor((subtotalCents * c.value) / 100) : c.value));
 
 /** Scan Coupon: type or scan a promo code. The server says whether it is good for this order, and why not when it is not. */
-export function CouponDialog({ current, subtotalCents, memberId, onSet, onClose }: { current: TillCoupon | null; subtotalCents: number; memberId: string | null; onSet: (c: TillCoupon | null) => void; onClose: () => void }) {
+export function CouponDialog({ current, subtotalCents, memberId, onSet, onClose, vouchers = [], onVoucher }: { /** Vouchers already on the ticket, and how one is added. */ vouchers?: TillVoucher[]; onVoucher?: (v: TillVoucher) => void; current: TillCoupon | null; subtotalCents: number; memberId: string | null; onSet: (c: TillCoupon | null) => void; onClose: () => void }) {
   const [code, setCode] = useState("");
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
   const apply = async () => {
     if (!code.trim()) return;
     setBusy(true); setMsg("");
+    // A voucher (scanned from a receipt or typed) is tried first; a code that is not a voucher is then tried as a promo code.
+    if (onVoucher) {
+      const v = await staffFetch("/api/vouchers/check", { body: { code: code.trim(), have: vouchers.map((x) => x.code) } });
+      if ("res" in v) {
+        const vj = (await v.res.json().catch(() => ({}))) as { code?: string; amountCents?: number; title?: string; promotionId?: string; supplierCents?: number; funderName?: string; reason?: string; message?: string };
+        if (v.res.ok && vj.code) {
+          setBusy(false);
+          if (vouchers.some((x) => x.code === vj.code)) return setMsg("That voucher is already on this order.");
+          onVoucher({ code: vj.code, amountCents: vj.amountCents ?? 0, title: vj.title ?? "Voucher", ...(vj.promotionId ? { promotionId: vj.promotionId } : {}), ...(vj.supplierCents ? { supplierCents: vj.supplierCents } : {}), ...(vj.funderName ? { funderName: vj.funderName } : {}) });
+          setCode(""); return setMsg(`Voucher ${vj.code} added: ${formatMoney(vj.amountCents ?? 0)} off. Scan another, or close.`);
+        }
+        if (vj.reason && vj.reason !== "unknown") { setBusy(false); return setMsg(vj.message ?? "That voucher cannot be used."); }
+      }
+    }
     const r = await staffFetch("/api/promos/check", { body: { code: code.trim(), subtotalCents, memberId } });
     setBusy(false);
     if (!("res" in r)) return setMsg(r.problem);
@@ -316,8 +334,9 @@ export function CouponDialog({ current, subtotalCents, memberId, onSet, onClose 
   };
   return (
     <Proto title="Scan Coupon" onClose={onClose}>
+      {vouchers.length > 0 && <p className="muted">Vouchers on this order: {vouchers.map((v) => `${v.code} (${formatMoney(v.amountCents)})`).join(", ")}</p>}
       {current && <p className="muted">On this order: <b>{current.code}</b> · {current.title} · {formatMoney(couponCents(current, subtotalCents))} off <button className="helddrop" onClick={() => { onSet(null); onClose(); }}>Remove</button></p>}
-      <label className="field">Coupon code<input value={code} autoFocus autoCapitalize="characters" autoComplete="off" aria-label="Coupon code" onChange={(e) => setCode(e.target.value.toUpperCase())} onKeyDown={(e) => { if (e.key === "Enter") void apply(); }} /></label>
+      <label className="field">Coupon or voucher code<input value={code} autoFocus autoCapitalize="characters" autoComplete="off" aria-label="Coupon code" onChange={(e) => setCode(e.target.value.toUpperCase())} onKeyDown={(e) => { if (e.key === "Enter") void apply(); }} /></label>
       {msg && <p className="muted" role="alert">{msg}</p>}
       <div className="actions"><button onClick={onClose}>Cancel</button><button className="primary" disabled={busy || !code.trim()} onClick={() => void apply()}>Apply</button></div>
     </Proto>

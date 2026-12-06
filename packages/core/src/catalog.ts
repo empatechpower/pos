@@ -3,6 +3,7 @@ import type { Cents } from "./money.js";
 import { hasBuilder, validateBuilderSpec, type BuilderSpec } from "./builder.js";
 import { OPTION_PREFIXES, SPLIT_MAX_PARTS, SPLIT_MIN_PARTS, defaultSelection, type ChosenOptionInput, type OptionGroup } from "./options.js";
 import type { Availability } from "./windows.js";
+import type { Promotion } from "./promotions.js";
 
 /**
  * Catalog: what is sold, the price lists it is sold under, and the channels (dining / fulfilment
@@ -36,6 +37,8 @@ export interface Product {
   taxGroup?: string;
   /** Carries the container deposit (BCRS, S$0.10 each). Set on the item; never guessed from its name when it is sold. */
   bcrs?: boolean;
+  /** Containers in one of this item when the deposit applies (a 6-pack of cans = 6): the deposit is charged on each. Missing = 1. */
+  bcrsUnits?: number;
   /** A line or two shown under the name. */
   description?: string;
   /** The name in another language, e.g. the Chinese name. */
@@ -135,6 +138,8 @@ export interface Catalog {
   overrides?: PriceOverride[];
   /** Price changes that take effect at a later moment (see PriceChange). */
   priceChanges?: PriceChange[];
+  /** Promotions (promotions.ts). They travel with the catalogue, so a till applies them with no network. Absent = none. */
+  promotions?: Promotion[];
   /** The merchant's own name for a category in each language: category -> (language code -> name). Never machine-translated; a language with no entry shows the category as entered. */
   categoryNames?: Record<string, Record<string, string>>;
 }
@@ -153,6 +158,8 @@ export interface PriceContext {
   at?: number;
   /** The buyer is a signed-in member: an item with a member price is priced at it (the price everyone else pays is kept as `listPriceCents`). */
   member?: boolean;
+  /** Promotions this buyer has used as often as one customer may (counted by the server). */
+  promoExhausted?: readonly string[];
 }
 
 /** The old three-way fulfilment an order still records, for anything that predates channels. */

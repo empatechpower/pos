@@ -444,6 +444,11 @@
 .k-walletrow .k-wtx b { font-size: 21px; }
 .k-walletrow .k-wtx small { font-size: 16px; color: var(--muted); }
 .k-walletrow i { font-style: normal; font-size: 30px; color: var(--orange-dark); }
+.k-voucher > .k-ghost, .k-voucher .k-vrow .k-ghost { flex: none; width: auto; padding: 12px 22px; }
+.k-voucher .k-vrow { display: flex; gap: 10px; margin-top: 8px; align-items: center; }
+.k-voucher .k-vrow input { flex: 1; min-width: 0; height: 56px; border: 2px solid var(--line); border-radius: 16px; padding: 0 16px; font: inherit; font-size: 21px; letter-spacing: .04em; background: #fff; }
+.k-voucher .k-vrow input:focus { outline: 3px solid var(--orange); outline-offset: 1px; }
+.k-voucher small[role=status] { color: #a3261b; margin-top: 6px; }
 .k-points { margin: 14px 0 0; padding: 18px 22px; border: 2.5px solid var(--orange); border-radius: 24px; background: var(--selected, #fdeee0); }
 .k-points h3 { margin: 0 0 4px; font-size: 24px; font-weight: 800; }
 .k-points p { margin: 0 0 12px; color: var(--muted); font-size: 17px; }

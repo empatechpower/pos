@@ -25,7 +25,7 @@ export function Outlets() {
   const [editing, setEditing] = useState<Outlet | null>(null);
   const [isNew, setIsNew] = useState(false);
   const [fr, setFr] = useState({ id: "", name: "" });
-  const [opts, setOpts] = useState<{ serviceChargeOn: boolean; gstOn: boolean; stackable: boolean; pointsItemsEligibleOnly: boolean; pointsDeductService: boolean; pointsDeductTax: boolean; pointsDeductDeposit: boolean; serviceRate: number; gstRate: number; taxName?: string } | null>(null);
+  const [opts, setOpts] = useState<{ serviceChargeOn: boolean; gstOn: boolean; stackable: boolean; pointsItemsEligibleOnly: boolean; pointsDeductService: boolean; pointsDeductTax: boolean; pointsDeductDeposit: boolean; splitSharePromo?: boolean; serviceRate: number; gstRate: number; taxName?: string } | null>(null);
   const [kiosk, setKiosk] = useState<{ idleMinutes: number; signinBlock: boolean; chips: { earn: boolean; rate: boolean; stamps: boolean } } | null>(null);
 
   const load = useCallback(async () => {
@@ -53,7 +53,7 @@ export function Outlets() {
     const r = await staffFetch("/api/settings", { method: "PUT", body: { serviceRatePct: pct } });
     if ("res" in r && r.res.ok) { setOpts((await r.res.json()) as NonNullable<typeof opts>); say("Saved. Orders opened from now on use the new rate."); } else say("The rate is a percentage from 0 to 30, with at most one decimal place.");
   }
-  async function setOption(body: Partial<Record<"serviceChargeOn" | "gstOn" | "stackable" | "pointsItemsEligibleOnly" | "pointsDeductService" | "pointsDeductTax" | "pointsDeductDeposit", boolean>>) {
+  async function setOption(body: Partial<Record<"serviceChargeOn" | "gstOn" | "stackable" | "pointsItemsEligibleOnly" | "pointsDeductService" | "pointsDeductTax" | "pointsDeductDeposit" | "splitSharePromo", boolean>>) {
     const r = await staffFetch("/api/settings", { method: "PUT", body });
     if ("res" in r && r.res.ok) { setOpts((await r.res.json()) as NonNullable<typeof opts>); say("Saved. Open screens pick it up on their next reload."); } else say("Could not save.");
   }
@@ -204,6 +204,9 @@ export function Outlets() {
           <label className="inline" style={{ marginTop: 6 }}><input type="checkbox" checked={opts.pointsDeductService} onChange={(e) => void setOption({ pointsDeductService: e.target.checked })} /> Points can pay the service charge</label>
           <label className="inline" style={{ marginTop: 6 }}><input type="checkbox" checked={opts.pointsDeductTax} onChange={(e) => void setOption({ pointsDeductTax: e.target.checked })} /> Points can pay the tax</label>
           <label className="inline" style={{ marginTop: 6 }}><input type="checkbox" checked={opts.pointsDeductDeposit} onChange={(e) => void setOption({ pointsDeductDeposit: e.target.checked })} /> Points can pay the container deposit</label>
+          <p className="muted" style={{ margin: "10px 0 4px" }}>Split bills and promotions</p>
+          <label className="inline"><input type="checkbox" checked={!!opts.splitSharePromo} onChange={(e) => void setOption({ splitSharePromo: e.target.checked })} /> Allow split bills to share a single promotion discount</label>
+          <p className="muted" style={{ margin: "4px 0 0" }}><b>Off (recommended):</b> the items of one promotion (for example the three drinks of a Buy 2 Get 1 Free) stay together on one check, and the till tells the cashier why. Nobody ends up paying for a friend's free item. <b>On:</b> the items can go on different checks; each check carries its own lines' share of the discount (the check with the free item pays 0 for it), and the checks still add up exactly to the bill.</p>
         </div>
       )}
 

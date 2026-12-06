@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
-  allocTotal, applyPoints, formatMoney, lineStates, newId, optionLines, orderTotals, quoteAll, quoteOrder, quoteCustom, quoteEqual, quoteMine, quoteRound, reduceOrder, tabBill, tabStanding,
+  allocTotal, applyPoints, formatMoney, lineStates, newId, optionLines, orderTotals, quoteAll, quoteOrder, placeQuote, quoteCustom, quoteEqual, quoteMine, quoteRound, reduceOrder, tabBill, tabStanding,
   type BusinessConfig, type Catalog, type OrderEvent, type OrderState, type PaymentAlloc, type TabLineIn, type TabOpts, type TabQuote, type TabState,
 } from "@pos/core";
 import type pg from "pg";
@@ -11,6 +11,7 @@ import { audit } from "./auth.js";
 import type { Member, MemberStore } from "./members.js";
 import { creditBlockedFor, creditSpendable, refund as refundCreditLedger, spend as spendCredit } from "./ledger.js";
 import { FailureLimiter } from "./rateLimit.js";
+import { VOUCHER_MESSAGES, judgeVoucher, redeemVouchers, type RedeemedVoucher } from "./vouchers.js";
 
 /**
  * Tab & Split & Pay on the server (Spec 12 and 13, Addendum 2.4, 3, 4, 5, 6). Everything that moves money is decided here: the app only asks.
@@ -67,7 +68,7 @@ export interface Snapshot {
   opts: TabOpts;
   allocs: PaymentAlloc[];
   /** Coupons applied to the tab (D3), in cents off the whole bill. */
-  coupons: Array<{ id: string; participantId: string; title: string; amountCents: number; minSpendCents: number }>;
+  coupons: Array<{ id: string; participantId: string; title: string; amountCents: number; minSpendCents: number; /** Set when the row is a bounce-back voucher, not a wallet coupon. */ voucher?: RedeemedVoucher }>;
   couponCents: number;
 }
 
@@ -216,15 +217,18 @@ export class TabService {
       const order = reduceOrder(r.order_id, await this.d.eventsForOrder(r.order_id));
       rounds.push({ roundNo: r.round_no, orderId: r.order_id, participantId: r.participant_id, createdAt: r.created_at, order, locked: !tab.released_at || new Date(r.created_at) > new Date(tab.released_at) });
     }
-    const toLines = (rs: typeof rounds): TabLineIn[] => rs.filter((r) => r.order && r.order.stage !== "cancelled").flatMap((r) => r.order!.lines.filter((l) => l.qty > 0).map((l) => ({
-      lineId: l.lineId, round: r.roundNo, name: l.name, unitCents: l.unitCents, qty: l.qty, ownerId: r.participantId, bcrs: !!l.bcrs,
+    // A round's promotions (frozen on its order): each line's share, counted only while the line is still on the order.
+    const promoOf = (o: NonNullable<(typeof rounds)[number]["order"]>) => { const m = new Map<string, number>(); for (const p of o.promos ?? []) for (const s of p.lines) m.set(s.lineId, (m.get(s.lineId) ?? 0) + s.cents); return m; };
+    const toLines = (rs: typeof rounds): TabLineIn[] => rs.filter((r) => r.order && r.order.stage !== "cancelled").flatMap((r) => { const promo = promoOf(r.order!); return r.order!.lines.filter((l) => l.qty > 0).map((l) => ({
+      lineId: l.lineId, round: r.roundNo, name: l.name, unitCents: l.unitCents, qty: l.qty, ownerId: r.participantId, bcrs: !!l.bcrs, ...(l.bcrsUnits ? { bcrsUnits: l.bcrsUnits } : {}),
       ...(l.taxInclusive !== undefined ? { taxInclusive: l.taxInclusive } : {}), ...(l.taxGroup ? { taxGroup: l.taxGroup } : {}),
+      ...(promo.get(l.lineId) ? { promoCents: promo.get(l.lineId)! } : {}),
       ...(shares.get(l.lineId)?.length ? { sharedWith: shares.get(l.lineId)! } : {}),
-    })));
+    })); });
     const first = rounds.find((r) => r.order);
     const opts: TabOpts = { serviceCharge: first?.order?.serviceCharge !== false, pricing: first?.order?.taxOn === undefined || first.order.taxOn === this.d.config.pricing.gstOn ? this.d.config.pricing : { ...this.d.config.pricing, gstOn: first.order.taxOn } };
     const counted = payments.filter((p) => p.status === "reserved" || p.status === "completed" || p.status === "unknown");
-    const coupons = (await q.query("SELECT id, participant_id, title, amount_cents, min_spend_cents FROM tab_coupons WHERE tab_id=$1 AND removed_at IS NULL ORDER BY applied_at", [tabId])).rows.map((c) => ({ id: c.id as string, participantId: c.participant_id as string, title: c.title as string, amountCents: c.amount_cents as number, minSpendCents: c.min_spend_cents as number }));
+    const coupons = (await q.query("SELECT id, participant_id, title, amount_cents, min_spend_cents, voucher FROM tab_coupons WHERE tab_id=$1 AND removed_at IS NULL ORDER BY applied_at", [tabId])).rows.map((c) => ({ id: c.id as string, participantId: c.participant_id as string, title: c.title as string, amountCents: c.amount_cents as number, minSpendCents: c.min_spend_cents as number, ...(c.voucher ? { voucher: c.voucher as RedeemedVoucher } : {}) }));
     return { tab, people, rounds, payments, claims, shares, lines: toLines(rounds), payableLines: toLines(rounds.filter((r) => !r.locked)), opts, allocs: counted.map((p) => p.alloc), coupons, couponCents: coupons.reduce((n, c) => n + c.amountCents, 0) };
   }
 
@@ -286,7 +290,7 @@ export class TabService {
       })),
       payments: s.payments.filter((p) => p.status !== "cancelled" && p.status !== "rejected").map((p) => ({ id: p.id, payer: { id: p.payer_id, name: name(p.payer_id) }, for: p.for_id ? { id: p.for_id, name: name(p.for_id) } : null, amountCents: p.amount_cents, pointsUsed: p.points_used ?? 0, status: p.status, method: p.method, mode: p.mode, staffRecorded: !!p.staff_id, hostKeep: p.host_keep, at: p.completed_at ?? p.created_at })),
       billRequested: s.tab.bill_requested, waiterPaged: s.tab.waiter_paged, pagedKind: s.tab.paged_kind, pageAcknowledged: !!s.tab.page_acked_at,
-      coupons: s.coupons.map((c) => ({ id: c.id, title: c.title, amountCents: c.amountCents, minSpendCents: c.minSpendCents, owner: { id: c.participantId, name: name(c.participantId) }, mine: c.participantId === viewerId })),
+      coupons: s.coupons.map((c) => ({ id: c.id, title: c.title, amountCents: c.amountCents, minSpendCents: c.minSpendCents, ...(c.voucher ? { voucher: true } : {}), owner: { id: c.participantId, name: name(c.participantId) }, mine: c.participantId === viewerId })),
       couponOptions: await this.couponOptions(s, me, member),
       me: me ? { id: me.id, name: me.display_name, memberId: me.member_id, owesCents: owes, paidCents: myPaid, pendingPoints: remaining > 0 ? Math.floor((myPaid / 100) * rate) : 0, earnedPoints, pointsBalance: member && me.member_id === member.id ? member.pointsBalance : null } : null,
       closed: s.tab.status === "closed",
@@ -604,11 +608,21 @@ export class TabService {
 
   /** Reports and the order records stay whole: when the tab settles, each round order is marked paid by the Tab. */
   private async recordOnOrders(s: Snapshot): Promise<void> {
+    // Vouchers used on the tab are written onto its orders (each on the first order that can still carry it), so the order records and the
+    // promotion settlement report show them and who bears them.
+    const vouchers = s.coupons.flatMap((c) => (c.voucher ? [c.voucher] : []));
     for (const r of s.rounds) {
       if (!r.order || r.order.stage === "cancelled") continue;
-      const total = orderTotals(r.order, this.d.config).total;
+      let total = orderTotals(r.order, this.d.config).total;
       const ts = this.now();
+      const here: RedeemedVoucher[] = [];
+      while (vouchers.length && vouchers[0]!.amountCents <= total - here.reduce((n, v) => n + v.amountCents, 0)) here.push(vouchers.shift()!);
       try {
+        if (here.length) {
+          await this.d.ingest(here.map((v, i) => ({ id: `tabvoucher-${s.tab.id}-${v.code}`, orderId: r.orderId, deviceId: "shop", ts, seq: 1_000_000 - here.length + i, type: "VoucherRedeemed", ...v }) as unknown as OrderEvent), s.tab.outlet_id);
+          const after = reduceOrder(r.orderId, await this.d.eventsForOrder(r.orderId));
+          if (after) total = orderTotals(after, this.d.config).total;
+        }
         await this.d.ingest([{ id: `tabpay-${s.tab.id}-${r.orderId}`, orderId: r.orderId, deviceId: "shop", ts, seq: 1_000_001, type: "PaymentRecorded", paymentId: `tab:${s.tab.id}`, method: "other", amountCents: total, confirmed: true } as unknown as OrderEvent], s.tab.outlet_id);
       } catch { /* the Tab is settled regardless; the order record can be reconciled */ }
     }
@@ -725,7 +739,7 @@ export class TabService {
     if (!me || !member || me.member_id !== member.id || !this.d.members || s.tab.status !== "open") return [];
     const items = tabBill(s.lines, s.opts).itemsCents;
     const started = s.payments.some((p) => ["reserved", "completed", "unknown"].includes(p.status));
-    const taken = s.coupons.length > 0 && !this.d.config.pricing.stackable;
+    const taken = s.coupons.some((c) => !c.voucher) && !this.d.config.pricing.stackable;
     return (await this.d.members.coupons(member.id)).map((c) => {
       const short = Math.max(0, c.minSpendCents - items);
       const reason = started ? "Coupons can only be added before anyone has paid." : taken ? "A coupon is already applied to this tab." : short > 0 ? `Min. spend ${formatMoney(c.minSpendCents)} on items only, before service charge and any tax, deposits excluded. Add ${formatMoney(short)} more in items.` : null;
@@ -747,7 +761,7 @@ export class TabService {
       const s = await this.snapshot(tabId, client);
       if (s.tab.status !== "open") fail(409, "tab_closed");
       if (s.payments.some((p) => ["reserved", "completed", "unknown"].includes(p.status))) fail(409, "coupon_too_late", { message: "Coupons can only be added before anyone has paid." });
-      if (s.coupons.length > 0 && !this.d.config.pricing.stackable) fail(409, "coupon_slot_taken", { message: "A coupon is already applied to this tab." });
+      if (s.coupons.some((c) => !c.voucher) && !this.d.config.pricing.stackable) fail(409, "coupon_slot_taken", { message: "A coupon is already applied to this tab." });
       const c = await this.d.members.coupon(member.id, couponId);
       if (!c) fail(404, "coupon_not_available");
       const items = tabBill(s.lines, s.opts).itemsCents;
@@ -758,6 +772,37 @@ export class TabService {
       await client.query("COMMIT");
     } catch (e) {
       await client.query("ROLLBACK").catch(() => undefined);
+      throw e;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * A bounce-back voucher (the code on a receipt) on the shared bill: anyone on the tab, signed in or not, before anyone has paid. It is
+   * marked used for this tab at once, so it cannot be spent elsewhere meanwhile; taking it off, or closing the tab unpaid, frees it.
+   */
+  async applyVoucher(tabId: string, person: PersonRow, code: string): Promise<void> {
+    const client = await this.d.db.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`tab/${tabId}`]);
+      const s = await this.snapshot(tabId, client);
+      if (s.tab.status !== "open") fail(409, "tab_closed");
+      if (s.payments.some((p) => ["reserved", "completed", "unknown"].includes(p.status))) fail(409, "coupon_too_late", { message: "Vouchers can only be added before anyone has paid." });
+      const have = s.coupons.flatMap((c) => (c.voucher ? [c.voucher.code] : []));
+      const v = await judgeVoucher(this.d.db, this.d.merchantId, code, { now: this.now(), have });
+      if (!v.ok) fail(400, "voucher_rejected", { reason: v.reason, message: v.reason === "not_valid_yet" && v.validFrom ? `${VOUCHER_MESSAGES.not_valid_yet} It can be used from ${new Date(v.validFrom).toLocaleDateString("en-SG", { timeZone: "Asia/Singapore", day: "numeric", month: "short" })}.` : VOUCHER_MESSAGES[v.reason] });
+      const used = await redeemVouchers(this.d.db, this.d.merchantId, [code], `tab:${tabId}`, this.now());
+      if (!used.ok) fail(409, "voucher_rejected", { reason: used.reason, message: VOUCHER_MESSAGES[used.reason] });
+      const mine = (used as { vouchers: RedeemedVoucher[] }).vouchers[0]!;
+      await client.query("INSERT INTO tab_coupons (tab_id, participant_id, title, amount_cents, min_spend_cents, voucher) VALUES ($1,$2,$3,$4,0,$5::jsonb)", [tabId, person.id, `Voucher ${mine.code}`, mine.amountCents, JSON.stringify(mine)]);
+      await client.query("UPDATE tabs SET version = version + 1 WHERE id=$1", [tabId]);
+      await client.query("COMMIT");
+    } catch (e) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      // The voucher was marked used outside this transaction: free it unless its row made it onto the tab.
+      await this.d.db.query("UPDATE promo_vouchers v SET status='issued', used_order_id=NULL, used_at=NULL WHERE v.merchant_id=$1 AND v.used_order_id=$2 AND v.status='used' AND NOT EXISTS (SELECT 1 FROM tab_coupons c WHERE c.tab_id=$3 AND c.removed_at IS NULL AND c.voucher->>'code' = v.code)", [this.d.merchantId, `tab:${tabId}`, tabId]).catch(() => undefined);
       throw e;
     } finally {
       client.release();
@@ -775,9 +820,10 @@ export class TabService {
   }
 
   private async dropCoupon(tabId: string, tabCouponId: string): Promise<void> {
-    const r = (await this.d.db.query("UPDATE tab_coupons SET removed_at=now() WHERE id=$1 AND tab_id=$2 AND removed_at IS NULL RETURNING member_id, member_coupon_id", [tabCouponId, tabId])).rows[0];
+    const r = (await this.d.db.query("UPDATE tab_coupons SET removed_at=now() WHERE id=$1 AND tab_id=$2 AND removed_at IS NULL RETURNING member_id, member_coupon_id, voucher", [tabCouponId, tabId])).rows[0];
     if (!r) return;
-    await this.d.members?.releaseCoupon(r.member_id as string, r.member_coupon_id as string, `tab:${tabId}`);
+    if (r.voucher) await this.d.db.query("UPDATE promo_vouchers SET status='issued', used_order_id=NULL, used_at=NULL WHERE merchant_id=$1 AND code=$2 AND used_order_id=$3 AND status='used'", [this.d.merchantId, (r.voucher as RedeemedVoucher).code, `tab:${tabId}`]);
+    else await this.d.members?.releaseCoupon(r.member_id as string, r.member_coupon_id as string, `tab:${tabId}`);
     await this.d.db.query("UPDATE tabs SET version = version + 1 WHERE id=$1", [tabId]);
   }
 
@@ -950,9 +996,11 @@ export class TabService {
     const ts = this.now();
     let seq = 0;
     const mk = (extra: object) => ({ id: newId(), orderId, deviceId: "shop", ts, seq: ++seq, ...extra }) as unknown as OrderEvent;
+    const placed = placeQuote(quote);
     await this.d.ingest([
       mk({ type: "OrderOpened", fulfilment: quote.fulfilment, channelId: quote.channel.id, channelName: quote.channel.name, serviceCharge: quote.channel.serviceCharge, taxOn: (this.d.configFor?.(t.outletId) ?? this.d.config).pricing.gstOn, serviceRate: (this.d.configFor?.(t.outletId) ?? this.d.config).pricing.serviceRate, source: "online", customerName: "Staff", spot: t.spot ?? undefined, onTab: true }),
-      ...quote.lines.map((l) => mk({ type: "ItemAdded", lineId: newId(), productId: l.productId, name: l.name, unitCents: l.unitCents, qty: l.qty, pointsExempt: l.pointsExempt, bcrs: l.bcrs, ...(l.taxInclusive !== undefined ? { taxInclusive: l.taxInclusive } : {}), ...(l.taxGroup ? { taxGroup: l.taxGroup } : {}), options: l.options.length ? l.options : undefined, ...(l.build ? { build: l.build } : {}) })),
+      ...placed.lines.map((l) => mk({ type: "ItemAdded", lineId: l.lineId, ...(l.promoGift ? { promoGift: l.promoGift } : {}), productId: l.productId, name: l.name, unitCents: l.unitCents, qty: l.qty, pointsExempt: l.pointsExempt, bcrs: l.bcrs, ...(l.bcrsUnits ? { bcrsUnits: l.bcrsUnits } : {}), ...(l.taxInclusive !== undefined ? { taxInclusive: l.taxInclusive } : {}), ...(l.taxGroup ? { taxGroup: l.taxGroup } : {}), options: l.options.length ? l.options : undefined, ...(l.build ? { build: l.build } : {}) })),
+      ...(placed.promos.length ? [mk({ type: "PromotionsApplied", applied: placed.promos })] : []),
       mk({ type: "OrderAccepted" }),
     ], t.outletId);
     const round = await this.addRound(tabId, orderId, await this.staffPerson(tabId));

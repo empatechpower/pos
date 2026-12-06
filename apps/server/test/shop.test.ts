@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 // The address limit for guests is set small here so the test can reach it (the real default is higher).
 process.env.ORDER_LIMIT_IP = "10";
 process.env.QUEUE_CACHE_MS = "0"; // the queue position is always fresh in these tests
-import { PRESETS, newId, reduceOrder, visibleToKitchen } from "@pos/core";
+import { PRESETS, newId, orderTotals, plainText, receipt, reduceOrder, visibleToKitchen } from "@pos/core";
 import { buildApp } from "../src/app.js";
 import { createStaff } from "../src/auth.js";
 import { PgCatalogStore } from "../src/catalog.js";
@@ -411,5 +411,313 @@ describe("the shop look", () => {
     const entries = (await staffCall("/api/audit")).json.entries as Array<{ action: string; staff_code: string }>;
     expect(entries.some((e) => e.action === "brand.colors" && e.staff_code === "MGR")).toBe(true);
     expect(entries.some((e) => e.action === "brand.logo")).toBe(true);
+  });
+});
+
+describe("promotions (Promotion Engine handbook, 6 Dec 2026)", () => {
+  const promo = (extra: object = {}) => ({ id: "test-b1g1", name: "Buy 1 Get 1 Free Kaya Toast", mechanic: { kind: "bxgy", buy: 1, get: 1, percentOff: 100, freeRule: "cheapest" }, target: { productIds: ["kaya-toast"] }, stackable: true, funder: { kind: "supplier", name: "Kaya Co" }, startsAt: Date.now() - 60_000, status: "active", ...extra });
+
+  it("only someone who may change the menu saves one, and a start date is mandatory (L2, S2)", async () => {
+    expect((await call("/api/catalog/promotions", { method: "PUT", body: promo(), device: till.token, staff: cashier })).status).toBe(403);
+    const noStart = await staffCall("/api/catalog/promotions", { method: "PUT", body: promo({ startsAt: undefined }) });
+    expect(noStart.status).toBe(400);
+    expect(JSON.stringify(noStart.json)).toContain("A start date is required.");
+    expect((await staffCall("/api/catalog/promotions", { method: "PUT", body: promo({ target: { productIds: ["ghost"] } }) })).status).toBe(400);
+  });
+
+  it("an online order gets it: the saving is frozen on the order with its lines and its funder (B1, J1)", async () => {
+    expect((await staffCall("/api/catalog/promotions", { method: "PUT", body: promo() })).status).toBe(200);
+    const r = await order({ channelId: "take-away", items: [kaya(2)] });
+    expect(r.status).toBe(200);
+    expect(r.json.totalCents).toBe(200);
+    const o = reduceOrder(r.json.orderId, await events(r.json.orderId))!;
+    expect(o.promos).toHaveLength(1);
+    expect(o.promos![0]).toMatchObject({ promotionId: "test-b1g1", savingCents: 200, supplierCents: 200, merchantCents: 0, funderName: "Kaya Co" });
+    expect(o.promos![0]!.lines).toEqual([{ lineId: o.lines[0]!.lineId, cents: 200 }]);
+    // changing the promotion afterwards does not change the order already placed
+    expect((await staffCall("/api/catalog/promotions", { method: "PUT", body: promo({ status: "disabled" }) })).status).toBe(200);
+    expect(reduceOrder(r.json.orderId, await events(r.json.orderId))!.promos![0]!.savingCents).toBe(200);
+    expect((await order({ channelId: "take-away", items: [kaya(2)] })).json.totalCents).toBe(400);
+  });
+
+  it("a named free product is added to the order at 0 (B3b)", async () => {
+    expect((await staffCall("/api/catalog/promotions", { method: "PUT", body: promo({ status: "active", mechanic: { kind: "bxgy", buy: 2, get: 1, percentOff: 100, freeRule: "named", namedProductId: "kaya-toast" }, target: undefined }) })).status).toBe(200);
+    const r = await order({ channelId: "take-away", items: [kaya(2)] });
+    // two bought: one of them cannot be both bought and free, so a third is added at 0
+    const o = reduceOrder(r.json.orderId, await events(r.json.orderId))!;
+    expect(r.json.totalCents).toBe(400);
+    expect(o.lines.map((l) => [l.qty, l.unitCents, !!l.promoGift])).toEqual([[2, 200, false], [1, 0, true]]);
+    expect((await staffCall("/api/catalog/promotions/test-b1g1", { method: "DELETE" })).status).toBe(200);
+    expect((await staffCall("/api/catalog/promotions/test-b1g1", { method: "DELETE" })).status).toBe(400);
+  });
+});
+
+describe("returns: void-and-re-ring with a signed simulation (handbook section 7, tests K)", () => {
+  const b1g1 = { id: "test-ret", name: "Buy 1 Get 1 Free Kaya Toast", mechanic: { kind: "bxgy", buy: 1, get: 1, percentOff: 100, freeRule: "cheapest" }, target: { productIds: ["kaya-toast"] }, stackable: true, funder: { kind: "merchant" }, startsAt: Date.now() - 60_000, status: "active" };
+  const asCashier = (url: string, body: object) => call(url, { body, device: till.token, staff: cashier });
+  let n = 0;
+  /** Three Kaya Toast with buy 1 get 1 free: 4.00, paid in cash. */
+  async function paid() {
+    const r = await order({ channelId: "take-away", items: [kaya(3)] });
+    expect(r.json.totalCents).toBe(400);
+    await tillPush(r.json.orderId, { type: "PaymentRecorded", paymentId: `ret-pay-${++n}`, method: "cash", amountCents: 400, confirmed: true });
+    const o = reduceOrder(r.json.orderId, await events(r.json.orderId))!;
+    return { id: o.orderId, returns: [{ lineId: o.lines[0]!.lineId, qty: 1 }] };
+  }
+  const state = async (id: string) => reduceOrder(id, await events(id))!;
+
+  it("K1 and K4: the simulation commits nothing; without the signature nothing happens", async () => {
+    expect((await staffCall("/api/catalog/promotions", { method: "PUT", body: b1g1 })).status).toBe(200);
+    const { id, returns } = await paid();
+    const before = (await events(id)).length;
+    const sim = await asCashier(`/api/orders/${id}/return/simulate`, { returns });
+    expect(sim.status).toBe(200);
+    // returning one of three: two kept, one of them free again -> new bill 2.00; 4.00 was paid; 2.00 goes back
+    expect(sim.json.simulation).toMatchObject({ refundCents: 400, newTotalCents: 200, refundDueCents: 200, topUpCents: 0 });
+    expect(sim.json.text.join("\n")).toContain("SIMULATION - NOT A RECEIPT");
+    expect(sim.json.code).toMatch(/^SIM-/);
+    expect((await events(id)).length).toBe(before);
+    // the customer does not sign: execution is refused and the bill stands
+    const unsigned = await staffCall(`/api/orders/${id}/return`, { body: { returns, fingerprint: sim.json.simulation.fingerprint, reason: "Customer changed their mind" } });
+    expect(unsigned.status).toBe(400);
+    expect(unsigned.json.error).toBe("signature_required");
+    const o = await state(id);
+    expect(o.voided).toBeUndefined();
+    expect((await events(id)).length).toBe(before);
+  });
+
+  it("K3: a cashier cannot execute without a manager; a wrong PIN is refused; nothing is voided or created", async () => {
+    const { id, returns } = await paid();
+    const sim = await asCashier(`/api/orders/${id}/return/simulate`, { returns });
+    const body = { returns, fingerprint: sim.json.simulation.fingerprint, signed: true, reason: "Customer changed their mind" };
+    expect((await asCashier(`/api/orders/${id}/return`, body)).status).toBe(428);
+    expect((await asCashier(`/api/orders/${id}/return`, { ...body, approverCode: "MGR", approverPin: "000000" })).status).toBe(422);
+    expect((await state(id)).voided).toBeUndefined();
+    const ok = await asCashier(`/api/orders/${id}/return`, { ...body, approverCode: "MGR", approverPin: "222222" });
+    expect(ok.status).toBe(200);
+    expect((await state(id)).voided).toMatchObject({ approvedByName: "Max" });
+  });
+
+  it("K1: executed, the old bill is void, the new sale is committed and paid from the money already taken, 2.00 is handed back, all linked", async () => {
+    const { id, returns } = await paid();
+    const sim = await asCashier(`/api/orders/${id}/return/simulate`, { returns });
+    const body = { returns, fingerprint: sim.json.simulation.fingerprint, signed: true, reason: "Customer changed their mind", returnId: `ret-${newId()}` };
+    const done = await staffCall(`/api/orders/${id}/return`, { body });
+    expect(done.status).toBe(200);
+    expect(done.json).toMatchObject({ handBack: [{ method: "cash", amountCents: 200 }], balanceDueCents: 0, code: sim.json.code });
+    const old = await state(id);
+    expect(old.stage).toBe("cancelled");
+    expect(old.voided).toMatchObject({ replacedBy: done.json.newOrderId, simulation: sim.json.code });
+    const fresh = await state(done.json.newOrderId);
+    expect(fresh.replaces).toBe(id);
+    expect(fresh.lines.map((l) => [l.qty, l.unitCents, l.carried])).toEqual([[2, 200, true]]);
+    expect(fresh.promos![0]).toMatchObject({ promotionId: "test-ret", savingCents: 200 });
+    expect(orderTotals(fresh, config).total).toBe(200);
+    expect(fresh.payments.filter((p) => p.confirmed).reduce((s, p) => s + p.amountCents, 0)).toBe(200);
+    // sent again (a retry), it does nothing more
+    const again = await staffCall(`/api/orders/${id}/return`, { body });
+    expect(again.json).toMatchObject({ replayed: true, newOrderId: done.json.newOrderId });
+    const entries = (await staffCall("/api/audit")).json.entries as Array<{ action: string; detail?: { simulation?: string; newOrderId?: string } }>;
+    expect(entries.some((e) => e.action === "order.return")).toBe(true);
+  });
+
+  it("refuses to execute a simulation whose figures have changed since it was signed (K5: never a surprise)", async () => {
+    const { id, returns } = await paid();
+    const sim = await asCashier(`/api/orders/${id}/return/simulate`, { returns });
+    // the promotion ends between the signature and the execution: the kept two now cost 4.00, so the customer would get nothing back
+    expect((await staffCall("/api/catalog/promotions", { method: "PUT", body: { ...b1g1, status: "disabled" } })).status).toBe(200);
+    const late = await staffCall(`/api/orders/${id}/return`, { body: { returns, fingerprint: sim.json.simulation.fingerprint, signed: true, reason: "Customer changed their mind" } });
+    expect(late.status).toBe(409);
+    expect(late.json.error).toBe("simulation_changed");
+    expect(late.json.simulation).toMatchObject({ newTotalCents: 400, refundDueCents: 0, topUpCents: 0 });
+    expect((await state(id)).voided).toBeUndefined();
+    expect((await staffCall("/api/catalog/promotions/test-ret", { method: "DELETE" })).status).toBe(200);
+  });
+});
+
+describe("promotions: limits, the audit trail and the settlement report", () => {
+  const promo = (extra: object = {}) => ({ id: "test-limit", name: "Buy 1 Get 1 Free (first 2 orders)", mechanic: { kind: "bxgy", buy: 1, get: 1, percentOff: 100, freeRule: "cheapest" }, target: { productIds: ["kaya-toast"] }, stackable: true, funder: { kind: "shared", supplierPct: 50, name: "Kaya Co" }, startsAt: Date.now() - 60_000, status: "active", maxTotal: 2, ...extra });
+  const list = async () => ((await staffCall("/api/catalog")).json.promotions ?? []) as Array<{ id: string; usedUp?: boolean }>;
+
+  it("a total limit: after the last allowed order it fires nowhere; voiding an order brings it back", async () => {
+    expect((await staffCall("/api/catalog/promotions", { method: "PUT", body: promo() })).status).toBe(200);
+    const a = await order({ channelId: "take-away", items: [kaya(2)] });
+    const b = await order({ channelId: "take-away", items: [kaya(2)] });
+    expect([a.json.totalCents, b.json.totalCents]).toEqual([200, 200]);
+    expect((await list()).find((p) => p.id === "test-limit")?.usedUp).toBe(true);
+    expect((await order({ channelId: "take-away", items: [kaya(2)] })).json.totalCents).toBe(400);
+    expect((await staffCall(`/api/orders/${a.json.orderId}/void`, { body: { reason: "Customer left" } })).status).toBe(200);
+    expect((await list()).find((p) => p.id === "test-limit")?.usedUp).toBeUndefined();
+    expect((await order({ channelId: "take-away", items: [kaya(2)] })).json.totalCents).toBe(200);
+  });
+
+  it("M4: a promotion carries a version that goes up only when it changes, and an order keeps the version it was given", async () => {
+    const mine = async () => (await list() as Array<{ id: string; version?: number }>).find((p) => p.id === "test-limit")?.version;
+    const fixed = promo({ startsAt: 1_700_000_000_000 });
+    expect((await staffCall("/api/catalog/promotions", { method: "PUT", body: fixed })).status).toBe(200);
+    const v1 = (await mine())!;
+    expect(v1).toBeGreaterThanOrEqual(2);
+    expect((await staffCall("/api/catalog/promotions", { method: "PUT", body: fixed })).status).toBe(200); // saved unchanged
+    expect(await mine()).toBe(v1);
+    expect((await staffCall("/api/catalog/promotions", { method: "PUT", body: { ...fixed, name: "Buy 1 Get 1 Free (first two orders)" } })).status).toBe(200);
+    expect(await mine()).toBe(v1 + 1);
+    expect((await staffCall("/api/catalog/promotions", { method: "PUT", body: fixed })).status).toBe(200);
+    expect(await mine()).toBe(v1 + 2);
+    const o = await order({ channelId: "take-away", items: [kaya(2)] });
+    const st = reduceOrder(o.json.orderId, await events(o.json.orderId))!;
+    if (st.promos?.length) expect(st.promos[0]).toMatchObject({ promotionId: "test-limit", version: v1 + 2 });
+    await staffCall(`/api/orders/${o.json.orderId}/void`, { body: { reason: "Test order" } });
+  });
+
+  it("every application is in the audit log with the amounts before and after (L1)", async () => {
+    const entries = (await staffCall("/api/audit")).json.entries as Array<{ action: string; detail?: { afterCents?: number; beforeCents?: number; after?: Array<{ promotionId: string }> } }>;
+    const mine = entries.filter((e) => e.action === "order.promotions" && e.detail?.after?.some((p) => p.promotionId === "test-limit"));
+    expect(mine.length).toBeGreaterThanOrEqual(3);
+    expect(mine[0]!.detail).toMatchObject({ beforeCents: 0, afterCents: 200 });
+  });
+
+  it("the settlement report: by promotion, by funder and by outlet reconcile, and a voided order is not in it (J2, J3)", async () => {
+    const r = await staffCall("/api/reports/promotions");
+    expect(r.status).toBe(200);
+    const mine = r.json.byPromotion.find((p: { promotionId: string }) => p.promotionId === "test-limit");
+    // two live orders (the voided one is out): 2.00 each, shared 50/50
+    expect(mine).toMatchObject({ redemptions: 2, discountCents: 400, merchantCents: 200, supplierCents: 200 });
+    const sum = (xs: Array<Record<string, number>>, k: string) => xs.reduce((n, x) => n + x[k]!, 0);
+    expect(sum(r.json.byPromotion, "discountCents")).toBe(r.json.totalCents);
+    expect(sum(r.json.byFunder, "cents")).toBe(r.json.totalCents);
+    expect(sum(r.json.byOutlet, "discountCents")).toBe(r.json.totalCents);
+    expect(r.json.byFunder.find((f: { funder: string }) => f.funder === "Kaya Co").cents).toBeGreaterThanOrEqual(200);
+    expect((await call("/api/reports/promotions", { device: till.token, staff: cashier })).status).toBe(403);
+    // a till that was offline gives the promotion once more after the limit: the order stands, and it is written down for the managers
+    const late = "offline-till-order-1";
+    await tillPush(late, { type: "OrderOpened", fulfilment: "takeaway" }, { type: "ItemAdded", lineId: "l1", productId: "kaya-toast", name: "Kaya Toast", unitCents: 200, qty: 2 }, { type: "PromotionsApplied", applied: [{ promotionId: "test-limit", name: "Buy 1 Get 1 Free (first 2 orders)", kind: "bxgy", savingCents: 200, lines: [{ lineId: "l1", cents: 200 }], merchantCents: 100, supplierCents: 100 }] });
+    const over = ((await staffCall("/api/audit")).json.entries as Array<{ action: string; detail?: { used?: number; limit?: number; promotionId?: string } }>).find((e) => e.action === "promotion.over_limit");
+    expect(over?.detail).toMatchObject({ promotionId: "test-limit", used: 3, limit: 2 });
+    expect(reduceOrder(late, await events(late))!.promos).toHaveLength(1);
+    expect((await staffCall("/api/catalog/promotions/test-limit", { method: "DELETE" })).status).toBe(200);
+  });
+});
+
+describe("bounce-back vouchers (handbook tests I, and K2)", () => {
+  const promo = { id: "test-voucher", name: "Spend 4, get a $1 voucher", mechanic: { kind: "voucher", thresholdCents: 400, voucherCents: 100, validAfterDays: 1, validDays: 14, maxRedeem: 2 }, stackable: true, funder: { kind: "merchant" }, startsAt: Date.now() - 60_000, status: "active" };
+  let n = 0;
+  /** An online order of `qty` Kaya Toast (2.00 each), paid in cash. Returns the order and the voucher it earned, if any. */
+  async function paid(qty: number) {
+    const r = await order({ channelId: "take-away", items: [kaya(qty)] });
+    const before = reduceOrder(r.json.orderId, await events(r.json.orderId))!;
+    expect(before.vouchersIssued).toBeUndefined(); // nothing is issued before the bill is paid
+    await tillPush(r.json.orderId, { type: "PaymentRecorded", paymentId: `v-pay-${++n}`, method: "cash", amountCents: r.json.totalCents, confirmed: true });
+    const o = reduceOrder(r.json.orderId, await events(r.json.orderId))!;
+    return { id: o.orderId, voucher: o.vouchersIssued?.[0] };
+  }
+  const check = (code: string, have: string[] = []) => staffCall("/api/vouchers/check", { body: { code, have } });
+  const makeValid = (code: string) => db.query("UPDATE promo_vouchers SET valid_from = now() - interval '1 day' WHERE code=$1", [code]);
+  const codes: string[] = [];
+  let earner = "";
+
+  it("I1: issued when the paid bill reaches the threshold, with its dates; not below it", async () => {
+    expect((await staffCall("/api/catalog/promotions", { method: "PUT", body: promo })).status).toBe(200);
+    expect((await paid(1)).voucher).toBeUndefined();
+    const a = await paid(2);
+    expect(a.voucher).toMatchObject({ amountCents: 100, promotionId: "test-voucher" });
+    expect(a.voucher!.code).toMatch(/^V[2-9A-Z]{9}$/);
+    expect(a.voucher!.validFrom).toBeGreaterThan(Date.now());
+    expect(Math.round((a.voucher!.validTo - a.voucher!.validFrom) / 86_400_000)).toBe(14);
+    // the receipt carries it
+    const text = plainText(receipt(reduceOrder(a.id, await events(a.id))!, config, { merchantName: "B", outletName: "O", now: Date.now() }), 42).join("\n");
+    expect(text).toContain(`Code ${a.voucher!.code}`);
+    expect(text).toContain("Not valid today");
+    codes.push(a.voucher!.code); earner = a.id;
+    // paying is not counted twice: still one voucher
+    await tillPush(a.id, { type: "OrderNoted", note: "x" });
+    expect(reduceOrder(a.id, await events(a.id))!.vouchersIssued).toHaveLength(1);
+  });
+
+  it("I2: not valid on the same visit", async () => {
+    const r = await check(codes[0]!);
+    expect(r.status).toBe(400);
+    expect(r.json).toMatchObject({ reason: "not_valid_yet" });
+    expect(r.json.message).toContain("not valid yet");
+  });
+
+  it("I3: valid inside its dates, rejected as expired after them", async () => {
+    await makeValid(codes[0]!);
+    expect((await check(codes[0]!)).json).toMatchObject({ ok: true, amountCents: 100 });
+    await db.query("UPDATE promo_vouchers SET valid_to = now() - interval '1 minute' WHERE code=$1", [codes[0]]);
+    expect((await check(codes[0]!)).json).toMatchObject({ reason: "expired" });
+    await db.query("UPDATE promo_vouchers SET valid_to = now() + interval '14 days' WHERE code=$1", [codes[0]]);
+  });
+
+  it("I4: two per transaction; the third is rejected with the limit message, not silently ignored", async () => {
+    for (let i = 0; i < 2; i++) { const x = await paid(2); codes.push(x.voucher!.code); await makeValid(x.voucher!.code); }
+    expect((await check(codes[1]!, [codes[0]!])).status).toBe(200);
+    const third = await check(codes[2]!, [codes[0]!, codes[1]!]);
+    expect(third.status).toBe(400);
+    expect(third.json).toMatchObject({ reason: "limit", message: "No more of these vouchers can be used on one transaction." });
+    // and the server holds the line when all three are sent anyway: none is used
+    const all = await staffCall("/api/vouchers/redeem", { body: { codes, orderId: "order-i4" } });
+    expect(all.status).toBe(409);
+    expect((await check(codes[0]!)).status).toBe(200);
+  });
+
+  it("I5: redeemed by code (typed in any case, as a scanner or a person would), used once only", async () => {
+    const ok = await staffCall("/api/vouchers/redeem", { body: { codes: [codes[0]!.toLowerCase(), ` ${codes[1]} `], orderId: "order-i5" } });
+    expect(ok.status).toBe(200);
+    expect(ok.json.vouchers).toMatchObject([{ code: codes[0], amountCents: 100, promotionId: "test-voucher" }, { code: codes[1], amountCents: 100 }]);
+    expect(ok.json.vouchers).toHaveLength(2);
+    expect((await check(codes[0]!)).json).toMatchObject({ reason: "used" });
+    expect((await staffCall("/api/vouchers/redeem", { body: { codes: [codes[0]], orderId: "another-order" } })).status).toBe(409);
+    // the same order asking again (a retry) is told yes again
+    expect((await staffCall("/api/vouchers/redeem", { body: { codes: [codes[0]], orderId: "order-i5" } })).status).toBe(200);
+    expect((await check("NOSUCHCODE")).json).toMatchObject({ reason: "unknown" });
+    expect((await call("/api/vouchers/check", { body: { code: codes[2] } })).status).toBe(401);
+  });
+
+  it("online: a voucher code goes in the shop's code box, comes off the order, is used once, and is settled with its supplier", async () => {
+    // from now on the supplier bears half of each voucher of this promotion
+    expect((await staffCall("/api/catalog/promotions", { method: "PUT", body: { ...promo, funder: { kind: "shared", supplierPct: 50, name: "Kaya Co" } } })).status).toBe(200);
+    const x = await paid(2);
+    const code = x.voucher!.code;
+    const items = [kaya(3)];
+    // not valid on the day it was earned, and the shop says so
+    const early = await call("/api/shop/promo/validate", { body: { channelId: "take-away", items, code } });
+    expect(early.json).toMatchObject({ ok: false, reason: "voucher_not_valid_yet" });
+    expect((await order({ channelId: "take-away", items, promoCode: code })).json).toMatchObject({ error: "promo_rejected", reason: "voucher_not_valid_yet" });
+    await makeValid(code);
+    expect((await call("/api/shop/promo/validate", { body: { channelId: "take-away", items, code: code.toLowerCase() } })).json).toMatchObject({ ok: true, voucher: true, code, discountCents: 100 });
+    const r = await order({ channelId: "take-away", items, promoCode: code });
+    expect(r.status).toBe(200);
+    expect(r.json).toMatchObject({ totalCents: 500, voucherCode: code, voucherDiscountCents: 100 });
+    const o = reduceOrder(r.json.orderId, await events(r.json.orderId))!;
+    expect(o.vouchersRedeemed).toEqual([{ code, amountCents: 100, promotionId: "test-voucher", name: promo.name, supplierCents: 50, funderName: "Kaya Co" }]);
+    // used once
+    expect((await order({ channelId: "take-away", items, promoCode: code })).json).toMatchObject({ error: "promo_rejected", reason: "voucher_used" });
+    // the settlement report puts half under the supplier
+    const rep = (await staffCall("/api/reports/promotions")).json;
+    expect(rep.rows.find((w: { orderId: string; promotionId: string }) => w.orderId === r.json.orderId && w.promotionId === "voucher:test-voucher")).toMatchObject({ funder: "Kaya Co", discountCents: 100, merchantCents: 50, supplierCents: 50 });
+    expect(rep.byFunder.reduce((n: number, f: { cents: number }) => n + f.cents, 0)).toBe(rep.totalCents);
+    // a voucher worth more than the order: only the order's value comes off, nothing is due, and the order goes straight to the kitchen
+    const y = await paid(2);
+    await makeValid(y.voucher!.code);
+    await db.query("UPDATE promo_vouchers SET amount_cents=500 WHERE code=$1", [y.voucher!.code]);
+    const tiny = await order({ channelId: "take-away", items: [kaya(1)], promoCode: y.voucher!.code });
+    expect(tiny.status).toBe(200);
+    expect(tiny.json).toMatchObject({ totalCents: 0, voucherDiscountCents: 200, status: "queued" });
+    expect(reduceOrder(tiny.json.orderId, await events(tiny.json.orderId))!.acceptedAt).toBeTruthy();
+    // cancelling the order that used it frees the voucher
+    expect((await staffCall(`/api/orders/${r.json.orderId}/void`, { body: { reason: "Customer left" } })).status).toBe(200);
+    expect((await check(code)).status).toBe(200);
+  });
+
+  it("K2: a full refund voids the voucher the bill earned", async () => {
+    const x = await paid(2);
+    await makeValid(x.voucher!.code);
+    expect((await check(x.voucher!.code)).status).toBe(200);
+    expect((await staffCall(`/api/orders/${x.id}/void`, { body: { reason: "Customer changed their mind" } })).status).toBe(200);
+    const after = await check(x.voucher!.code);
+    expect(after.status).toBe(400);
+    expect(after.json).toMatchObject({ reason: "voided" });
+    expect(earner).toBeTruthy();
+    expect((await staffCall("/api/catalog/promotions/test-voucher", { method: "DELETE" })).status).toBe(200);
   });
 });

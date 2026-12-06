@@ -3,7 +3,7 @@ import { askConfirm, askText } from "../proto/confirm";
 import { ProtoDialog, ProtoModal } from "../proto/ProtoDialog";
 import { lookOf } from "../looks";
 import QRCode from "qrcode";
-import { weighedPrice, confirmedPaid, formatMoney, formatQueueNumber, newId, nextQueueCounter, orderTotals, splitEqual, priceOrder, fulfilmentOf, checkStanding, paymentKey, paymentLabel, nextCourse, reduceOrder, COURSE_NAMES, menuFor, optionLines, findByBarcode, roundTotal, findOrderByCode, totalsLines, basePriceFor, RECORDED_TENDERS, recordedTender, comboSaving, isCombo, priceRange, resolveOptions, staffDiscountCents, feeCentsOf, type StaffDiscount, type BusinessConfig, type ChosenOption, type ChosenOptionInput, type Catalog, type MenuEntry, type PaymentMethod, type OrderState,  } from "@pos/core";
+import { promotionsForBasket, toOrderPromos, weighedPrice, confirmedPaid, formatMoney, formatQueueNumber, newId, nextQueueCounter, orderTotals, splitEqual, priceOrder, fulfilmentOf, checkStanding, paymentKey, paymentLabel, nextCourse, reduceOrder, COURSE_NAMES, menuFor, optionLines, findByBarcode, roundTotal, findOrderByCode, totalsLines, basePriceFor, RECORDED_TENDERS, recordedTender, comboSaving, isCombo, priceRange, resolveOptions, staffDiscountCents, feeCentsOf, type StaffDiscount, type BusinessConfig, type ChosenOption, type ChosenOptionInput, type Catalog, type MenuEntry, type PaymentMethod, type OrderState,  } from "@pos/core";
 import { hasPerm, staffFetch, useStaff } from "../auth";
 import { allEvents, deviceId, getDeviceCode, record } from "../db";
 import { useOrders } from "../hooks";
@@ -24,7 +24,7 @@ import { TillMenu } from "../till/TillMenu";
 import { ActionStrip, type Action } from "../till/ActionStrip";
 import { PayPanel, type Tender, type TenderOption } from "../till/PayPanel";
 import { ManageItem } from "../till/ManageItem";
-import { CancelOrderDialog, CustomerDialog, GiftCardDialog, DiningDialog, DoneDialog, ExtraItemDialog, FeeDialog, GuestsDialog, HeldDialog, QuantityDialog, TaxDialog, loadMember, BarcodeDialog, CouponDialog, HandoverDialog, InvoiceDialog, couponCents, type HandoverOrder, type MemberSummary, type TillCoupon } from "../till/Dialogs";
+import { CancelOrderDialog, CustomerDialog, GiftCardDialog, DiningDialog, DoneDialog, ExtraItemDialog, FeeDialog, GuestsDialog, HeldDialog, QuantityDialog, TaxDialog, loadMember, BarcodeDialog, CouponDialog, HandoverDialog, InvoiceDialog, couponCents, type HandoverOrder, type MemberSummary, type TillCoupon , type TillVoucher } from "../till/Dialogs";
 import { TEXT_SCALE, loadPrefs, setLayout, usePrefs } from "../prefs";
 import { arrange, arrangeAll, loadTillSettings, openCustomAction, saveTill, useTillSettings, actionsPref, tendersPref, ACTION_POOL } from "../till/tillSettings";
 import { onRouteChange, queryParams } from "../nav";
@@ -117,6 +117,8 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   const [usePoints, setUsePoints] = useState(false);
   /** A promo code scanned or typed onto this order (Scan Coupon). */
   const [coupon, setCoupon] = useState<TillCoupon | null>(null);
+  /** Bounce-back vouchers on this ticket, not yet used: they are marked used on the server when the order is paid. */
+  const [vouchers, setVouchers] = useState<TillVoucher[]>([]);
   const [paying, setPaying] = useState(false);
   const shift = useShift();
   const shiftRequired = useShiftRequired();
@@ -185,7 +187,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     if (!customerId || !online || !staff) setBalance(null);
     else void getBalance(customerId).then((b) => alive && setBalance(b));
     if (!customerId || !online || !staff) { setMemberInfo(null); setUsePoints(false); }
-    else void loadMember(customerId).then((m) => { if (alive) { setMemberInfo(m); if (!m) setUsePoints(false); } });
+    else void loadMember(customerId, orderId ?? pendingId.current).then((m) => { if (alive) { setMemberInfo(m); if (!m) setUsePoints(false); } });
     return () => {
       alive = false;
     };
@@ -221,28 +223,58 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     ...billDiscounts.map((d): StaffDiscount => ({ id: d.id, scope: "bill", kind: d.kind, value: d.value, reason: d.reason, at: 0 })),
   ];
   // Opening the member panel reads their credit, points and orders afresh.
-  useEffect(() => { if (dialog === "customer" && customerId && online && staff) void loadMember(customerId).then((m) => m && setMemberInfo(m)); }, [dialog]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (dialog === "customer" && customerId && online && staff) void loadMember(customerId, orderId ?? pendingId.current).then((m) => m && setMemberInfo(m)); }, [dialog]); // eslint-disable-line react-hooks/exhaustive-deps
   const openedOrder = orderId ? orders.find((o) => o.orderId === orderId) : undefined;
   const openedTax = openedOrder?.taxOn;
   // Points already spent on this order stay as they are; otherwise the attached member's points are used when staff asked for them.
   const pointsIn = openedOrder?.pointsRedeemed ? { balance: openedOrder.pointsRedeemed, requested: openedOrder.pointsRedeemed } : usePoints && memberInfo?.rewards.pointsEnabled && !openedOrder?.split ? { balance: memberInfo.member.points, requested: null } : null;
   /** A line sold through another dining channel follows that channel's service charge, not the order's. */
   const lineService = (b: BagLine): { serviceCharge?: boolean } => { const c = b.channelId && b.channelId !== channelId ? catalog.channels.find((x) => x.id === b.channelId) : undefined; return c ? { serviceCharge: c.serviceCharge } : {}; };
+  /** Lines not yet sent whose item has since been marked sold out. */
+  const soldOutNow = bag.filter((l) => !l.sent && !l.extra && menu.find((m) => m.id === l.item.id)?.soldOut);
+  // Promotions on the bag as it stands, worked out on the device (so they apply with no network). A free product a promotion already added is left out.
+  const promo = promotionsForBasket(
+    bag.map((b) => ({ lineId: b.key, productId: b.item.id, unitCents: effUnit(b), qty: b.qty, ...(b.promoGift ? { promoGift: b.promoGift } : {}) })),
+    catalog.promotions,
+    (id) => catalog.products.find((x) => x.id === id)?.category,
+    { at: Date.now(), member: !!memberInfo && customerId === memberInfo.member.id, ...(memberInfo && customerId === memberInfo.member.id && memberInfo.promoExhausted?.length ? { exhausted: new Set(memberInfo.promoExhausted) } : {}), priceOf: (id) => { const m = menu.find((x) => x.id === id); return m && !m.soldOut && !m.byWeight ? m.priceCents : undefined; } },
+  );
+  // A purchase-with-purchase price that was on the ticket and no longer is while its items still are (H3): say so, once.
+  const pwpOn = promo.applied.filter((a) => a.kind === "pwp").map((a) => a.promotionId).join(",");
+  const pwpWas = useRef("");
+  useEffect(() => {
+    const gone = pwpWas.current.split(",").filter((id) => id && !pwpOn.split(",").includes(id));
+    pwpWas.current = pwpOn;
+    for (const id of gone) {
+      const p = (catalog.promotions ?? []).find((x) => x.id === id);
+      const still = p && bag.some((b) => (p.target?.productIds ?? []).includes(b.item.id) || (p.target?.categories ?? []).includes(b.item.category));
+      if (p && still && p.mechanic.kind === "pwp") notify(`${p.name}: the special price was withdrawn because the order is now below ${formatMoney(p.mechanic.thresholdCents)}. The items are back at their normal price.`);
+    }
+  }, [pwpOn]);
+  /** Free products the bag should carry that are not on the order yet, and ones on the order that are no longer earned. */
+  const giftsOnOrder = (promotionId: string, productId: string) => bag.filter((b) => b.promoGift === promotionId && b.item.id === productId).reduce((n, b) => n + b.qty, 0);
+  const giftsToAdd = promo.gifts.map((g) => ({ ...g, qty: g.qty - giftsOnOrder(g.promotionId, g.productId) })).filter((g) => g.qty > 0);
+  // For a split bill: each line's promotion share, and the sets that stay on one check when sharing is off (Ruling 4). By order line id.
+  const orderLineId = (key: string) => bag.find((b) => b.key === key)?.sent?.lineId ?? key;
+  const promoByLine = new Map(Object.entries(promo.lines).map(([key, v]) => [orderLineId(key), v.savingCents]));
+  const promoSets = promo.applied.filter((a) => a.set && a.set.length > 0).map((a) => ({ name: a.name, lineIds: [...a.set!.map(orderLineId), ...bag.filter((b) => b.promoGift === a.promotionId).map((b) => b.sent?.lineId ?? b.key)] })).filter((k) => k.lineIds.length > 1);
   const priceInput = {
-    lines: bag.map((b) => ({ name: b.item.name, unitCents: effUnit(b), qty: b.qty, pointsExempt: b.item.pointsExempt, bcrs: !!b.item.bcrs, taxInclusive: b.item.taxInclusive, taxGroup: b.item.taxGroup, ...lineService(b) })),
+    lines: bag.map((b) => ({ name: b.item.name, unitCents: effUnit(b), qty: b.qty, promoCents: promo.lines[b.key]?.savingCents, pointsExempt: b.item.pointsExempt, bcrs: !!b.item.bcrs, bcrsUnits: b.item.bcrsUnits, taxInclusive: b.item.taxInclusive, taxGroup: b.item.taxGroup, ...lineService(b) })),
     fulfilment,
     serviceCharge: channel.serviceCharge,
+    promoCents: promo.savingCents,
+    voucherCents: (openedOrder?.vouchersRedeemed ?? []).reduce((n, v) => n + v.amountCents, 0) + vouchers.reduce((n, v) => n + v.amountCents, 0),
     discountCents: staffDiscountCents(bag.map((b) => ({ lineId: b.key, unitCents: effUnit(b), qty: b.qty })), staffDiscounts).totalCents,
     ...(taxOff ? { taxRemoved: true } : {}),
     points: pointsIn,
     // A coupon already on the order stays as it was applied; one just scanned is worked out on the items as they stand.
-    coupon: openedOrder?.coupon ? { amountCents: openedOrder.coupon.amountCents, minSpendCents: openedOrder.coupon.minSpendCents } : coupon ? { amountCents: couponCents(coupon, bag.reduce((n, b) => n + effUnit(b) * b.qty, 0)), minSpendCents: coupon.minSpendCents } : null,
+    coupon: openedOrder?.coupon ? { amountCents: openedOrder.coupon.amountCents, minSpendCents: openedOrder.coupon.minSpendCents } : coupon ? { amountCents: couponCents(coupon, Math.max(0, bag.reduce((n, b) => n + effUnit(b) * b.qty, 0) - promo.savingCents)), minSpendCents: coupon.minSpendCents } : null,
     // An order already opened keeps the tax answer it was opened with, even if the outlet's setting has changed since.
     config: (openedTax === undefined || openedTax === config.pricing.gstOn) && (openedOrder?.serviceRate === undefined || openedOrder.serviceRate === config.pricing.serviceRate) ? config.pricing : { ...config.pricing, ...(openedTax !== undefined ? { gstOn: openedTax } : {}), ...(openedOrder?.serviceRate !== undefined ? { serviceRate: openedOrder.serviceRate } : {}) },
   };
   // A fee on the whole order: a percentage is of the items left after discounts.
   const unfeed = priceOrder(priceInput);
-  const feeCents = fees.length ? feeCentsOf(fees, unfeed.subtotal - unfeed.couponDiscount - unfeed.discountCents) : 0;
+  const feeCents = fees.length ? feeCentsOf(fees, unfeed.subtotal - unfeed.promoDiscount - unfeed.couponDiscount - unfeed.voucherDiscount - unfeed.discountCents) : 0;
   const priced = feeCents ? priceOrder({ ...priceInput, feeCents }) : unfeed;
 
   /** A discount or price change the staff member chose (and a manager approved when needed). */
@@ -509,6 +541,8 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
    */
   async function place(payment: { method: PaymentMethod; tender?: string; tenderName?: string; reference?: string; confirmed: boolean; amountCents?: number; roundingCents?: number; checkId?: string; tenderedCents?: number } | null, existingOrderId?: string, /** Paying by QR: no payment yet, but the points and coupon are spent on this order. */ settling = false): Promise<{ queue?: string; orderId: string; /** Ticket line key to the id it was placed under. */ lineIds: Map<string, string> } | undefined> {
     if (!bag.length) return undefined;
+    // An item that sold out while it sat on the ticket (M3): the order is not sent or paid until that line is dealt with.
+    if (soldOutNow.length) { notify(`Sold out: ${soldOutNow.map((l) => l.item.name).join(", ")}. Remove ${soldOutNow.length === 1 ? "it" : "them"} from the ticket before sending or paying.`); return undefined; }
     const id = orderId ?? existingOrderId ?? newId();
     let queueNumber = linked?.queueNumber;
     if (!orderId) {
@@ -543,6 +577,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
         qty: l.qty,
         pointsExempt: l.item.pointsExempt,
         bcrs: !!l.item.bcrs,
+        ...(l.item.bcrs && (l.item.bcrsUnits ?? 1) > 1 ? { bcrsUnits: l.item.bcrsUnits } : {}),
         ...(l.item.taxInclusive !== undefined ? { taxInclusive: l.item.taxInclusive } : {}),
         ...(l.item.taxGroup ? { taxGroup: l.item.taxGroup } : {}),
         ...(l.course ? { course: l.course } : {}),
@@ -556,6 +591,19 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
         options: (l.stored ? false : l.options.length) || l.note ? [...(l.stored ? [] : l.options), ...(l.note ? [{ group: "Special request", name: `Note: ${l.note}`, qty: 1, priceCents: 0 }] : [])] : undefined,
       });
     }
+    // Promotions: a named free product is added at 0; one no longer earned comes off; and what the promotions come to is frozen on the order.
+    for (const g of giftsToAdd) {
+      const m = menu.find((x) => x.id === g.productId);
+      if (m) await record(id, { type: "ItemAdded", lineId: newId(), productId: m.id, name: m.name, unitCents: 0, qty: g.qty, promoGift: g.promotionId, pointsExempt: true, bcrs: !!m.bcrs, ...(m.bcrs && (m.bcrsUnits ?? 1) > 1 ? { bcrsUnits: m.bcrsUnits } : {}) });
+    }
+    for (const b of bag.filter((x) => x.promoGift && x.sent)) {
+      const earned = promo.gifts.find((g) => g.promotionId === b.promoGift && g.productId === b.item.id)?.qty ?? 0;
+      const before = bag.filter((x) => x.promoGift === b.promoGift && x.item.id === b.item.id && x.sent && bag.indexOf(x) < bag.indexOf(b)).reduce((n, x) => n + x.qty, 0);
+      const keep = Math.max(0, Math.min(b.qty, earned - before));
+      if (keep !== b.qty) await record(id, { type: "ItemQtySet", lineId: b.sent!.lineId, qty: keep });
+    }
+    const promosNow = toOrderPromos(promo, catalog.promotions ?? []).map((p) => ({ ...p, lines: p.lines.map((s) => ({ lineId: lineIds.get(s.lineId) ?? s.lineId, cents: s.cents })), ...(p.setLineIds ? { setLineIds: p.setLineIds.map((k) => lineIds.get(k) ?? k) } : {}) }));
+    if (JSON.stringify(promosNow) !== JSON.stringify(linked?.promos ?? [])) await record(id, { type: "PromotionsApplied", applied: promosNow, ...(staff ? { byName: staff.name } : {}) });
     const note = orderNote.trim();
     if (note !== (linked?.note ?? "")) await record(id, { type: "OrderNoted", note, ...(staff ? { byName: staff.name } : {}) });
     // Prices changed by hand and discounts given, each with who gave it and who approved it. (Ones already on the order are not written twice.)
@@ -587,6 +635,8 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     if (paying && pointsToTake > 0) await record(id, { type: "PointsRedeemed", points: pointsToTake });
     // The coupon (already counted as used by payDone) is written onto the order with what it took off.
     if (paying && coupon && !linked?.coupon && priced.couponDiscount > 0) await record(id, { type: "CouponApplied", title: `${coupon.code} · ${coupon.title}`.slice(0, 80), amountCents: priced.couponDiscount, minSpendCents: coupon.minSpendCents });
+    // Vouchers (already marked used by payDone) are written onto the order.
+    if (paying) for (const v of vouchers) await record(id, { type: "VoucherRedeemed", code: v.code, amountCents: v.amountCents, name: v.title, ...(v.promotionId ? { promotionId: v.promotionId } : {}), ...(v.supplierCents ? { supplierCents: v.supplierCents } : {}), ...(v.funderName ? { funderName: v.funderName } : {}), ...(staff ? { byName: staff.name } : {}) });
     if (payment?.roundingCents) await record(id, { type: "RoundingApplied", cents: payment.roundingCents, tender: payment.tender ?? payment.method, ...(staff ? { byName: staff.name } : {}) });
     if (payment) {
       const paymentId = newId();
@@ -603,7 +653,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     setOrderId(null);
     // The member belongs to the order that just went, not to whoever is served next.
     if (memberInfo) { setCustomerId(""); setUsePoints(false); }
-    if (paying) { setCoupon(null); pendingId.current = newId(); }
+    if (paying) { setCoupon(null); setVouchers([]); pendingId.current = newId(); }
     return { queue: queueNumber, orderId: id, lineIds };
   }
 
@@ -705,7 +755,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   const retail = config.serviceMode === "retail";
   const tableService = !prepay && !!dineChannel && !retail;
   const unsent = bag.some((l) => !l.sent) || (!orderId && bag.length > 0);
-  const resetOrder = () => { setBag([]); setBillDiscounts([]); setFees([]); setTaxOff(null); setUsePoints(false); setCoupon(null); setOrderNote(""); setPax(1); setPendingQty(1); setPayView(false); setSheetOpen(false); setOrderId(null); setPayCheckId(null); };
+  const resetOrder = () => { setBag([]); setBillDiscounts([]); setFees([]); setTaxOff(null); setUsePoints(false); setCoupon(null); setVouchers([]); setOrderNote(""); setPax(1); setPendingQty(1); setPayView(false); setSheetOpen(false); setOrderId(null); setPayCheckId(null); };
   /** Put what is on screen aside as a draft (a table's bill with unsent items stays with the table). */
   const parkCurrent = () => {
     if (!unsent) return false;
@@ -725,7 +775,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     setHeld((cur) => [...cur.filter((x) => x.id !== id), ...mine]);
     setBag(h.bag); setBillDiscounts(h.billDiscounts); setOrderNote(h.orderNote); setChosenChannel(h.channelId); setSpot(h.spot); setPax(h.pax); setCustomerId(h.customerId); setOrderId(h.orderId ?? null); setFees(h.fees ?? []); setTaxOff(h.taxOff ?? null); setPayView(false); setFlash(null); setView("order");
   };
-  const heldTotal = (h: HeldOrder) => priceOrder({ lines: h.bag.map((b) => ({ name: b.item.name, unitCents: effUnit(b), qty: b.qty, pointsExempt: b.item.pointsExempt, bcrs: !!b.item.bcrs, taxInclusive: b.item.taxInclusive, taxGroup: b.item.taxGroup })), fulfilment: fulfilmentOf((channels.find((c) => c.id === h.channelId) ?? channel).kind), serviceCharge: (channels.find((c) => c.id === h.channelId) ?? channel).serviceCharge, config: config.pricing }).total;
+  const heldTotal = (h: HeldOrder) => priceOrder({ lines: h.bag.map((b) => ({ name: b.item.name, unitCents: effUnit(b), qty: b.qty, pointsExempt: b.item.pointsExempt, bcrs: !!b.item.bcrs, bcrsUnits: b.item.bcrsUnits, taxInclusive: b.item.taxInclusive, taxGroup: b.item.taxGroup })), fulfilment: fulfilmentOf((channels.find((c) => c.id === h.channelId) ?? channel).kind), serviceCharge: (channels.find((c) => c.id === h.channelId) ?? channel).serviceCharge, config: config.pricing }).total;
   const cancelOrder = () => {
     if (splitLocked()) return notify("This bill is split into checks. Refund any payments and clear the split before cancelling.");
     if (orderId) {
@@ -744,9 +794,9 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   function loadOrder(o: OrderState) {
     const lines: BagLine[] = o.lines.filter((l) => l.qty > 0).map((l) => {
       const m = menu.find((x) => x.id === l.productId);
-      const item = { ...(m ?? ({ id: l.productId, name: l.name, priceCents: l.unitCents, pricebookId: "" } as unknown as MenuEntry)), name: l.name, bcrs: l.bcrs, pointsExempt: l.pointsExempt, taxInclusive: l.taxInclusive, taxGroup: l.taxGroup } as MenuEntry;
+      const item = { ...(m ?? ({ id: l.productId, name: l.name, priceCents: l.unitCents, pricebookId: "" } as unknown as MenuEntry)), name: l.name, bcrs: l.bcrs, bcrsUnits: l.bcrsUnits, pointsExempt: l.pointsExempt, taxInclusive: l.taxInclusive, taxGroup: l.taxGroup } as MenuEntry;
       return {
-        key: `sent:${l.lineId}`, item, qty: l.qty, selection: [], options: l.build ? [...builtLines(l.build), ...(l.options ?? [])] : l.options ?? [], unitCents: l.unitCents, sent: { lineId: l.lineId },
+        key: `sent:${l.lineId}`, item, qty: l.qty, ...(l.promoGift ? { promoGift: l.promoGift } : {}), selection: [], options: l.build ? [...builtLines(l.build), ...(l.options ?? [])] : l.options ?? [], unitCents: l.unitCents, sent: { lineId: l.lineId },
         ...(l.course ? { course: l.course } : {}), ...(l.seat ? { seat: l.seat } : {}), ...(l.channelId ? { channelId: l.channelId, ...(l.channelName ? { channelName: l.channelName } : {}) } : {}), ...(l.held ? { hold: true } : {}),
         discounts: (o.discounts ?? []).filter((d) => d.scope === "line" && d.lineId === l.lineId).map((d) => ({ id: d.id, kind: d.kind, value: d.value, reason: d.reason, existing: true })),
       };
@@ -983,16 +1033,23 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     if (t === "credit" && training) return notify("Member credit is not charged in training mode.");
     if (t === "credit" && balance !== null && balance < due) return notify(`Not enough credit: ${formatMoney(balance)} available, ${formatMoney(due)} needed.`);
     // A coupon is counted as used for this order first. If the code is no longer good, nothing is recorded.
-    if (coupon && !openedOrder?.coupon && priced.couponDiscount > 0) {
-      const r = await staffFetch("/api/promos/claim", { body: { code: coupon.code, orderId: orderId ?? pendingId.current, subtotalCents: priced.subtotal, memberId: isMember ? memberInfo!.member.id : null } });
+    // (In training mode nothing real is used up: a code, a voucher and points are only checked, never taken.)
+    if (coupon && !openedOrder?.coupon && priced.couponDiscount > 0 && !training) {
+      const r = await staffFetch("/api/promos/claim", { body: { code: coupon.code, orderId: orderId ?? pendingId.current, subtotalCents: priced.subtotal - priced.promoDiscount, memberId: isMember ? memberInfo!.member.id : null } });
       if (!("res" in r)) return notify(r.problem);
       if (!r.res.ok) { const j = (await r.res.json().catch(() => ({}))) as { message?: string }; setCoupon(null); return notify(`${j.message ?? "That coupon can no longer be used."} It was taken off the order.`); }
       const j = (await r.res.json()) as { discountCents: number };
       if (j.discountCents !== priced.couponDiscount) return notify("The coupon's value changed. Check the total and press Done again.");
     }
+    // Vouchers are marked used for this order first, all or none. If one is no longer good, nothing is recorded and it is taken off.
+    if (vouchers.length && !training) {
+      const r = await staffFetch("/api/vouchers/redeem", { body: { codes: vouchers.map((v) => v.code), orderId: orderId ?? pendingId.current } });
+      if (!("res" in r)) return notify(r.problem);
+      if (!r.res.ok) { const j = (await r.res.json().catch(() => ({}))) as { message?: string; code?: string }; setVouchers((cur) => cur.filter((v) => v.code !== j.code)); return notify(`${j.message ?? "A voucher can no longer be used."} It was taken off the order. Check the total and pay again.`); }
+    }
     // Points are taken from the member first. If that fails, nothing is recorded and the order stays as it is.
     const oid = orderId ?? pendingId.current;
-    if (pointsToTake > 0) {
+    if (pointsToTake > 0 && !training) {
       const r = await staffFetch(`/api/members/${memberInfo!.member.id}/redeem`, { body: { points: pointsToTake, orderId: oid } });
       if (!("res" in r)) return notify(r.problem);
       if (!r.res.ok) { void loadMember(customerId).then(setMemberInfo); return notify(r.res.status === 409 ? "The member does not have enough points any more. Their balance has been refreshed." : "The points could not be used. Check the connection and try again."); }
@@ -1057,10 +1114,16 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     <div className="totals">
       <div className="totals-details">
         {row("Sub Total", formatMoney(priced.subtotal))}
+        {soldOutNow.map((l) => <div className="row" key={`so:${l.key}`} role="alert"><span style={{ color: "#c62828", fontWeight: 700 }}>Sold out: {l.item.name}. Remove it to continue.</span></div>)}
+        {promo.applied.map((a) => (a.savingCents > 0 ? <div className="row" key={a.promotionId}><span>{a.name}{(() => { const v = (catalog.promotions ?? []).find((x) => x.id === a.promotionId)?.version; return v ? <small className="muted" title="The version of this promotion this till holds"> v{v}</small> : null; })()}</span><span>−{formatMoney(a.savingCents)}</span></div> : null))}
+        {promo.offers.map((o) => <div className="row" key={`offer:${o.promotionId}`}><span>Unlocked: {o.name} · {formatMoney(o.priceCents)} each{o.left !== null ? ` (${o.left} more)` : ""}</span></div>)}
+        {giftsToAdd.map((g) => <div className="row" key={`${g.promotionId}:${g.productId}`}><span>Free: {menu.find((x) => x.id === g.productId)?.name ?? "item"} ×{g.qty}</span><span>{formatMoney(0)}</span></div>)}
         {row("Discounts", formatMoney(priced.discountCents), priced.discountCents > 0)}
         {priced.fee > 0 && row("Service fee", formatMoney(priced.fee))}
         {priced.service > 0 && row(`Service charge (${Math.round(config.pricing.serviceRate * 100)}%)`, formatMoney(priced.service))}
         {priced.couponDiscount > 0 && <div className="row"><span>Coupon{coupon ? ` ${coupon.code}` : ""} · −{formatMoney(priced.couponDiscount)}</span>{coupon && !linked?.coupon && <span className="unlink" role="button" tabIndex={0} onClick={() => setCoupon(null)}>remove</span>}</div>}
+        {vouchers.map((v) => <div className="row" key={v.code}><span>Voucher {v.code} <span className="unlink" role="button" tabIndex={0} onClick={() => setVouchers((cur) => cur.filter((x) => x.code !== v.code))}>Remove</span></span><span>−{formatMoney(v.amountCents)}</span></div>)}
+        {(openedOrder?.vouchersRedeemed ?? []).map((v) => <div className="row" key={v.code}><span>Voucher {v.code}</span><span>−{formatMoney(v.amountCents)}</span></div>)}
         {coupon && priced.couponIneligible && <div className="row"><span>Coupon {coupon.code}: needs {formatMoney(coupon.minSpendCents)} of items</span><span className="unlink" role="button" tabIndex={0} onClick={() => setCoupon(null)}>remove</span></div>}
         {priced.pointsDiscount > 0 && row(`Points (${priced.pointsUsed})`, `−${formatMoney(priced.pointsDiscount)}`)}
         {priced.gst > 0 && row(config.pricing.taxName ?? "GST", formatMoney(priced.gst))}
@@ -1175,7 +1238,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
         }} />
       )}
       {managing && <ManageItem readOnly={!hasPerm(staff, "catalog.manage")} item={managing} catalog={catalog} outletId={config.outletName} channels={channels.map((c) => ({ id: c.id, name: c.name }))} onClose={() => setManaging(null)} />}
-      {dialog === "coupon" && <CouponDialog current={coupon} subtotalCents={priced.subtotal} memberId={isMember ? memberInfo!.member.id : null} onSet={setCoupon} onClose={() => setDialog(null)} />}
+      {dialog === "coupon" && <CouponDialog vouchers={vouchers} onVoucher={(v) => setVouchers((cur) => (cur.some((x) => x.code === v.code) ? cur : [...cur, v]))} current={coupon} subtotalCents={priced.subtotal - priced.promoDiscount} memberId={isMember ? memberInfo!.member.id : null} onSet={setCoupon} onClose={() => setDialog(null)} />}
       {dialog === "barcode" && <BarcodeDialog find={addByBarcode} onClose={() => setDialog(null)} />}
       {dialog === "invoice" && <InvoiceDialog title={`Invoice · ${linked?.queueNumber ? `Order ${linked.queueNumber}` : spot && channel.kind === "dine_in" ? spot : "New order"}`} lines={invoiceLines()} onClose={() => setDialog(null)} />}
       {dialog === "giftcards" && <GiftCardDialog canSwitch={hasPerm(staff, "wallet.refund")} onClose={() => setDialog(null)} />}
@@ -1328,7 +1391,8 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       {splitOpen && (
         <SplitDialog
           totalCents={linked ? orderTotals(linked, config).total : priced.total}
-          lines={(linked && !bag.some((l) => !l.sent) ? linked.lines.filter((l) => l.qty > 0).map((l) => ({ lineId: l.lineId, name: l.name, qty: l.qty, unitCents: l.unitCents, seat: l.seat })) : bag.map((l) => ({ lineId: l.sent?.lineId ?? l.key, name: l.item.name, qty: l.qty, unitCents: effUnit(l), seat: l.seat })))}
+          lines={(linked && !bag.some((l) => !l.sent) ? linked.lines.filter((l) => l.qty > 0).map((l) => ({ lineId: l.lineId, name: l.name, qty: l.qty, unitCents: l.unitCents, seat: l.seat })) : bag.map((l) => ({ lineId: l.sent?.lineId ?? l.key, name: l.item.name, qty: l.qty, unitCents: effUnit(l), seat: l.seat }))).map((l) => ({ ...l, netCents: l.qty * l.unitCents - (promoByLine.get(l.lineId) ?? 0) }))}
+          keep={config.pricing.splitSharePromo ? [] : promoSets}
           guests={pax}
           onCreate={(m, plan) => void createSplit(m, plan)} onClose={() => setSplitOpen(false)}
         />
@@ -1357,7 +1421,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
           </ProtoDialog>
         </div>
       )}
-      {refundOpen && linked && <ProtoModal title="Refund Payments" wide onClose={() => setRefundOpen(false)}><p className="muted">Refunding returns a payment to the customer and reopens that part of its check.</p><div className="setours refundbody"><RefundPanel order={linked} onDone={() => setRefundOpen(false)} startOpen /></div><div className="actions"><button onClick={() => setRefundOpen(false)}>Done</button></div></ProtoModal>}
+      {refundOpen && linked && <ProtoModal title="Refund Payments" wide onClose={() => setRefundOpen(false)}><p className="muted">Refunding returns a payment to the customer and reopens that part of its check.</p><div className="setours refundbody"><RefundPanel order={linked} config={config} onDone={() => setRefundOpen(false)} startOpen /></div><div className="actions"><button onClick={() => setRefundOpen(false)}>Done</button></div></ProtoModal>}
       {done && <DoneDialog orderId={done.orderId} queue={done.queue} changeCents={done.change} totalCents={done.total} onClose={() => setDone(null)} />}
       {noteFor && (() => {
         const line = noteFor.scope === "line" ? bag.find((b) => b.key === noteFor.key) : undefined;

@@ -3,7 +3,9 @@ import { channelById, menuFor, fulfilmentOf, type Catalog, type Channel, type Pr
 import { isFullyPaid, visibleToKitchen, type OrderState } from "./events.js";
 import { resolveOptions, type ChosenOption, type ChosenOptionInput, type OptionError } from "./options.js";
 import { groupedBuild, hasBuilder, priceBuild, type BuildInput, type BuildValidation, type StoredBuild } from "./builder.js";
-import { priceOrder, type CouponInput, type PointsInput, type PriceResult } from "./pricing.js";
+import { promotionsForBasket, toOrderPromos } from "./promotions.js";
+import { newId, type OrderPromo } from "./events.js";
+import { containersPer, priceOrder, type CouponInput, type PointsInput, type PriceResult } from "./pricing.js";
 
 /**
  * Customer ordering. The customer's device proposes (channel, items, quantities); the SERVER decides
@@ -46,6 +48,12 @@ export interface QuoteLine {
   taxGroup?: string;
   /** The item's deposit setting at the moment of sale, frozen on the order line. */
   bcrs: boolean;
+  /** Containers in one (a 6-pack = 6), frozen with the deposit setting. Missing = 1. */
+  bcrsUnits?: number;
+  /** Its place in the quote ("q0", "q1"...): what the quote's promotions refer to. */
+  key?: string;
+  /** A free product a promotion added at 0: the promotion's id. */
+  promoGift?: string;
   options: ChosenOption[];
   /** Build-your-own: the structured build with every selection's allocation frozen (full price, covered by allowance, charged). */
   build?: StoredBuild;
@@ -58,10 +66,12 @@ export type Quote =
       fulfilment: ReturnType<typeof fulfilmentOf>;
       lines: QuoteLine[];
       priced: PriceResult;
+      /** The promotions that applied; their line ids are the quote lines' keys. */
+      promos: OrderPromo[];
     }
   | { ok: false; error: QuoteError; productId?: string; validation?: BuildValidation };
 
-export function quoteOrder(catalog: Catalog, config: BusinessConfig, ctx: PriceContext, items: readonly QuoteItem[], points?: PointsInput | null, coupon?: CouponInput | null): Quote {
+export function quoteOrder(catalog: Catalog, config: BusinessConfig, ctx: PriceContext, items: readonly QuoteItem[], points?: PointsInput | null, coupon?: CouponInput | null, /** Bounce-back vouchers used on this order: they come off after promotions and the coupon. */ voucherCents?: number): Quote {
   const channel = channelById(catalog, ctx.channelId);
   if (!channel) return { ok: false, error: "unknown_channel" };
   if (!channel.active) return { ok: false, error: "channel_off" };
@@ -96,13 +106,21 @@ export function quoteOrder(catalog: Catalog, config: BusinessConfig, ctx: PriceC
     const have = merged.get(key);
     const qty = (have?.qty ?? 0) + it.qty;
     if (qty > MAX_QTY) return { ok: false, error: "bad_quantity", productId: it.productId };
-    merged.set(key, { productId: it.productId, name: m.name, unitCents: m.priceCents + r.extraCents, qty, pointsExempt: m.pointsExempt, bcrs: !!m.bcrs, ...(m.taxInclusive !== undefined ? { taxInclusive: m.taxInclusive } : {}), ...(m.taxGroup ? { taxGroup: m.taxGroup } : {}), ...(built ? { build: built } : {}), options: note ? [...r.options, { group: "Special request", name: `Note: ${note}`, qty: 1, priceCents: 0 }] : r.options });
+    merged.set(key, { productId: it.productId, name: m.name, unitCents: m.priceCents + r.extraCents, qty, pointsExempt: m.pointsExempt, bcrs: !!m.bcrs, ...(m.bcrs && containersPer(m.bcrsUnits) > 1 ? { bcrsUnits: containersPer(m.bcrsUnits) } : {}), ...(m.taxInclusive !== undefined ? { taxInclusive: m.taxInclusive } : {}), ...(m.taxGroup ? { taxGroup: m.taxGroup } : {}), ...(built ? { build: built } : {}), options: note ? [...r.options, { group: "Special request", name: `Note: ${note}`, qty: 1, priceCents: 0 }] : r.options });
   }
-  const lines = [...merged.values()];
+  const lines = [...merged.values()].map((l, i) => ({ ...l, key: `q${i}` }));
   if (lines.length > MAX_LINES) return { ok: false, error: "too_many_items" };
+  // Promotions, on the basket as ordered. A named free product is added at 0 when it can be sold here.
+  const at = ctx.at ?? Date.now();
+  const promo = promotionsForBasket(lines.map((l) => ({ lineId: l.key, productId: l.productId, unitCents: l.unitCents, qty: l.qty })), catalog.promotions, (id) => menu.get(id)?.category, { at, member: !!ctx.member, ...(ctx.promoExhausted?.length ? { exhausted: new Set(ctx.promoExhausted) } : {}), priceOf: (id) => { const g = menu.get(id); return g && !g.soldOut && !g.byWeight ? g.priceCents : undefined; } });
+  const promos = toOrderPromos(promo, catalog.promotions ?? []);
+  for (const g of promo.gifts) {
+    const m = menu.get(g.productId);
+    if (m) lines.push({ productId: m.id, name: m.name, unitCents: 0, qty: g.qty, pointsExempt: true, bcrs: !!m.bcrs, ...(m.bcrs && containersPer(m.bcrsUnits) > 1 ? { bcrsUnits: containersPer(m.bcrsUnits) } : {}), key: `q${lines.length}`, promoGift: g.promotionId, options: [] });
+  }
   const fulfilment = fulfilmentOf(channel.kind);
-  const priced = priceOrder({ lines: lines.map((l) => ({ name: l.name, unitCents: l.unitCents, qty: l.qty, pointsExempt: l.pointsExempt, bcrs: l.bcrs, taxInclusive: l.taxInclusive, taxGroup: l.taxGroup })), fulfilment, serviceCharge: channel.serviceCharge, points: points ?? null, coupon: coupon ?? null, config: config.pricing });
-  return { ok: true, channel, fulfilment, lines, priced };
+  const priced = priceOrder({ lines: lines.map((l) => ({ name: l.name, unitCents: l.unitCents, qty: l.qty, promoCents: promo.lines[l.key]?.savingCents, pointsExempt: l.pointsExempt, bcrs: l.bcrs, bcrsUnits: l.bcrsUnits, taxInclusive: l.taxInclusive, taxGroup: l.taxGroup })), fulfilment, serviceCharge: channel.serviceCharge, points: points ?? null, coupon: coupon ?? null, promoCents: promo.savingCents, ...(voucherCents ? { voucherCents } : {}), config: config.pricing });
+  return { ok: true, channel, fulfilment, lines, priced, promos };
 }
 
 // ---- what the customer is told ----------------------------------------------------------------
@@ -186,4 +204,11 @@ export function queueView(orders: readonly OrderState[], mine: OrderState, confi
   if (ahead === 0) wait = typical;
   else if (lastHalfHour >= 3) wait = Math.max(typical, ((ahead + 1) / lastHalfHour) * 30 * MIN);
   return { ahead, etaMinutes: wait === null ? null : Math.min(120, Math.max(1, Math.ceil(wait / MIN))) };
+}
+
+/** A quote's lines with their order line ids, and its promotions pointing at those ids: what the order's events are written from. */
+export function placeQuote(quote: Extract<Quote, { ok: true }>): { lines: Array<QuoteLine & { lineId: string }>; promos: OrderPromo[] } {
+  const lines = quote.lines.map((l) => ({ ...l, lineId: newId() }));
+  const idOf = new Map(lines.map((l) => [l.key, l.lineId]));
+  return { lines, promos: quote.promos.map((p) => ({ ...p, lines: p.lines.map((s) => ({ lineId: idOf.get(s.lineId) ?? s.lineId, cents: s.cents })), ...(p.setLineIds ? { setLineIds: p.setLineIds.map((k) => idOf.get(k) ?? k) } : {}) })) };
 }

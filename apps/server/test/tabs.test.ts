@@ -492,6 +492,17 @@ describe("a coupon on the tab and personal points (Spec 12.4 D3, 12.7, 8.2)", ()
     const short = await tcall("/api/shop/tab/coupons", { body: { couponId: wallet[1] }, who: alex, bearer: a.token });
     expect(short.status).toBe(400);
     expect(short.json).toMatchObject({ error: "coupon_not_eligible", shortfallCents: 5000 - 1750 });
+    // a bounce-back voucher from a receipt: a guest can put it on (no sign-in), it does not take the coupon slot, and taking it off frees it
+    await db.query("INSERT INTO promo_vouchers (merchant_id,code,promotion_id,name,order_id,amount_cents,valid_from,valid_to,max_redeem) SELECT merchant_id,'VTABTEST22','p-v','Spend and return','earner-1',100,now() - interval '1 day',now() + interval '5 days',1 FROM tabs LIMIT 1");
+    expect((await tcall("/api/shop/tab/vouchers", { body: { code: "NOSUCH" }, who: bea })).json).toMatchObject({ error: "voucher_rejected", reason: "unknown" });
+    expect((await tcall("/api/shop/tab/vouchers", { body: { code: "vtabtest22" }, who: bea })).status).toBe(200);
+    const withV = (await tcall("/api/shop/tab", { who: alex, bearer: a.token })).json;
+    expect(withV.totals.discountCents).toBe(100);
+    expect(withV.coupons).toMatchObject([{ title: "Voucher VTABTEST22", amountCents: 100, voucher: true }]);
+    expect((await db.query("SELECT status, used_order_id FROM promo_vouchers WHERE code='VTABTEST22'")).rows[0]).toMatchObject({ status: "used" });
+    expect((await tcall("/api/shop/tab/vouchers", { body: { code: "VTABTEST22" }, who: alex })).json).toMatchObject({ error: "voucher_rejected", reason: "used" });
+    expect((await tcall(`/api/shop/tab/coupons/${withV.coupons[0].id}`, { method: "DELETE", who: bea })).status).toBe(200);
+    expect((await db.query("SELECT status FROM promo_vouchers WHERE code='VTABTEST22'")).rows[0]).toMatchObject({ status: "issued" });
     expect((await tcall("/api/shop/tab/coupons", { body: { couponId: wallet[0] }, who: alex, bearer: a.token })).status).toBe(200);
     const v = (await tcall("/api/shop/tab", { who: bea, bearer: b.token })).json;
     expect(v.totals.discountCents).toBe(200);
@@ -511,10 +522,13 @@ describe("a coupon on the tab and personal points (Spec 12.4 D3, 12.7, 8.2)", ()
     const tabId = alex.tabId;
     await tcall(`/api/tabs/${tabId}/release`, { method: "POST", body: {}, staff: staffTok });
     const bea = await join("C1", "x", (await members().signInWithIdentity("test", "cp-bea", {})).token);
+    // a voucher joins the coupon on the shared bill (a voucher does not take the coupon slot), half borne by a supplier
+    await db.query("INSERT INTO promo_vouchers (merchant_id,code,promotion_id,name,order_id,amount_cents,valid_from,valid_to,supplier_pct,funder_name) SELECT merchant_id,'VTABTEST33','p-v','Spend and return','earner-2',100,now() - interval '1 day',now() + interval '5 days',50,'Kaya Co' FROM tabs LIMIT 1");
+    expect((await tcall("/api/shop/tab/vouchers", { body: { code: "VTABTEST33" }, who: bea })).status).toBe(200);
     const [qa, qb] = await Promise.all([quote(alex, { mode: "mine" }), quote(bea, { mode: "mine" })]);
     const v = await view(alex);
     expect(v.totals.totalCents).toBe(qa.json.amountCents + qb.json.amountCents);
-    expect(qa.json.discountCents + qb.json.discountCents).toBe(200);
+    expect(qa.json.discountCents + qb.json.discountCents).toBe(300);
     expect(qa.json.discountCents).toBeGreaterThan(qb.json.discountCents - 1); // Alex's S$10.80 carries the larger part
     const pay1 = await pay(alex, qa.json.quoteId);
     expect(pay1.status).toBe(200);
@@ -526,6 +540,12 @@ describe("a coupon on the tab and personal points (Spec 12.4 D3, 12.7, 8.2)", ()
     const done = await view(alex);
     expect(done.closed).toBe(true);
     expect(done.totals.remainingCents).toBe(0);
+    // too late for another voucher too; and the settled tab wrote the voucher onto one of its orders, with who bears it
+    const used = (await db.query("SELECT order_id, body FROM events WHERE type='VoucherRedeemed' AND body->>'code'='VTABTEST33'")).rows;
+    expect(used).toHaveLength(1);
+    expect(used[0].body).toMatchObject({ amountCents: 100, promotionId: "p-v", supplierCents: 50, funderName: "Kaya Co" });
+    expect(reduceOrder(used[0].order_id, await new PgEventStore(db, "bp", "EV").eventsForOrder(used[0].order_id))!.vouchersRedeemed).toHaveLength(1);
+    expect((await db.query("SELECT status, used_order_id FROM promo_vouchers WHERE code='VTABTEST33'")).rows[0]).toMatchObject({ status: "used", used_order_id: `tab:${tabId}` });
   });
 
   it("points reduce only the payer's own cash; the tab is settled by the full share; nobody else's share moves; cancelling gives the points back", async () => {

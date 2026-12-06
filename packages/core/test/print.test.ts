@@ -116,6 +116,21 @@ describe("ESC/POS", () => {
 describe("receipt and kitchen ticket", () => {
   const ctx = { merchantName: "Bailey & Patch", outletName: "Enabling Village", now: NOW };
 
+  it("A3: a re-priced item prints at its new price, with no discount line", () => {
+    const o = order();
+    const ev = { orderId: o.orderId, deviceId: "A", id: "p1", ts: 5, seq: 5, type: "PromotionsApplied", applied: [{ promotionId: "r", name: "Kaya at 1.50", kind: "reprice", savingCents: 100, lines: [{ lineId: "l1", cents: 100 }], repriceTo: 150, merchantCents: 100, supplierCents: 0 }] } as unknown as OrderEvent;
+    const base: OrderEvent[] = [
+      { orderId: o.orderId, deviceId: "A", id: "e1", ts: 1, seq: 1, type: "OrderOpened", fulfilment: "takeaway", channelId: "take", channelName: "Take away", serviceCharge: false, queueNumber: "A007" },
+      { orderId: o.orderId, deviceId: "A", id: "e2", ts: 2, seq: 2, type: "ItemAdded", lineId: "l1", productId: "kaya", name: "Kaya Toast", unitCents: 200, qty: 2 },
+    ];
+    const text = plainText(receipt(reduceOrder(o.orderId, [...base, ev])!, config, ctx), 42).join("\n");
+    expect(text).toMatch(/KAYA TOAST\n\s+2\s+S\$3\.00/);
+    expect(text).toContain("Promotion price (usual S$2.00 each)");
+    expect(text).not.toContain("Kaya at 1.50");
+    expect(text).not.toContain("1.00-");
+    expect(text).toMatch(/Total \(SGD\)\s+S\$3\.00/);
+  });
+
   it("prints the frozen prices, a correct total, and the date in Singapore time", () => {
     const text = plainText(receipt(order({ pay: "all" }), config, ctx), 42).join("\n");
     // decision Q44: the name on its own line, then what it is, the quantity and the amount

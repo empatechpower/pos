@@ -280,10 +280,22 @@ export function TabScreen({ view, session, bearer, creditCents, rewardsOn, onBac
  */
 function TabCoupons({ view, session, bearer, onChanged }: { view: TabView; session: TabSession; bearer: string | null; onChanged: () => void }) {
   const [err, setErr] = useState("");
-  if (view.closed || (view.coupons.length === 0 && (!bearer || view.couponOptions.length === 0))) return null;
+  // A voucher from a receipt: anyone on the tab can put one on, signed in or not.
+  const [vOpen, setVOpen] = useState(false);
+  const [code, setCode] = useState("");
+  const [busy, setBusy] = useState(false);
+  if (view.closed) return null;
+  const addVoucher = async () => {
+    if (!code.trim() || busy) return;
+    setBusy(true);
+    const r = await tabCall(session, "/api/shop/tab/vouchers", { body: { code } });
+    setBusy(false);
+    if (r.status === 200) { setErr(""); setCode(""); setVOpen(false); } else setErr(r.json?.message ?? tx("That voucher cannot be used here."));
+    onChanged();
+  };
   return (
     <div className="e2e-card">
-      <h3>{tx("Coupons")}</h3>
+      <h3>{tx("Coupons and vouchers")}</h3>
       {view.coupons.map((c) => (
         <div className="sum-row" key={c.id}>
           <span className="k">{c.title}<small className="muted" style={{ display: "block" }}>{tx("Applied by {n}. Shared between the payers.", { n: c.owner.name ?? "" })}</small></span>
@@ -296,6 +308,14 @@ function TabCoupons({ view, session, bearer, onChanged }: { view: TabView; sessi
           <button className="secondary sm" disabled={!o.eligible} onClick={() => void tabCall(session, "/api/shop/tab/coupons", { body: { couponId: o.id }, bearer }).then((r) => { setErr(r.status === 200 ? "" : r.json.message ?? tx("That coupon cannot be used here.")); onChanged(); })}>{tx("Apply")}</button>
         </div>
       ))}
+      {vOpen ? (
+        <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+          <input className="e2e-input" autoFocus value={code} maxLength={30} placeholder={tx("Voucher code")} aria-label={tx("Voucher code")} autoCapitalize="characters" autoComplete="off" onChange={(e) => setCode(e.target.value.toUpperCase())} onKeyDown={(e) => { if (e.key === "Enter") void addVoucher(); }} />
+          <button className="secondary sm" disabled={busy || !code.trim()} onClick={() => void addVoucher()}>{tx("Apply")}</button>
+        </div>
+      ) : (
+        <button className="shop-link" onClick={() => setVOpen(true)}>{tx("Have a voucher? Enter the code on your receipt")}</button>
+      )}
       {err && <p className="e2e-note" role="alert">{err}</p>}
     </div>
   );

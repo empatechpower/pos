@@ -206,5 +206,13 @@ describe("member prices in the online shop", () => {
     expect(res.status).toBe(200);
     expect(j.totalCents).toBe(360);
   });
-});
 
+  it("a promotion limited per customer: the till is told when this member has used it up, and the order on the till does not count against itself", async () => {
+    await db.query("INSERT INTO promotion_redemptions (merchant_id,order_id,promotion_id,member_id) VALUES ('bp','lim-order-1','lim-promo',$1) ON CONFLICT DO NOTHING", [memberId]);
+    const saved = await call("/api/catalog/promotions", { method: "PUT", staff: mgr, body: { id: "lim-promo", name: "Once per member", mechanic: { kind: "discount", scope: "bill", percent: 10 }, stackable: true, funder: { kind: "merchant" }, startsAt: Date.now() - 60_000, status: "active", maxPerCustomer: 1 } });
+    expect(saved.status).toBe(200);
+    expect((await summary()).promoExhausted).toEqual(["lim-promo"]);
+    expect((await call(`/api/members/${memberId}/summary?order=lim-order-1`, { staff: cashier })).json.promoExhausted).toEqual([]);
+    await call("/api/catalog/promotions/lim-promo", { method: "DELETE", staff: mgr });
+  });
+});

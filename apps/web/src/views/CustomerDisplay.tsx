@@ -143,7 +143,7 @@ export function CustomerDisplay() {
           {state.lines.map((l, i) => (
             <li key={i} className={i === state.lines.length - 1 && state.mode === "sale" ? "cd-new" : ""}>
               <span className="cd-qty">{l.qty}</span>
-              <span className="cd-name"><b>{l.name}</b>{l.details.length > 0 && <small>{l.details.join(" • ")}</small>}{l.deposit && <em>BCRS deposit</em>}</span>
+              <span className="cd-name"><b>{l.name}</b>{l.details.length > 0 && <small>{l.details.join(" • ")}</small>}{l.deposit && <em>BCRS deposit{l.containers ? ` ×${l.containers}` : ""}</em>}</span>
               <span className="cd-price">{formatMoney(l.lineCents)}</span>
             </li>
           ))}

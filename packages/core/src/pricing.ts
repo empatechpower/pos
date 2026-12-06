@@ -13,8 +13,10 @@ export interface PricingConfig {
   serviceOn?: boolean;
   gstRate: number;
   gstOn: boolean;
-  /** Charged per unit of any line flagged bcrs (an item setting; very old lines with no flag fall back to "BCRS" in the name). */
+  /** Charged per container (each unit times its containers per item) of any line flagged bcrs (an item setting; very old lines with no flag fall back to "BCRS" in the name). */
   bcrsDepositCents: Cents;
+  /** Ruling 4 (Promotion Engine handbook): a split bill may divide one promotion's set across checks, each check carrying its lines' shares. Missing or false: the set stays whole on one check. */
+  splitSharePromo?: boolean;
   /** Which bill components points are allowed to pay for. */
   pointsDeduct: {
     /** "all" = every item, "eligible" = exclude lines flagged pointsExempt. */
@@ -58,6 +60,10 @@ export interface PricedLine {
   qty: number;
   /** Carries the deposit. Set from the item at the moment of sale. Only lines from before this setting existed have it unset, and they keep the old name rule so past orders do not change. */
   bcrs?: boolean;
+  /** Containers in one of this item (a 6-pack = 6), each charged the deposit. Missing = 1. Set from the item at the moment of sale. */
+  bcrsUnits?: number;
+  /** This line's own share of the promotions (its allocation). Tax is worked out on the line less this, so a line taxed at another rate carries exactly its own discount. Part of `promoCents`, never added to it. */
+  promoCents?: Cents;
   pointsExempt?: boolean;
   /** This line's price already includes its tax. Overrides the merchant default. */
   taxInclusive?: boolean;
@@ -88,6 +94,10 @@ export interface PriceInput {
   /** Overrides the default (service charge on dine-in only) when the channel says otherwise. */
   serviceCharge?: boolean;
   coupon?: CouponInput | null;
+  /** What promotions took off the items (promotions.ts), already worked out in cents. It comes off first: a coupon's minimum spend and staff discounts are judged on what is left. */
+  promoCents?: Cents;
+  /** Vouchers redeemed on this order (bounce-back vouchers), in cents. They come off after promotions and any coupon, never below zero. */
+  voucherCents?: Cents;
   /** Discounts staff gave on lines or the bill, already worked out in cents. They come off the items before service charge and tax, like a coupon. */
   discountCents?: Cents;
   /** A fee staff added to the whole order (already worked out in cents). It is charged like the service charge: after discounts, and taxed with it. */
@@ -108,6 +118,10 @@ export interface PriceResult {
   gst: Cents;
   bcrs: Cents;
   couponDiscount: Cents;
+  /** What promotions took off the items. */
+  promoDiscount: Cents;
+  /** What redeemed vouchers took off. */
+  voucherDiscount: Cents;
   /** What staff discounts took off (line and bill). */
   discountCents: Cents;
   pointsUsed: number;
@@ -137,7 +151,15 @@ export interface TaxLine {
 
 const DEFAULT_TAX_GROUP = "default";
 
-const isBcrs = (l: PricedLine) => l.bcrs ?? /bcrs/i.test(l.name);
+/** Containers in one of an item (a 6-pack = 6). Anything missing or not a whole number 1-99 counts as 1. */
+export function containersPer(units: unknown): number {
+  return typeof units === "number" && Number.isInteger(units) && units >= 1 && units <= 99 ? units : 1;
+}
+
+/** How many containers one line carries the deposit on: its quantity times the containers in each (0 when no deposit applies). */
+export function depositContainers(l: { name: string; qty: number; bcrs?: boolean; bcrsUnits?: number }): number {
+  return (l.bcrs ?? /bcrs/i.test(l.name)) ? l.qty * containersPer(l.bcrsUnits) : 0;
+}
 
 /**
  * Tax, per group. Prices that EXCLUDE tax have it added on top (rate x base). Prices that INCLUDE tax contain it already: the tax portion is
@@ -146,27 +168,36 @@ const isBcrs = (l: PricedLine) => l.bcrs ?? /bcrs/i.test(l.name);
  */
 function taxOf(lines: PricedLine[], subtotal: Cents, service: Cents, discount: Cents, cfg: PricingConfig): { added: Cents; included: Cents; taxes: TaxLine[] } {
   if (!cfg.gstOn || subtotal <= 0) return { added: 0, included: 0, taxes: [] };
-  const buckets = new Map<string, { group: string; inclusive: boolean; gross: Cents }>();
+  const buckets = new Map<string, { group: string; inclusive: boolean; gross: Cents; own: Cents }>();
   for (const l of lines) {
     const group = l.taxGroup ?? DEFAULT_TAX_GROUP;
     const inclusive = l.taxInclusive ?? cfg.taxInclusive ?? false;
     const key = `${group}|${inclusive ? "i" : "x"}`;
-    const b = buckets.get(key) ?? { group, inclusive, gross: 0 };
+    const b = buckets.get(key) ?? { group, inclusive, gross: 0, own: 0 };
     b.gross += l.unitCents * l.qty;
+    b.own += Math.min(Math.max(0, Math.round(l.promoCents ?? 0)), l.unitCents * l.qty);
     buckets.set(key, b);
   }
   // Share the discount and the service charge across the buckets by value; the last bucket takes the rounding remainder.
   const list = [...buckets.values()];
-  let discLeft = discount;
+  // Promotion shares allocated to lines stay with their own bucket (handbook 6: tax reads the allocated figures); only the rest of the
+  // discount (a coupon, a staff discount) is shared by what is left of each bucket.
+  const ownAll = Math.min(discount, list.reduce((n, b) => n + b.own, 0));
+  const exact = ownAll === list.reduce((n, b) => n + b.own, 0);
+  const shared = discount - (exact ? ownAll : 0);
+  const sharedBase = exact ? subtotal - ownAll : subtotal;
+  let discLeft = shared;
   let svcLeft = service;
   let added = 0;
   let included = 0;
   const taxes: TaxLine[] = [];
   list.forEach((b, i) => {
     const last = i === list.length - 1;
-    const d = last ? discLeft : Math.round((discount * b.gross) / subtotal);
+    const mine = exact ? b.own : 0;
+    const part = last ? discLeft : sharedBase > 0 ? Math.round((shared * (b.gross - mine)) / sharedBase) : 0;
+    const d = mine + part;
     const sv = last ? svcLeft : Math.round((service * b.gross) / subtotal);
-    discLeft -= d;
+    discLeft -= part;
     svcLeft -= sv;
     const base = Math.max(0, b.gross - d) + sv;
     const g = b.group === DEFAULT_TAX_GROUP ? undefined : cfg.taxGroups?.[b.group];
@@ -184,7 +215,7 @@ function taxOf(lines: PricedLine[], subtotal: Cents, service: Cents, discount: C
 
 /** What a receipt or the checkout shows, in order, with the basis said plainly: "Taxes (included)" is inside the total, "GST" is added to it. */
 export interface TotalsLine {
-  key: "subtotal" | "coupon" | "discount" | "service" | "fee" | "tax_added" | "tax_included" | "tax_removed" | "deposit" | "points" | "rounding" | "total";
+  key: "subtotal" | "promo" | "coupon" | "voucher" | "discount" | "service" | "fee" | "tax_added" | "tax_included" | "tax_removed" | "deposit" | "points" | "rounding" | "total";
   label: string;
   cents: Cents;
   /** Money taken off (a coupon or points). */
@@ -198,7 +229,9 @@ export interface TotalsLine {
 
 export function totalsLines(r: PriceResult): TotalsLine[] {
   const out: TotalsLine[] = [{ key: "subtotal", label: "Subtotal", cents: r.subtotal }];
+  if (r.promoDiscount > 0) out.push({ key: "promo", label: "Promotions", cents: r.promoDiscount, negative: true });
   if (r.couponDiscount > 0) out.push({ key: "coupon", label: "Coupon", cents: r.couponDiscount, negative: true });
+  if (r.voucherDiscount > 0) out.push({ key: "voucher", label: "Vouchers", cents: r.voucherDiscount, negative: true });
   if (r.discountCents > 0) out.push({ key: "discount", label: "Discount", cents: r.discountCents, negative: true });
   if (r.service > 0) out.push({ key: "service", label: "Service charge", cents: r.service });
   if (r.fee > 0) out.push({ key: "fee", label: "Service fee", cents: r.fee });
@@ -217,7 +250,7 @@ export function priceOrder(input: PriceInput): PriceResult {
 
   const subtotal = lines.reduce((n, l) => n + l.unitCents * l.qty, 0);
   const exempt = lines.reduce((n, l) => (l.pointsExempt ? n + l.unitCents * l.qty : n), 0);
-  const bcrs = lines.reduce((n, l) => (isBcrs(l) ? n + l.qty : n), 0) * cfg.bcrsDepositCents;
+  const bcrs = lines.reduce((n, l) => n + depositContainers(l), 0) * cfg.bcrsDepositCents;
   let coupon = input.coupon ?? null;
   let points = input.points ?? null;
   let ignored: PriceResult["ignored"];
@@ -227,12 +260,16 @@ export function priceOrder(input: PriceInput): PriceResult {
   }
 
   // The bill discount (a coupon or voucher) comes off the items first, and the minimum spend is judged on the items before it.
-  const couponEligible = !!coupon && subtotal >= coupon.minSpendCents;
-  const couponDiscount = coupon && couponEligible ? Math.min(coupon.amountCents, subtotal) : 0;
+  // Promotions come off first (handbook 6: vouchers are judged after them).
+  const promoDiscount = Math.min(Math.max(0, Math.round(input.promoCents ?? 0)), subtotal);
+  const afterPromo = subtotal - promoDiscount;
+  const couponEligible = !!coupon && afterPromo >= coupon.minSpendCents;
+  const couponDiscount = coupon && couponEligible ? Math.min(coupon.amountCents, afterPromo) : 0;
 
   // What staff took off comes off after the coupon, and never more than is left.
-  const discountCents = Math.min(Math.max(0, Math.round(input.discountCents ?? 0)), Math.max(0, subtotal - couponDiscount));
-  const allDiscount = couponDiscount + discountCents;
+  const voucherDiscount = Math.min(Math.max(0, Math.round(input.voucherCents ?? 0)), Math.max(0, afterPromo - couponDiscount));
+  const discountCents = Math.min(Math.max(0, Math.round(input.discountCents ?? 0)), Math.max(0, afterPromo - couponDiscount - voucherDiscount));
+  const allDiscount = promoDiscount + couponDiscount + voucherDiscount + discountCents;
 
   // Service charge: dine-in only, on the items AFTER the bill discount, never on the deposit (owner rule, 16 Nov 2026).
   // Points are paid like money at the end, so they do not lower it.
@@ -281,6 +318,8 @@ export function priceOrder(input: PriceInput): PriceResult {
     gst,
     bcrs,
     couponDiscount,
+    promoDiscount,
+    voucherDiscount,
     discountCents,
     pointsUsed,
     pointsDiscount,

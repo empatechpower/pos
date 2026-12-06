@@ -1,5 +1,5 @@
 import type { Cents } from "./money.js";
-import { DEFAULT_PRICING, type PricingConfig } from "./pricing.js";
+import { DEFAULT_PRICING, depositContainers, type PricingConfig } from "./pricing.js";
 import { percentOf } from "./money.js";
 
 /**
@@ -18,6 +18,8 @@ export interface TabLine {
   owner: string;
   /** Overrides the "name contains BCRS" rule. */
   bcrs?: boolean;
+  /** Containers in one of this item (a 6-pack = 6). Missing = 1. */
+  bcrsUnits?: number;
 }
 
 export interface TabTotals {
@@ -27,7 +29,6 @@ export interface TabTotals {
   total: Cents;
 }
 
-const isBcrs = (l: TabLine) => l.bcrs ?? /bcrs/i.test(l.name);
 
 /** The whole tab, computed on the whole bill. */
 export function tabTotals(lines: readonly TabLine[], opts: { serviceCharge: boolean; pricing?: PricingConfig }): TabTotals {
@@ -35,7 +36,7 @@ export function tabTotals(lines: readonly TabLine[], opts: { serviceCharge: bool
   const live = lines.filter((l) => l.qty > 0);
   const items = live.reduce((n, l) => n + l.unitCents * l.qty, 0);
   const service = opts.serviceCharge ? percentOf(items, cfg.serviceRate) : 0;
-  const bcrs = live.reduce((n, l) => (isBcrs(l) ? n + l.qty : n), 0) * cfg.bcrsDepositCents;
+  const bcrs = live.reduce((n, l) => n + depositContainers(l), 0) * cfg.bcrsDepositCents;
   return { items, service, bcrs, total: items + service + bcrs };
 }
 
@@ -74,7 +75,7 @@ export function payMineShares(lines: readonly TabLine[], opts: { serviceCharge: 
   for (const l of lines) {
     if (l.qty <= 0) continue;
     items[l.owner] = (items[l.owner] ?? 0) + l.unitCents * l.qty;
-    bcrs[l.owner] = (bcrs[l.owner] ?? 0) + (isBcrs(l) ? l.qty * cfg.bcrsDepositCents : 0);
+    bcrs[l.owner] = (bcrs[l.owner] ?? 0) + depositContainers(l) * cfg.bcrsDepositCents;
   }
   const service = shareProRata(whole.service, items);
   return Object.fromEntries(Object.keys(items).map((id) => [id, { items: items[id]!, service: service[id]!, bcrs: bcrs[id]!, total: items[id]! + service[id]! + bcrs[id]! }]));

@@ -6,7 +6,7 @@ import type { StoredBuild } from "./builder.js";
 import type { Fulfilment } from "./catalog.js";
 import type { ChosenOption } from "./options.js";
 import { type Cents } from "./money.js";
-import { feeCentsOf, priceOrder, type OrderFee, type PriceResult, type PricedLine } from "./pricing.js";
+import { containersPer, feeCentsOf, priceOrder, type OrderFee, type PriceResult, type PricedLine } from "./pricing.js";
 
 /**
  * Orders are an append-only log of events, not a mutable record. Events are created on any
@@ -20,6 +20,8 @@ export type OrderStage = "open" | "preparing" | "ready" | "completed" | "cancell
 export type OrderEventBody =
   | {
       type: "OrderOpened";
+      /** A return (void-and-re-ring): the voided bill this sale replaces. */
+      replacesOrderId?: string;
       fulfilment: Fulfilment;
       spot?: string;
       /** How many guests sat down (dine-in). */
@@ -52,7 +54,7 @@ export type OrderEventBody =
   | { type: "CouponApplied"; title: string; amountCents: Cents; minSpendCents: Cents }
   /** Points the member spent on this order (100 points = S$1). Reduces what is owed. */
   | { type: "PointsRedeemed"; points: number }
-  | { type: "ItemAdded"; lineId: string; productId: string; name: string; /** The item's barcode or SKU when it had one, as the receipt prints it before the name. */ sku?: string; /** includes the price of any options */ unitCents: Cents; qty: number; /** Table service: 1 = Starter, 2 = Main, 3 = Dessert. The kitchen gets it when that course is fired. Missing = no course, goes out at once. */ course?: number; /** The seat it was ordered for (split by seat). */ seat?: number; /** Moved here from a table that was merged in: the kitchen already has it, so it is not printed again. */ carried?: boolean; /** Sold through another dining channel than the order's (its price came from that channel's pricebook). */ channelId?: string; channelName?: string; /** Whether that other channel carries the service charge (the line then follows it, not the order). */ serviceCharge?: boolean; /** Held back from the kitchen until it is fired by hand, whatever its course (an exception to the course order). */ hold?: boolean; bcrs?: boolean; pointsExempt?: boolean; taxInclusive?: boolean; taxGroup?: string; options?: ChosenOption[]; /** Build-your-own: the frozen structured build. */ build?: StoredBuild; /** Sold by weight: the weight and the price per kg (the line is quantity 1 at the weighed price). */ weight?: LineWeight }
+  | { type: "ItemAdded"; lineId: string; productId: string; name: string; /** The item's barcode or SKU when it had one, as the receipt prints it before the name. */ sku?: string; /** includes the price of any options */ unitCents: Cents; qty: number; /** Table service: 1 = Starter, 2 = Main, 3 = Dessert. The kitchen gets it when that course is fired. Missing = no course, goes out at once. */ course?: number; /** The seat it was ordered for (split by seat). */ seat?: number; /** Moved here from a table that was merged in: the kitchen already has it, so it is not printed again. */ carried?: boolean; /** Sold through another dining channel than the order's (its price came from that channel's pricebook). */ channelId?: string; channelName?: string; /** Whether that other channel carries the service charge (the line then follows it, not the order). */ serviceCharge?: boolean; /** Held back from the kitchen until it is fired by hand, whatever its course (an exception to the course order). */ hold?: boolean; bcrs?: boolean; /** Containers in one of the item (a 6-pack = 6), each charged the deposit. Missing = 1. */ bcrsUnits?: number; /** A free product a promotion added at 0: the promotion's id. */ promoGift?: string; pointsExempt?: boolean; taxInclusive?: boolean; taxGroup?: string; options?: ChosenOption[]; /** Build-your-own: the frozen structured build. */ build?: StoredBuild; /** Sold by weight: the weight and the price per kg (the line is quantity 1 at the weighed price). */ weight?: LineWeight }
   | { type: "ItemQtySet"; lineId: string; qty: number }
   /** The kitchen is told to start this course (table service). Lines with a later course wait. */
   | { type: "CourseFired"; course: number; byName?: string }
@@ -85,12 +87,19 @@ export type OrderEventBody =
    */
   | { type: "RefundRecorded"; refundId: string; /** the payment it gives back */ paymentId: string; method: PaymentMethod; amountCents: Cents; reason: string; approvedBy: string; approvedByName: string; /** part of voiding the whole order */ voided?: boolean; /** The shift whose drawer the money came out of. */ shiftId?: string }
   /** The whole order called off after it was sent or paid: every payment is refunded alongside and the order is closed as cancelled. */
-  | { type: "OrderVoided"; reason: string; approvedBy: string; approvedByName: string }
+  | { type: "OrderVoided"; reason: string; approvedBy: string; approvedByName: string; /** A return (void-and-re-ring): the new sale for the items kept, and the code of the simulation the customer signed. */ replacedBy?: string; simulation?: string }
   /** One item taken off an order the kitchen already has (Revel's Void Items): with a reason, and who allowed it. Not on a paid order (that is a refund). */
   | { type: "LineVoided"; lineId: string; reason: string; approvedBy: string; approvedByName: string; byName?: string }
   /** A discount a staff member gave, on one line or the whole bill. `approvedByName` is the manager who OK'd it when it was beyond what a cashier may give alone. */
   | { type: "DiscountApplied"; discountId: string; scope: "line" | "bill"; lineId?: string; kind: "percent" | "amount"; value: number; reason: string; byName?: string; approvedBy?: string; approvedByName?: string }
   | { type: "DiscountRemoved"; discountId: string; byName?: string }
+  /** What the promotions come to on this order as it now stands (promotions.ts). The whole list each time: the latest one stands, an empty one clears it. Frozen on the order, so a later change to a promotion never changes a past sale. */
+  | { type: "PromotionsApplied"; applied: OrderPromo[]; byName?: string }
+  /** A bounce-back voucher this order earned, issued by the server when the order was paid. It is printed on the receipt. */
+  | { type: "VoucherIssued"; code: string; promotionId: string; name?: string; amountCents: Cents; validFrom: number; validTo: number }
+  /** A voucher used on this order (it comes off the bill like a coupon), and one taken off again before payment. */
+  | { type: "VoucherRedeemed"; code: string; amountCents: Cents; byName?: string; /** The promotion that issued it, and who bears it. */ promotionId?: string; name?: string; supplierCents?: Cents; funderName?: string }
+  | { type: "VoucherRemoved"; code: string; byName?: string }
   /** A note on the whole order for the kitchen and the guest check ("allergy: nuts", "birthday"). The latest one wins; empty clears it. */
   | { type: "OrderNoted"; note: string; byName?: string }
   /** The payment was rounded by the tender's rule (cash to five cents): what that added to the total (negative when it took off). The latest one stands. */
@@ -124,12 +133,36 @@ export type OrderEvent = OrderEventBody & {
   seq: number;
 };
 
+/** One promotion as it applied to an order: its saving, allocated to the lines it came from, and who funds it. */
+export interface OrderPromo {
+  promotionId: string;
+  name: string;
+  kind: string;
+  savingCents: Cents;
+  lines: Array<{ lineId: string; cents: Cents }>;
+  /** Multi-buy and pools: the lines of the qualifying set. A split bill keeps them on one check unless the merchant allows sharing (Ruling 4). */
+  setLineIds?: string[];
+  /** The value of free products it added at 0. */
+  giftCents?: Cents;
+  repriceTo?: Cents;
+  /** The version of the promotion that was applied (the till's copy at the time). */
+  version?: number;
+  /** A bounce-back voucher the order earns when paid. */
+  voucher?: { amountCents: Cents; validAfterDays: number; validDays: number; maxRedeem?: number; supplierPct?: number; funderName?: string };
+  merchantCents: Cents;
+  supplierCents: Cents;
+  /** The supplier or brand that funds it, when one was named. */
+  funderName?: string;
+}
+
 export interface OrderLine extends PricedLine {
   lineId: string;
   /** The price before it was changed by hand, and who changed it and why. */
   listUnitCents?: Cents;
   override?: { reason: string; byName?: string; approvedByName?: string; at: number };
   productId: string;
+  /** A free product a promotion added at 0: the promotion's id. */
+  promoGift?: string;
   /** The item's barcode or SKU at the time of sale. */
   sku?: string;
   options?: ChosenOption[];
@@ -194,8 +227,15 @@ export interface OrderState {
   note?: string;
   /** Discounts staff gave, oldest first. */
   discounts?: StaffDiscount[];
+  /** The promotions on the order as it stands. */
+  promos?: OrderPromo[];
+  /** Vouchers this order earned (printed on its receipt), and vouchers used on it. */
+  vouchersIssued?: Array<{ code: string; promotionId: string; name?: string; amountCents: Cents; validFrom: number; validTo: number }>;
+  vouchersRedeemed?: Array<{ code: string; amountCents: Cents; promotionId?: string; name?: string; supplierCents?: Cents; funderName?: string }>;
   /** Set when the whole order was voided. */
-  voided?: { reason: string; approvedBy: string; approvedByName: string; at: number };
+  voided?: { reason: string; approvedBy: string; approvedByName: string; at: number; replacedBy?: string; simulation?: string };
+  /** A return (void-and-re-ring): the voided bill this sale replaces. */
+  replaces?: string;
   /** What rounding at payment added to the total (negative when it took off). */
   roundingCents?: number;
   /** On a split bill: what rounding added to (or took off) each check, by check id. `roundingCents` is their sum. */
@@ -255,14 +295,14 @@ export function reduceOrder(orderId: string, events: readonly OrderEvent[]): Ord
   for (const e of mine) {
     if (e.type === "OrderOpened") {
       if (state) continue; // first open wins
-      state = { orderId, fulfilment: e.fulfilment, channelId: e.channelId, channelName: e.channelName, serviceCharge: e.serviceCharge, ...(typeof e.taxOn === "boolean" ? { taxOn: e.taxOn } : {}), ...(typeof e.serviceRate === "number" && e.serviceRate >= 0 && e.serviceRate <= 0.5 ? { serviceRate: e.serviceRate } : {}), source: e.source ?? "pos", customerName: e.customerName, customerPhone: e.customerPhone, memberId: e.memberId, scheduledFor: e.scheduledFor, fireAt: e.fireAt, ...(e.onTab ? { onTab: true } : {}), spot: e.spot, ...(Number.isInteger(e.pax) && (e.pax as number) > 0 ? { pax: e.pax } : {}), queueNumber: e.queueNumber, openedAt: e.ts, lines: [], payments: [], stage: "open" };
+      state = { orderId, ...(typeof e.replacesOrderId === "string" && e.replacesOrderId ? { replaces: e.replacesOrderId } : {}), fulfilment: e.fulfilment, channelId: e.channelId, channelName: e.channelName, serviceCharge: e.serviceCharge, ...(typeof e.taxOn === "boolean" ? { taxOn: e.taxOn } : {}), ...(typeof e.serviceRate === "number" && e.serviceRate >= 0 && e.serviceRate <= 0.5 ? { serviceRate: e.serviceRate } : {}), source: e.source ?? "pos", customerName: e.customerName, customerPhone: e.customerPhone, memberId: e.memberId, scheduledFor: e.scheduledFor, fireAt: e.fireAt, ...(e.onTab ? { onTab: true } : {}), spot: e.spot, ...(Number.isInteger(e.pax) && (e.pax as number) > 0 ? { pax: e.pax } : {}), queueNumber: e.queueNumber, openedAt: e.ts, lines: [], payments: [], stage: "open" };
       continue;
     }
     if (!state) continue; // events that arrived before the open are applied once it exists on the next replay
     switch (e.type) {
       case "ItemAdded": {
         if (state.lines.some((l) => l.lineId === e.lineId)) break;
-        state.lines.push({ lineId: e.lineId, productId: e.productId, name: e.name, ...(typeof e.sku === "string" && e.sku ? { sku: e.sku.slice(0, 40) } : {}), ...(e.channelId && typeof e.serviceCharge === "boolean" ? { serviceCharge: e.serviceCharge } : {}), unitCents: e.unitCents, qty: e.qty, bcrs: e.bcrs, pointsExempt: e.pointsExempt, ...(e.taxInclusive !== undefined ? { taxInclusive: e.taxInclusive } : {}), ...(e.taxGroup ? { taxGroup: e.taxGroup } : {}), ...(e.build ? { build: e.build } : {}), ...(e.course ? { course: e.course } : {}), ...(e.seat ? { seat: e.seat } : {}), ...(e.carried ? { carried: true } : {}), ...(e.channelId ? { channelId: e.channelId, ...(e.channelName ? { channelName: e.channelName } : {}) } : {}), ...(e.hold ? { held: true } : {}), ...(cleanWeight(e.weight) ? { weight: cleanWeight(e.weight)! } : {}), options: e.options });
+        state.lines.push({ lineId: e.lineId, productId: e.productId, name: e.name, ...(typeof e.sku === "string" && e.sku ? { sku: e.sku.slice(0, 40) } : {}), ...(e.channelId && typeof e.serviceCharge === "boolean" ? { serviceCharge: e.serviceCharge } : {}), unitCents: e.unitCents, qty: e.qty, bcrs: e.bcrs, ...(e.bcrs && containersPer(e.bcrsUnits) > 1 ? { bcrsUnits: containersPer(e.bcrsUnits) } : {}), ...(typeof e.promoGift === "string" && e.promoGift ? { promoGift: e.promoGift } : {}), pointsExempt: e.pointsExempt, ...(e.taxInclusive !== undefined ? { taxInclusive: e.taxInclusive } : {}), ...(e.taxGroup ? { taxGroup: e.taxGroup } : {}), ...(e.build ? { build: e.build } : {}), ...(e.course ? { course: e.course } : {}), ...(e.seat ? { seat: e.seat } : {}), ...(e.carried ? { carried: true } : {}), ...(e.channelId ? { channelId: e.channelId, ...(e.channelName ? { channelName: e.channelName } : {}) } : {}), ...(e.hold ? { held: true } : {}), ...(cleanWeight(e.weight) ? { weight: cleanWeight(e.weight)! } : {}), options: e.options });
         if (!e.carried && !e.hold) { state.lastSentAt = e.ts; state.lines[state.lines.length - 1]!.sentAt = e.ts; }
         break;
       }
@@ -307,7 +347,7 @@ export function reduceOrder(orderId: string, events: readonly OrderEvent[]): Ord
         break;
       }
       case "OrderVoided":
-        state.voided ??= { reason: e.reason.slice(0, 200), approvedBy: e.approvedBy, approvedByName: e.approvedByName, at: e.ts };
+        state.voided ??= { reason: e.reason.slice(0, 200), approvedBy: e.approvedBy, approvedByName: e.approvedByName, at: e.ts, ...(typeof e.replacedBy === "string" && e.replacedBy ? { replacedBy: e.replacedBy } : {}), ...(typeof e.simulation === "string" && e.simulation ? { simulation: e.simulation.slice(0, 20) } : {}) };
         state.stage = "cancelled";
         state.closedAt ??= e.ts;
         break;
@@ -324,6 +364,22 @@ export function reduceOrder(orderId: string, events: readonly OrderEvent[]): Ord
         if (e.removed) state.taxRemoved = { reason: String(e.reason ?? "").slice(0, 120), ...(e.byName ? { byName: e.byName } : {}), ...(e.approvedByName ? { approvedByName: e.approvedByName } : {}), at: e.ts };
         else delete state.taxRemoved;
         break;
+      case "VoucherIssued":
+        if (typeof e.code !== "string" || !Number.isInteger(e.amountCents) || e.amountCents <= 0 || state.vouchersIssued?.some((v) => v.code === e.code)) break;
+        (state.vouchersIssued ??= []).push({ code: e.code.slice(0, 24), promotionId: String(e.promotionId), ...(e.name ? { name: String(e.name).slice(0, 80) } : {}), amountCents: e.amountCents, validFrom: e.validFrom, validTo: e.validTo });
+        break;
+      case "VoucherRedeemed":
+        if (typeof e.code !== "string" || !Number.isInteger(e.amountCents) || e.amountCents <= 0 || state.vouchersRedeemed?.some((v) => v.code === e.code)) break;
+        (state.vouchersRedeemed ??= []).push({ code: e.code.slice(0, 24), amountCents: e.amountCents, ...(typeof e.promotionId === "string" ? { promotionId: e.promotionId.slice(0, 80) } : {}), ...(typeof e.name === "string" && e.name ? { name: e.name.slice(0, 80) } : {}), ...(Number.isInteger(e.supplierCents) && e.supplierCents! > 0 ? { supplierCents: Math.min(e.supplierCents!, e.amountCents) } : {}), ...(typeof e.funderName === "string" && e.funderName ? { funderName: e.funderName.slice(0, 80) } : {}) });
+        break;
+      case "VoucherRemoved":
+        if (state.vouchersRedeemed) state.vouchersRedeemed = state.vouchersRedeemed.filter((v) => v.code !== e.code);
+        break;
+      case "PromotionsApplied": {
+        const list = (Array.isArray(e.applied) ? e.applied : []).filter((a) => a && typeof a.promotionId === "string" && Number.isInteger(a.savingCents) && a.savingCents >= 0 && Array.isArray(a.lines)).slice(0, 50);
+        if (list.length) state.promos = list; else delete state.promos;
+        break;
+      }
       case "DiscountRemoved":
         if (state.discounts) state.discounts = state.discounts.filter((d) => d.id !== e.discountId);
         break;
@@ -456,9 +512,30 @@ function frozenPricing(state: Pick<OrderState, "taxOn" | "serviceRate">, p: Busi
   return tax || rate ? { ...p, ...(tax ? { gstOn: state.taxOn! } : {}), ...(rate ? { serviceRate: state.serviceRate! } : {}) } : p;
 }
 
+/** What the order's promotions take off: each line's share counts only while the line is still on the order, and never more than the line. */
+export function orderPromoCents(state: Pick<OrderState, "lines" | "promos">): Cents {
+  if (!state.promos?.length) return 0;
+  const left = new Map(state.lines.filter((l) => l.qty > 0).map((l) => [l.lineId, l.unitCents * l.qty]));
+  let total = 0;
+  for (const p of state.promos) for (const s of p.lines) {
+    const take = Math.min(Math.max(0, s.cents), left.get(s.lineId) ?? 0);
+    left.set(s.lineId, (left.get(s.lineId) ?? 0) - take);
+    total += take;
+  }
+  return total;
+}
+
+/** The order's lines, each carrying its own share of the promotions (for tax on mixed rates). */
+function withPromoShares(state: Pick<OrderState, "lines" | "promos">): OrderLine[] {
+  if (!state.promos?.length) return state.lines;
+  const share = new Map<string, number>();
+  for (const p of state.promos) for (const s of p.lines) share.set(s.lineId, (share.get(s.lineId) ?? 0) + Math.max(0, s.cents));
+  return state.lines.map((l) => (l.qty > 0 && share.get(l.lineId) ? { ...l, promoCents: Math.min(share.get(l.lineId)!, l.unitCents * l.qty) } : l));
+}
+
 export function orderTotals(state: OrderState, config: BusinessConfig): PriceResult {
   const points = state.pointsRedeemed ? { balance: state.pointsRedeemed, requested: state.pointsRedeemed } : null;
-  const input = { lines: state.lines, fulfilment: state.fulfilment, serviceCharge: state.serviceCharge, points, coupon: state.coupon ?? null, discountCents: staffDiscountCents(state.lines, state.discounts ?? []).totalCents, ...(state.taxRemoved ? { taxRemoved: true } : {}), ...(state.roundingCents ? { roundingCents: state.roundingCents } : {}), config: frozenPricing(state, config.pricing) };
+  const input = { lines: withPromoShares(state), fulfilment: state.fulfilment, serviceCharge: state.serviceCharge, points, coupon: state.coupon ?? null, promoCents: orderPromoCents(state), voucherCents: (state.vouchersRedeemed ?? []).reduce((n, v) => n + v.amountCents, 0), discountCents: staffDiscountCents(state.lines, state.discounts ?? []).totalCents, ...(state.taxRemoved ? { taxRemoved: true } : {}), ...(state.roundingCents ? { roundingCents: state.roundingCents } : {}), config: frozenPricing(state, config.pricing) };
   const plain = priceOrder(input);
   // A fee on the whole order: a percentage is of the items left after discounts.
   const fee = state.fees?.length ? feeCentsOf(state.fees, plain.subtotal - plain.couponDiscount - plain.discountCents) : 0;

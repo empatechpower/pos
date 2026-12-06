@@ -224,3 +224,27 @@ describe("a coupon on the tab (D3) and personal points (Spec 12.7)", () => {
     expect(p.amountCents).toBeGreaterThanOrEqual(0);
   });
 });
+
+describe("promotions on a tab round (Promotion Engine handbook)", () => {
+  // Ann's round: Coffee 5.00, Juice 4.00, Coke 2.00 with Buy 2 Get 1 Free (Coke free). Ben's round: Kaya Toast 2.00, no promotion.
+  const lines = [
+    { lineId: "c", round: 1, name: "Coffee", unitCents: 500, qty: 1, ownerId: "ann" },
+    { lineId: "j", round: 1, name: "Juice", unitCents: 400, qty: 1, ownerId: "ann" },
+    { lineId: "k", round: 1, name: "Coke", unitCents: 200, qty: 1, ownerId: "ann", promoCents: 200 },
+    { lineId: "t", round: 2, name: "Kaya Toast", unitCents: 200, qty: 2, ownerId: "ben" },
+  ];
+  const opts = { serviceCharge: false, pricing: { ...DEFAULT_PRICING, gstOn: false } };
+  const s = { lines, payments: [], opts };
+
+  it("the tab's bill is after promotions, and the saving stays with the person whose round earned it", () => {
+    expect(tabBill(lines, opts)).toMatchObject({ itemsCents: 1300, totalCents: 1300 });
+    expect(quoteMine(s, "ann").amountCents).toBe(900);
+    expect(quoteMine(s, "ben").amountCents).toBe(400);
+    expect(quoteAll(s).amountCents).toBe(1300);
+  });
+  it("a discount on a line of several units is shared between its units to the cent", () => {
+    const two = [{ lineId: "x", round: 1, name: "Juice", unitCents: 400, qty: 3, ownerId: "ann", promoCents: 200 }];
+    expect(tabUnits(two, opts).map((u) => u.items)).toEqual([334, 333, 333]);
+    expect(tabBill(two, opts).totalCents).toBe(1000);
+  });
+});
