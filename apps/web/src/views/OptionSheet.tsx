@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { tx } from "../shopI18n";
-import { MAX_NOTE, PREFIX_LABEL, defaultSelection, formatMoney, resolveOptions, type ChosenOptionInput, type OptionGroup, keepValidSplits, partsLabel, partsMap, pickSplit, splitPartsFor } from "@pos/core";
+import { MAX_NOTE, PREFIX_LABEL, defaultSelection, formatMoney, resolveOptions, type ChosenOptionInput, type OptionGroup, keepValidSplits, partsLabel, partsMap, pickSplit, shownGroups, splitPartsFor, withPartDefaults } from "@pos/core";
 import { PART_COLOURS, PartsPicker } from "../till/PartsPicker";
 
 interface Props {
@@ -36,12 +36,17 @@ const colourOf = (g: OptionGroup, choiceId: string) => PART_COLOURS[Math.max(0, 
  * the Add button follow the same rules the server applies, so what is shown is what is charged.
  */
 export function OptionSheet({ name, description, photoUrl, baseCents, groups, initial, initialNote, cta = "Add to bag", notes, kiosk, till, onAdd, onClose }: Props) {
-  const [sel, setSel] = useState<ChosenOptionInput[]>(initial ?? defaultSelection(groups));
+  const [sel, setSelRaw] = useState<ChosenOptionInput[]>(initial ?? defaultSelection(groups));
+  // A set meal: choosing a part brings in that part's own options (the burger's extra cheese), each with its usual starting choice.
+  const setSel = (f: (cur: ChosenOptionInput[]) => ChosenOptionInput[]) => setSelRaw((cur) => withPartDefaults(groups, f(cur)));
+  const shown = useMemo(() => shownGroups(groups, sel), [groups, sel]);
+  /** What is handed back: only the choices that count (those made for a part that was then swapped out are left behind). */
+  const kept = () => sel.filter((x) => shown.some((g) => g.id === x.groupId));
   const [note, setNote] = useState(initialNote ?? "");
   const [qty, setQty] = useState(1);
   const r = useMemo(() => resolveOptions(groups, sel), [groups, sel]);
   const total = baseCents + (r.ok ? r.extraCents : 0);
-  const missing = !r.ok && (r.error === "missing_required" || r.error === "too_few_options") ? groups.find((g) => g.id === r.groupId)?.name : null;
+  const missing = !r.ok && (r.error === "missing_required" || r.error === "too_few_options") ? shown.find((g) => g.id === r.groupId)?.name : null;
 
   /** What the item costs with this variant picked (other choices kept), so the tile, the total and the bag all say the same number. */
   const variantPrice = (g: OptionGroup, choiceId: string) => {
@@ -90,7 +95,7 @@ export function OptionSheet({ name, description, photoUrl, baseCents, groups, in
           {kiosk && <div className="opt-price">{formatMoney(total)}</div>}
           {description && <p className="muted">{description}</p>}
           {kiosk && groups.length > 0 && <p className="muted">{tx("Choose your options below — the price updates as you go.")}</p>}
-          {groups.map((g) => {
+          {shown.map((g) => {
             const max = g.max ?? (g.kind === "multi" ? g.choices.length : 10);
             const full = g.kind !== "single" && used(g) >= max;
             const splitN = g.split && g.kind !== "qty" && !g.variant ? splitPartsFor(groups, g, sel) : 0;
@@ -164,12 +169,12 @@ export function OptionSheet({ name, description, photoUrl, baseCents, groups, in
           <div className="opt-foot kq">
             <div className="opt-tillprice"><b>{formatMoney(total)}</b>{missing && <small>Select {missing}</small>}</div>
             <button className="opt-cancel" onClick={onClose}>Cancel</button>
-            <button className="opt-cta" disabled={!r.ok} onClick={() => r.ok && onAdd(sel, note, 1)}>{initial ? "Save" : "Add"} · {formatMoney(total)}</button>
+            <button className="opt-cta" disabled={!r.ok} onClick={() => r.ok && onAdd(kept(), note, 1)}>{initial ? "Save" : "Add"} · {formatMoney(total)}</button>
           </div>
         ) : kiosk ? (
           <div className="opt-foot kq">
             <button className="opt-cancel" onClick={onClose}>{tx("Cancel")}</button>
-            <button className="opt-cta" disabled={!r.ok} title={missing ? tx("Choose {x}", { x: missing }) : ""} onClick={() => r.ok && onAdd(sel, note, qty)}>
+            <button className="opt-cta" disabled={!r.ok} title={missing ? tx("Choose {x}", { x: missing }) : ""} onClick={() => r.ok && onAdd(kept(), note, qty)}>
               {missing ? tx("Choose {x}", { x: missing }) : `${tx(cta)} · ${formatMoney(total * qty)}`}
             </button>
           </div>
@@ -179,7 +184,7 @@ export function OptionSheet({ name, description, photoUrl, baseCents, groups, in
             <small className="muted">{tx("Total")}</small>
             <div className="opt-total">{formatMoney(total)}</div>
           </div>
-          <button className="opt-cta" disabled={!r.ok} title={missing ? tx("Choose {x}", { x: missing }) : ""} onClick={() => r.ok && onAdd(sel, note, 1)}>
+          <button className="opt-cta" disabled={!r.ok} title={missing ? tx("Choose {x}", { x: missing }) : ""} onClick={() => r.ok && onAdd(kept(), note, 1)}>
             {missing ? tx("Choose {x}", { x: missing }) : tx(cta)}
           </button>
         </div>

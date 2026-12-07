@@ -1,7 +1,7 @@
 import { validateProductStock, type ProductStock } from "./stock.js";
 import type { Cents } from "./money.js";
 import { hasBuilder, validateBuilderSpec, type BuilderSpec } from "./builder.js";
-import { OPTION_PREFIXES, SPLIT_MAX_PARTS, SPLIT_MIN_PARTS, defaultSelection, type ChosenOptionInput, type OptionGroup } from "./options.js";
+import { OPTION_PREFIXES, PART_SEP, SPLIT_MAX_PARTS, SPLIT_MIN_PARTS, defaultSelection, type ChosenOptionInput, type OptionGroup } from "./options.js";
 import type { Availability } from "./windows.js";
 import type { Promotion } from "./promotions.js";
 
@@ -90,6 +90,12 @@ export interface Pricebook {
   off?: string[];
   /** productId → what a member pays here, for items that have a member price. It only ever lowers the price. */
   memberPrices?: Record<string, Cents>;
+  /**
+   * What an option costs on this price list when that differs from the option's own price (14 Nov handout 1.6: variant prices, modifier
+   * prices and combo upcharges are resolved through the price list, like the item's price). Keyed by `optionPriceKey`. An option with no
+   * entry here costs what it is set to on the item.
+   */
+  optionPrices?: Record<string, Cents>;
 }
 
 export type Fulfilment = "dine_in" | "takeaway" | "delivery";
@@ -156,6 +162,81 @@ export interface Catalog {
   promotions?: Promotion[];
   /** The merchant's own name for a category in each language: category -> (language code -> name). Never machine-translated; a language with no entry shows the category as entered. */
   categoryNames?: Record<string, Record<string, string>>;
+  /** Tax rates beyond the country's standard one (a reduced rate, zero-rated): id -> name and rate. Absent = only the standard rate. */
+  taxGroups?: Record<string, TaxGroup>;
+  /** Which tax rate applies where (see TaxRule). Absent = every item is taxed at its own rate, or the standard one. */
+  taxRules?: TaxRule[];
+}
+
+/** A named tax rate. 0.055 = 5.5%; 0 = zero-rated. */
+export interface TaxGroup { name: string; rate: number }
+/** The id that means "the country's standard rate" wherever a tax group is named. */
+export const STANDARD_TAX = "default";
+/**
+ * Tax that depends on where and how an item is sold (TengSern, 25 Nov 2026: items or categories can attract different tax by price list
+ * and by dining option; in France eating in is taxed higher than taking away). A rule says: this item / this category / everything,
+ * sold under this price list and/or through this dining option (channel), is taxed at this rate. Anything left out means "any".
+ *
+ * When several rules fit, the most exact one wins: a rule for the item beats one for its category, which beats one for everything; then
+ * a rule naming both the price list and the dining option beats one naming only the price list, which beats one naming only the dining
+ * option. Between two equally exact rules the later one wins. With no rule that fits, the item's own tax rate applies, else the standard.
+ */
+export interface TaxRule {
+  id: string;
+  pricebookId?: string;
+  channelId?: string;
+  productId?: string;
+  category?: string;
+  /** A tax group's id, or STANDARD_TAX. */
+  taxGroup: string;
+}
+
+/** The tax group one item is sold under here; undefined = the standard rate. */
+export function taxGroupFor(catalog: Pick<Catalog, "taxRules">, p: Pick<Product, "id" | "category" | "taxGroup">, where: { pricebookId: string; channelId: string }): string | undefined {
+  let best: TaxRule | undefined;
+  let bestScore = -1;
+  for (const r of catalog.taxRules ?? []) {
+    if (r.productId !== undefined && r.productId !== p.id) continue;
+    if (r.productId === undefined && r.category !== undefined && r.category !== p.category) continue;
+    if (r.pricebookId !== undefined && r.pricebookId !== where.pricebookId) continue;
+    if (r.channelId !== undefined && r.channelId !== where.channelId) continue;
+    const score = (r.productId !== undefined ? 8 : r.category !== undefined ? 4 : 0) + (r.pricebookId !== undefined ? 2 : 0) + (r.channelId !== undefined ? 1 : 0);
+    if (score >= bestScore) { best = r; bestScore = score; }
+  }
+  const g = best ? best.taxGroup : p.taxGroup;
+  return g && g !== STANDARD_TAX ? g : undefined;
+}
+
+/** What is wrong with a set of tax rates and rules for this catalogue, in words. Empty = fine. */
+export function validateTax(c: Pick<Catalog, "products" | "pricebooks" | "channels">, groups: Record<string, TaxGroup>, rules: TaxRule[]): string[] {
+  const problems: string[] = [];
+  const ids = Object.keys(groups);
+  if (ids.length > 20) problems.push("at most 20 tax rates");
+  const names = new Set<string>();
+  for (const id of ids) {
+    const g = groups[id]!;
+    if (!/^[a-z0-9-]{1,40}$/.test(id) || id === STANDARD_TAX) problems.push(`"${id}" cannot be used as a tax rate's id`);
+    if (typeof g.name !== "string" || !g.name.trim() || g.name.length > 30) problems.push("a tax rate needs a name of up to 30 characters");
+    else if (names.has(g.name.trim().toLowerCase())) problems.push(`two tax rates are called ${g.name.trim()}`);
+    else names.add(g.name.trim().toLowerCase());
+    if (typeof g.rate !== "number" || !Number.isFinite(g.rate) || g.rate < 0 || g.rate > 1) problems.push(`the rate of ${g.name || id} must be between 0% and 100%`);
+  }
+  if (rules.length > 500) problems.push("at most 500 tax rules");
+  const books = new Set(c.pricebooks.map((b) => b.id)), channels = new Set(c.channels.map((x) => x.id)), products = new Set(c.products.map((x) => x.id)), cats = new Set(c.products.map((x) => x.category));
+  const seen = new Set<string>();
+  rules.forEach((r, i) => {
+    const n = `tax rule ${i + 1}`;
+    if (r.taxGroup !== STANDARD_TAX && !groups[r.taxGroup]) problems.push(`${n} names a tax rate that does not exist`);
+    if (r.pricebookId !== undefined && !books.has(r.pricebookId)) problems.push(`${n} names a price list that does not exist`);
+    if (r.channelId !== undefined && !channels.has(r.channelId)) problems.push(`${n} names a dining option that does not exist`);
+    if (r.productId !== undefined && r.category !== undefined) problems.push(`${n} names both an item and a category: choose one`);
+    if (r.productId !== undefined && !products.has(r.productId)) problems.push(`${n} names an item that does not exist`);
+    if (r.category !== undefined && !cats.has(r.category)) problems.push(`${n} names a category that has no items`);
+    const key = [r.productId ?? "", r.category ?? "", r.pricebookId ?? "", r.channelId ?? ""].join("|");
+    if (seen.has(key)) problems.push(`${n} says the same thing as an earlier rule`);
+    seen.add(key);
+  });
+  return problems;
 }
 
 /**
@@ -228,6 +309,18 @@ export interface ResolvedPrice {
   overrideId?: string;
 }
 
+/** The key of one option of one item in a price list's `optionPrices`. Ids never contain the separator. */
+export const optionPriceKey = (productId: string, groupId: string, choiceId: string): string => [productId, groupId, choiceId].join(PART_SEP);
+
+/** An item's option groups with this price list's own option prices put in. The same groups come back when the list has none for the item. */
+function bookOptions(groups: OptionGroup[], productId: string, book: Pricebook | undefined): OptionGroup[] {
+  const own = book?.optionPrices;
+  if (!own) return groups;
+  let any = false;
+  const out = groups.map((g) => ({ ...g, choices: g.choices.map((c) => { const v = own[optionPriceKey(productId, g.id, c.id)]; if (v === undefined || v === c.priceCents) return c; any = true; return { ...c, priceCents: v }; }) }));
+  return any ? out : groups;
+}
+
 /** The price of one product here, or null when it is not sold in this context. */
 export function resolvePrice(catalog: Catalog, productId: string, ctx: PriceContext, product?: Product): ResolvedPrice | null {
   const book = pricebookChain(catalog, ctx)[0];
@@ -293,9 +386,32 @@ export function bySubcategory<T extends { subcategory?: string }>(items: readonl
 
 export function menuFor(catalog: Catalog, ctx: PriceContext): MenuEntry[] {
   const out: MenuEntry[] = [];
+  let byId: Map<string, Product> | undefined;
+  let books: Map<string, Pricebook> | undefined;
   for (const p of catalog.products) {
     const r = resolvePrice(catalog, p.id, ctx, p);
-    if (r) out.push({ ...p, ...r });
+    if (!r) continue;
+    const e: MenuEntry = { ...p, ...r };
+    // Options are priced by the same price list as the item (handout 1.6).
+    const book = (books ??= new Map(catalog.pricebooks.map((b) => [b.id, b]))).get(r.pricebookId);
+    if (p.options && book?.optionPrices) e.options = bookOptions(p.options, p.id, book);
+    // Tax can depend on the price list and the dining option: the entry carries the rate this item is sold under here.
+    if (catalog.taxRules?.length) { const g = taxGroupFor(catalog, p, { pricebookId: r.pricebookId, channelId: ctx.channelId }); if (g) e.taxGroup = g; else delete e.taxGroup; }
+    // A combo's parts as they are sold here (14 Nov handout 1.5): what each sells for alone on this price list, kept on the order line so
+    // the combo's price can be shared back to its parts, and the part's own options, which are chosen inside the combo.
+    if (p.options?.some((g) => g.choices.some((c) => c.productId))) {
+      byId ??= new Map(catalog.products.map((x) => [x.id, x]));
+      e.options = (e.options ?? p.options).map((g) => (g.choices.some((c) => c.productId) ? { ...g, choices: g.choices.map((c) => {
+        const part = c.productId ? byId!.get(c.productId) : undefined;
+        if (!part) return c;
+        const partPrice = resolvePrice(catalog, part.id, ctx, part);
+        const alone = partPrice?.priceCents;
+        // The part's own options, at the prices of the list the part itself is sold under here. An item cut into parts (a pizza in halves) is not split inside a combo.
+        const own = bookOptions(part.options ?? [], part.id, partPrice ? books!.get(partPrice.pricebookId) : book).filter((x) => !x.split);
+        return { ...c, ...(alone !== undefined ? { aloneCents: alone } : {}), ...(own.length ? { partOptions: own } : {}) };
+      }) } : g));
+    }
+    out.push(e);
   }
   return out;
 }
@@ -373,6 +489,7 @@ export function validateCatalog(c: Catalog): string[] {
       if (!Number.isSafeInteger(cents) || cents < 0) problems.push(`pricebook ${b.id} has an invalid price for ${pid}`);
     }
     for (const pid of b.off ?? []) if (!products.has(pid)) problems.push(`pricebook ${b.id} switches off unknown product ${pid}`);
+    for (const [key, cents] of Object.entries(b.optionPrices ?? {})) if (!Number.isSafeInteger(cents) || cents < 0) problems.push(`pricebook ${b.id} has an invalid option price for ${key}`);
   }
   for (const p of c.products) {
     if (p.description && p.description.length > 200) problems.push(`${p.id}: description is too long`);
@@ -421,6 +538,11 @@ export function validateOptions(productId: string, groups: readonly OptionGroup[
   const gids = new Set<string>();
   for (const g of groups) {
     if (!g.id || gids.has(g.id)) at(`option group id "${g.id}" is empty or repeated`);
+    if (g.id?.includes(PART_SEP) || g.choices?.some((c) => c.id?.includes(PART_SEP))) at(`option group "${g.name}": an id cannot contain "${PART_SEP}"`);
+    if (g.allocCents !== undefined) {
+      if (!g.choices?.some((c) => c.productId)) at(`option group "${g.name}": only a set of a combo (choices that are menu items) has an allocation`);
+      else if (!Number.isSafeInteger(g.allocCents) || g.allocCents < 0) at(`option group "${g.name}": the set's allocation must be an amount of 0 or more`);
+    }
     gids.add(g.id);
     if (!g.name?.trim() || g.name.length > 60) at(`option group "${g.id}" needs a name of up to 60 characters`);
     if (!["single", "multi", "qty"].includes(g.kind)) at(`option group "${g.name}" has an unknown kind`);
@@ -436,6 +558,13 @@ export function validateOptions(productId: string, groups: readonly OptionGroup[
     if (g.split) {
       if (g.kind === "qty" || g.variant) at(`option group "${g.name}": only a choose-one or choose-any group that is not a variant can be split into parts`);
       if (!Number.isInteger(g.split.parts) || g.split.parts < SPLIT_MIN_PARTS || g.split.parts > SPLIT_MAX_PARTS) at(`option group "${g.name}": an item is split into ${SPLIT_MIN_PARTS} to ${SPLIT_MAX_PARTS} parts`);
+    }
+    for (const c of g.choices ?? []) {
+      if (c.costCents !== undefined && (!Number.isSafeInteger(c.costCents) || c.costCents < 0)) at(`"${c.name}" in "${g.name}": the cost must be an amount of 0 or more`);
+      if (c.uses !== undefined) {
+        if (!Array.isArray(c.uses) || c.uses.length > 20) at(`"${c.name}" in "${g.name}": stock use is a list of up to 20 stock items`);
+        else for (const u of c.uses) if (!u || typeof u.itemId !== "string" || !u.itemId || !Number.isInteger(u.qty) || u.qty === 0 || Math.abs(u.qty) > 1_000_000) at(`"${c.name}" in "${g.name}": each stock use needs a stock item and a whole number that is not 0`);
+      }
     }
     for (const c of g.choices ?? []) if (c.splitParts !== undefined && (!g.variant || !Number.isInteger(c.splitParts) || c.splitParts < SPLIT_MIN_PARTS || c.splitParts > SPLIT_MAX_PARTS)) at(`"${c.name}" in "${g.name}": only a size can set its own number of parts, from ${SPLIT_MIN_PARTS} to ${SPLIT_MAX_PARTS}`);
     for (const k of ["max", "maxEach"] as const) if (g[k] !== undefined && (!Number.isInteger(g[k]) || g[k]! < 1)) at(`option group "${g.name}": ${k} must be a whole number of 1 or more`);

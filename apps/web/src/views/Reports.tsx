@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { confirmedPaid, formatMoney, hourly, mixProfit, isFullyPaid, optionLines, orderTotals, productMix, reportWeekday, staffSales, summarize, type BusinessConfig, type Catalog, type OrderState, type PromoSettlement, paymentKey, paymentLabel } from "@pos/core";
+import { comboPartsMix, variantMix, confirmedPaid, formatMoney, hourly, mixProfit, isFullyPaid, optionLines, orderTotals, productMix, reportWeekday, staffSales, summarize, type BusinessConfig, type Catalog, type OrderState, type PromoSettlement, paymentKey, paymentLabel } from "@pos/core";
 import { staffFetch } from "../auth";
 import { logView } from "../orderViews";
 import { useOrders } from "../hooks";
@@ -80,6 +80,11 @@ export function Reports({ config, catalog }: { config: BusinessConfig; catalog?:
   const hours = useMemo(() => hourly(rangeOrders, config), [rangeOrders, config]);
   const categoryOf = useMemo(() => { const m = new Map((catalog?.products ?? []).map((p) => [p.id, p.category])); return (id: string) => m.get(id) ?? ""; }, [catalog]);
   const mix = useMemo(() => productMix(rangeOrders, categoryOf, { category: mixCat || undefined, channel: mixChannel || undefined, weekday: mixDay === "" ? undefined : Number(mixDay) }, (id) => costs[id]), [costs, rangeOrders, categoryOf, mixCat, mixChannel, mixDay]);
+  // What sold inside set meals: each part with its share of the set's price (14 Nov handout 1.5), from the figures kept on the order at the sale. For a sale made before those were kept, the part's own price is the standard one as it is now.
+  const comboParts = useMemo(() => {
+    const std = catalog?.pricebooks.find((b) => b.id === catalog.defaultPricebookId)?.prices ?? {};
+    return comboPartsMix(rangeOrders, categoryOf, (id) => std[id] ?? null, { channel: mixChannel || undefined, weekday: mixDay === "" ? undefined : Number(mixDay) }).filter((x) => !mixCat || x.category === mixCat);
+  }, [catalog, rangeOrders, categoryOf, mixCat, mixChannel, mixDay]);
   const mixCats = useMemo(() => [...new Set(productMix(rangeOrders, categoryOf).map((x) => x.category))].sort(), [rangeOrders, categoryOf]);
   const mixChannels = useMemo(() => [...new Set(rangeOrders.map((o) => o.channelName ?? o.fulfilment))].sort(), [rangeOrders]);
   const gross = rows.reduce((n, r) => n + r.total, 0);
@@ -178,6 +183,7 @@ export function Reports({ config, catalog }: { config: BusinessConfig; catalog?:
         body = (
           <>
             <div className="rp-card"><h3>{p.name}</h3><p className="muted">{p.qty} sold · {formatMoney(p.cents)} · {subtotal ? pct((p.cents / subtotal) * 100) : "—"} of item sales</p></div>
+            {(() => { const vs = variantMix(rangeOrders, p.name); return vs.length ? <div className="rp-card"><h3>By variant</h3>{vs.map((v) => <div key={v.variant} className="rp-row" style={{ cursor: "default" }}><span className="rp-main"><b>{v.variant}</b><small>{v.qty} sold</small></span><span className="rp-amt">{formatMoney(v.cents)}</span></div>)}</div> : null; })()}
             <div className="rp-card"><h3>Orders with this product</h3>{p.orders.map((x) => { const r = rows.find((y) => y.o.orderId === x.id); return r ? row(r) : null; })}</div>
           </>
         );
@@ -336,7 +342,7 @@ export function Reports({ config, catalog }: { config: BusinessConfig; catalog?:
                   {pf.costedSalesCents > 0 ? (
                     <p style={{ margin: 0 }}><b style={{ fontSize: "1.3em" }}>{formatMoney(pf.profitCents)}</b> gross profit, <b>{pf.marginPct.toFixed(1)}%</b> margin, on {formatMoney(pf.costedSalesCents)} of items with a cost (they cost {formatMoney(pf.costCents)}).{pf.uncostedItems ? <span className="muted"> {pf.uncostedItems} item{pf.uncostedItems === 1 ? "" : "s"} sold ({formatMoney(pf.uncostedCents)}) {pf.uncostedItems === 1 ? "has" : "have"} no cost yet: set costs under Prices.</span> : null}</p>
                   ) : <p className="muted" style={{ margin: 0 }}>No item sold here has a cost yet. Set what each item costs you under Prices (or import costs from a spreadsheet), and the profit shows here.</p>}
-                  <p className="muted" style={{ margin: "6px 0 0", fontSize: ".85em" }}>Item price before discounts, less each item's cost as it is set now. An add-on's own cost is not included.</p>
+                  <p className="muted" style={{ margin: "6px 0 0", fontSize: ".85em" }}>Item price before discounts, less each item's cost as it is set now, and the cost of the variant and add-ons chosen.</p>
                 </div>
                 <div className="rp-card"><h3>Top {top.length || 10}</h3>
                   {top.length === 0 ? <p className="muted">Nothing sold in this selection.</p> : top.map((x) => (
@@ -350,6 +356,16 @@ export function Reports({ config, catalog }: { config: BusinessConfig; catalog?:
                     </button>
                   ))}
                 </div>
+                {comboParts.length > 0 && (
+                  <div className="rp-card"><h3>Sold inside set meals</h3>
+                    <p className="muted" style={{ margin: "0 0 6px", fontSize: ".85em" }}>A set meal is counted above as one item. Here are the items inside the sets, each with its share of what the set was sold for: the slot's own share where you gave one, the rest in proportion to the item's own price. This is the same money seen another way: do not add it to the figures above.</p>
+                    {comboParts.filter((p) => !needle || p.name.toLowerCase().includes(needle)).map((p) => (
+                      <div key={p.productId} className="rp-row" style={{ cursor: "default" }}>
+                        <span className="rp-main"><b>{p.name}</b><small>{p.category} · {p.qty} sold in sets</small></span><span className="rp-amt">{formatMoney(p.cents)}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </>
             );
           })()}

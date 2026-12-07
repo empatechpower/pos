@@ -3,6 +3,7 @@ import type { BusinessConfig } from "./config.js";
 import { confirmedPaid, orderTotals, type OrderState } from "./events.js";
 import { staffDiscountCents } from "./discounts.js";
 import { paymentKey } from "./tenders.js";
+import { comboAllocation } from "./options.js";
 
 /** Singapore day and hour of a timestamp. Reports are read in the outlet's own time. */
 const TZ = "Asia/Singapore";
@@ -102,7 +103,7 @@ export interface MixFilter { category?: string; channel?: string; weekday?: numb
 /**
  * Product Mix: what sold, what didn't. Revenue is the item price before discounts; share is of all item sales in the selection. Given each
  * item's cost (`costOf`), it also says what the items cost and the profit on them. The cost is the item's cost as it is now (costs are not
- * kept by date), and is set per item, so an add-on's own cost is not in it.
+ * kept by date); the cost of the variant and the add-ons chosen is added to it, as those were set at the sale.
  */
 export function productMix(all: readonly OrderState[], categoryOf: (productId: string) => string, filter: MixFilter = {}, costOf?: (productId: string) => number | undefined): MixRow[] {
   const m = new Map<string, { name: string; category: string; qty: number; cents: number; costedQty: number; costedCents: number; costCents: number }>();
@@ -118,7 +119,9 @@ export function productMix(all: readonly OrderState[], categoryOf: (productId: s
       const x = m.get(l.name) ?? { name: l.name, category, qty: 0, cents: 0, costedQty: 0, costedCents: 0, costCents: 0 };
       x.qty += l.qty; x.cents += l.unitCents * l.qty; total += l.unitCents * l.qty;
       const cost = costOf?.(l.productId);
-      if (cost !== undefined) { x.costedQty += l.qty; x.costedCents += l.unitCents * l.qty; x.costCents += cost * l.qty; }
+      // The item's cost plus what its chosen variant and add-ons cost, as those were set at the sale (handout 1.2, 1.3).
+      const extras = (l.options ?? []).reduce((n, o) => n + (o.costCents ?? 0) * Math.max(1, o.qty), 0);
+      if (cost !== undefined) { x.costedQty += l.qty; x.costedCents += l.unitCents * l.qty; x.costCents += (cost + extras) * l.qty; }
       m.set(l.name, x);
     }
   }
@@ -126,6 +129,52 @@ export function productMix(all: readonly OrderState[], categoryOf: (productId: s
     ...x, averageCents: Math.round(x.cents / x.qty), share: total ? x.cents / total : 0,
     ...(costedQty ? { costedQty, costCents, profitCents: costedCents - costCents, marginPct: costedCents ? ((costedCents - costCents) / costedCents) * 100 : 0 } : {}),
   })).sort((a, b) => b.qty - a.qty || b.cents - a.cents);
+}
+
+/**
+ * One item's sales by variant (14 Nov handout 1.2: reporting rolls up to the product, "Coffee: 40 sold", with a variant breakdown
+ * available, "Medium 25, Large 15"). Each row is one combination of the item's variations (Medium · Iced). Empty when the item was
+ * never sold with a variation.
+ */
+export function variantMix(all: readonly OrderState[], productName: string): Array<{ variant: string; qty: number; cents: Cents }> {
+  const m = new Map<string, { variant: string; qty: number; cents: Cents }>();
+  for (const o of all) {
+    if (o.stage === "cancelled") continue;
+    for (const l of o.lines) {
+      if (l.qty <= 0 || l.name !== productName) continue;
+      const variant = (l.options ?? []).filter((x) => x.variant).map((x) => x.name).join(" · ");
+      if (!variant) continue;
+      const x = m.get(variant) ?? { variant, qty: 0, cents: 0 };
+      x.qty += l.qty; x.cents += l.unitCents * l.qty;
+      m.set(variant, x);
+    }
+  }
+  return [...m.values()].sort((a, b) => b.qty - a.qty || b.cents - a.cents);
+}
+
+export interface ComboPartRow { productId: string; name: string; category: string; qty: number; cents: Cents }
+
+/**
+ * What sold inside combos (14 Nov handout 1.5: each part of a combo keeps its own sales reporting). The Product Mix counts a combo as the
+ * one item it was sold as; this lists its parts, each with its share of what the combo was charged (`comboAllocation`). It is a second
+ * view of the same money, never added to the Product Mix. `aloneOf` is the part's own price as it is now.
+ */
+export function comboPartsMix(all: readonly OrderState[], categoryOf: (productId: string) => string, aloneOf: (productId: string) => Cents | null, filter: Omit<MixFilter, "category"> = {}): ComboPartRow[] {
+  const m = new Map<string, ComboPartRow>();
+  for (const o of all) {
+    if (o.stage === "cancelled") continue;
+    if (filter.channel && (o.channelName ?? o.fulfilment) !== filter.channel) continue;
+    if (filter.weekday !== undefined && reportWeekday(o.openedAt) !== filter.weekday) continue;
+    for (const l of o.lines) {
+      if (l.qty <= 0) continue;
+      for (const part of comboAllocation(l, aloneOf)) {
+        const x = m.get(part.productId) ?? { productId: part.productId, name: part.name, category: categoryOf(part.productId) || "Other", qty: 0, cents: 0 };
+        x.qty += part.qty; x.cents += part.cents;
+        m.set(part.productId, x);
+      }
+    }
+  }
+  return [...m.values()].sort((a, b) => b.qty - a.qty || b.cents - a.cents);
 }
 
 /**

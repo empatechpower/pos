@@ -1,6 +1,7 @@
 /** Translations for the shop's sentences. Each English phrase maps to [ms, id, zh, ja, fr, de, ta]; English is the phrase itself.
  *  Names that come from the shop's own menu (items, descriptions) are not here: they are shown as the shop wrote them. */
 export const PHRASES: Record<string, string[]> = {
+ "Saved in your account": ["Disimpan dalam akaun anda", "Tersimpan di akun Anda", "已保存在您的账户中", "アカウントに保存済み", "Enregistré dans votre compte", "In Ihrem Konto gespeichert", "உங்கள் கணக்கில் சேமிக்கப்பட்டது"],
  "Table": ["Meja", "Meja", "桌子", "テーブル", "Table", "Tisch", "மேசை"],
  "Bar Tab": ["Bar", "Bar", "吧台", "バー", "Bar", "Bar", "பார்"],
  "Can I cancel my order?": [

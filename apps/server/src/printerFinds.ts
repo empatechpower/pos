@@ -108,11 +108,12 @@ export class PrinterFinds {
   /** What the Printers screen shows: the latest answer, and whether the hub is still being waited for. */
   async latest(outletId: string): Promise<{ looking: boolean; askedAt: number | null; foundAt: number | null; hubName: string | null; hubId: string | null; found: Array<FoundPrinter & { printerId: string | null }> }> {
     const r = (await this.db.query(
-      "SELECT f.asked_at, f.found_at, f.found, f.device_id, v.name FROM printer_finds f LEFT JOIN devices v ON v.id::text = f.device_id WHERE f.merchant_id=$1 AND f.outlet_id=$2", [this.merchantId, outletId])).rows[0];
+      // "Still looking" is read together with the list, so an answer landing in between can never show as "looked and found nothing".
+      "SELECT f.asked_at, f.found_at, f.found, f.device_id, v.name, (f.asked_at > now() - ($3 * interval '1 millisecond') AND (f.found_at IS NULL OR f.found_at < f.asked_at)) AS looking FROM printer_finds f LEFT JOIN devices v ON v.id::text = f.device_id WHERE f.merchant_id=$1 AND f.outlet_id=$2", [this.merchantId, outletId, ASK_OPEN_MS])).rows[0];
     const printers = (await this.queue.listPrinters()).filter((p) => p.outletId === outletId);
     const saved = (f: FoundPrinter) => printers.find((p) => (p.connection.kind ?? "network") === f.kind && (f.kind === "network" ? (f.mac && p.connection.mac === f.mac) || (p.connection.host === f.host && p.connection.port === f.port) : p.connection.host === f.host))?.id ?? null;
     return {
-      looking: await this.wanted(outletId),
+      looking: r?.looking === true,
       askedAt: r?.asked_at ? new Date(r.asked_at).getTime() : null,
       foundAt: r?.found_at ? new Date(r.found_at).getTime() : null,
       hubName: (r?.name as string | null) ?? null,

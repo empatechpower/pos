@@ -9,6 +9,7 @@ import { Icon, SwipeRow, categoryLabel, itemMatches, itemName, linkOutlet, photo
 import { applyUpdate, useUpdatePending } from "../pwaUpdate";
 import { LANGS, lang, setLangMode, t, tx, useLang } from "../shopI18n";
 import "../kiosk.css";
+import { orderHeaders, rememberOrderKey } from "../orderKeys";
 
 /**
  * The in-store self-order kiosk (a portrait tablet). It shares the customer shop's data, prices, options sheet, rolling money and
@@ -372,7 +373,8 @@ function KioskSession({ info, catalog, config }: { info: Info; catalog: Catalog;
         headers: { "content-type": "application/json", ...(memberToken.current ? { authorization: `Bearer ${memberToken.current}` } : {}) },
         body: JSON.stringify({ channelId, outletId: info.outletId, items, customerName: member?.name || "Kiosk", customerPhone: "", spot: "", expectedTotalCents: total, ...(pointsAsk && pointsNow > 0 ? { usePoints: pts === "max" || pointsNow < minRedeem || pointsAsk.requested === null ? "max" : pointsAsk.requested } : {}), ...(chosenCoupon ? { couponId: chosenCoupon.id } : {}), ...(voucher ? { promoCode: voucher.code } : {}) }),
       });
-      const j = (await res.json().catch(() => ({}))) as { orderId?: string; error?: string; totalCents?: number };
+      const j = (await res.json().catch(() => ({}))) as { orderId?: string; orderKey?: string; error?: string; totalCents?: number };
+      if (j.orderId) rememberOrderKey(j.orderId, j.orderKey);
       if (!res.ok || !j.orderId) {
         const e = String(j.error ?? "");
         const bad = (j as { productId?: string }).productId;
@@ -407,7 +409,7 @@ function KioskSession({ info, catalog, config }: { info: Info; catalog: Catalog;
 
   // Ask the server for a PayNow QR for what is owed on this order and turn its text into a picture. A new call replaces any earlier QR.
   const makeQr = async (orderId: string): Promise<{ qr: string; exp: number | null; payId: string | null } | null> => {
-    const pr = await fetch(`/api/shop/orders/${orderId}/pay`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ method: "paynow", display: "qr" }) })
+    const pr = await fetch(`/api/shop/orders/${orderId}/pay`, { method: "POST", headers: orderHeaders(orderId, { "content-type": "application/json" }), body: JSON.stringify({ method: "paynow", display: "qr" }) })
       .then((r) => r.json() as Promise<{ url?: string; expiresAt?: number; paymentId?: string }>)
       .catch(() => ({}) as { url?: string; expiresAt?: number; paymentId?: string });
     if (!pr.url) return null;
@@ -434,7 +436,7 @@ function KioskSession({ info, catalog, config }: { info: Info; catalog: Catalog;
   const backFromPay = async () => {
     if (!order || busy) return;
     setBusy(true);
-    const r = await fetch(`/api/shop/orders/${order.id}/cancel`, { method: "POST" }).catch(() => null);
+    const r = await fetch(`/api/shop/orders/${order.id}/cancel`, { method: "POST", headers: orderHeaders(order.id) }).catch(() => null);
     setBusy(false);
     if (!r || !r.ok) return setSoon(tx("Something went wrong. Please try again.")); // (paid in the meantime? the watcher below moves on by itself)
     const back = placed.current;
@@ -451,7 +453,7 @@ function KioskSession({ info, catalog, config }: { info: Info; catalog: Catalog;
     if (screen !== "pay" || !order) return;
     let stop = false;
     const tick = async () => {
-      const r = await fetch(`/api/shop/orders/${order.id}`).catch(() => null);
+      const r = await fetch(`/api/shop/orders/${order.id}`, { headers: orderHeaders(order.id) }).catch(() => null);
       if (!r || !r.ok || stop) return;
       const v = (await r.json()) as OrderView;
       setOrder((o) => (o ? { ...o, view: v } : o));
@@ -473,7 +475,7 @@ function KioskSession({ info, catalog, config }: { info: Info; catalog: Catalog;
   // The confirmation needs the order's collection number.
   useEffect(() => {
     if (screen !== "done" || !order || order.view) return;
-    void fetch(`/api/shop/orders/${order.id}`).then((r) => (r.ok ? (r.json() as Promise<OrderView>) : null)).then((v) => v && setOrder((o) => (o ? { ...o, view: v } : o))).catch(() => undefined);
+    void fetch(`/api/shop/orders/${order.id}`, { headers: orderHeaders(order.id) }).then((r) => (r.ok ? (r.json() as Promise<OrderView>) : null)).then((v) => v && setOrder((o) => (o ? { ...o, view: v } : o))).catch(() => undefined);
   }, [screen, order]);
 
   const langNow = LANGS.find((l) => l.code === lang())!;

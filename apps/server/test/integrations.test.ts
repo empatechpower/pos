@@ -379,33 +379,30 @@ describe("emailed sign-in codes", () => {
     expect(v.json.token).toBeTruthy();
   });
 
-  it("emails a member once when the order is ready, unless they turned updates off", async () => {
-    const signIn = async (email: string) => {
-      await call("/api/shop/auth/email/start", { body: { email }, root: baseMailed });
-      const code = /\b(\d{6})\b/.exec(fake.mails.at(-1).text)![1];
-      return (await call("/api/shop/auth/email/verify", { body: { email, code }, root: baseMailed })).json;
-    };
-    const ready = async (token: string) => {
-      const o = await call("/api/shop/orders", { bearer: token, root: baseMailed, body: { channelId: "take-away", items: [{ productId: "kaya-toast", qty: 5 }], customerPhone: "9123 4567" } });
-      await tillPush(o.json.orderId, { type: "OrderAccepted" }, baseMailed);
-      await tillPush(o.json.orderId, { type: "PaymentRecorded", paymentId: `c${++n}`, method: "cash", amountCents: o.json.totalCents, confirmed: true }, baseMailed);
-      await tillPush(o.json.orderId, { type: "StageSet", stage: "ready" }, baseMailed);
-      await tillPush(o.json.orderId, { type: "StageSet", stage: "ready" }, baseMailed); // the same news twice
-      return o.json;
-    };
-    const a = await signIn("ready@example.com");
+  // Email notifications of order status were never asked for (owner, 16 Nov 2026): the customer page shows it and alerts in the browser.
+  it("sends no email when the order is ready", async () => {
+    await call("/api/shop/auth/email/start", { body: { email: "ready@example.com" }, root: baseMailed });
+    const code = /\b(\d{6})\b/.exec(fake.mails.at(-1).text)![1];
+    const a = (await call("/api/shop/auth/email/verify", { body: { email: "ready@example.com", code }, root: baseMailed })).json;
     const before = fake.mails.length;
-    const oa = await ready(a.token);
-    const sent = fake.mails.slice(before);
-    expect(sent).toHaveLength(1);
-    expect(sent[0]).toMatchObject({ to: ["ready@example.com"] });
-    expect(sent[0].subject).toContain(String(oa.queueNumber));
+    const o = await call("/api/shop/orders", { bearer: a.token, root: baseMailed, body: { channelId: "take-away", items: [{ productId: "kaya-toast", qty: 5 }], customerPhone: "9123 4567" } });
+    await tillPush(o.json.orderId, { type: "OrderAccepted" }, baseMailed);
+    await tillPush(o.json.orderId, { type: "PaymentRecorded", paymentId: `c${++n}`, method: "cash", amountCents: o.json.totalCents, confirmed: true }, baseMailed);
+    await tillPush(o.json.orderId, { type: "StageSet", stage: "ready" }, baseMailed);
+    expect(fake.mails.length).toBe(before);
+  });
 
-    const b = await signIn("quiet@example.com");
-    await call("/api/shop/me", { method: "PATCH", bearer: b.token, body: { orderUpdates: false }, root: baseMailed });
-    const mid = fake.mails.length;
-    await ready(b.token);
-    expect(fake.mails.length).toBe(mid);
+  // Specification 9.5: one source of truth per member for the saved way to pay and the saved address.
+  it("keeps a member's saved way to pay and addresses with the account, and never anything else", async () => {
+    await call("/api/shop/auth/email/start", { body: { email: "saved@example.com" }, root: baseMailed });
+    const code = /\b(\d{6})\b/.exec(fake.mails.at(-1).text)![1];
+    const a = (await call("/api/shop/auth/email/verify", { body: { email: "saved@example.com", code }, root: baseMailed })).json;
+    expect(a.member.saved).toEqual({});
+    const put = await call("/api/shop/me", { method: "PATCH", bearer: a.token, root: baseMailed, body: { saved: { pay: "paynow", card: "4242 4242 4242 4242", addresses: { home: "  123 Ang Mo Kio Ave 3  ", pick: "office" } } } });
+    expect(put.json.member.saved).toEqual({ pay: "paynow", addresses: { home: "123 Ang Mo Kio Ave 3" } }); // no card, and no pick of an address that is not there
+    expect((await call("/api/shop/me", { bearer: a.token, root: baseMailed })).json.member.saved.pay).toBe("paynow"); // another phone reads the same
+    expect((await call("/api/shop/me", { method: "PATCH", bearer: a.token, root: baseMailed, body: { saved: "card" } })).status).toBe(400);
+    expect((await call("/api/shop/me", { method: "PATCH", bearer: a.token, root: baseMailed, body: { saved: {} } })).json.member.saved).toEqual({});
   });
 
   it("without mail set up the code still comes back for development", async () => {

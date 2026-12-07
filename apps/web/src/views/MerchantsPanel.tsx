@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { ADDRESS_CURRENCIES } from "@pos/core";
 import { staffFetch } from "../auth";
 
-interface Merchant { id: string; name: string; outletName: string; mode: string; host: string; currency: string; path: string; active: boolean; rewards?: boolean; rewardsLive?: boolean; devices: number; owners: number; running: boolean }
+interface Merchant { id: string; name: string; outletName: string; mode: string; host: string; currency: string; path: string; active: boolean; rewards?: boolean; rewardsLive?: boolean; devices: number; owners: number; running: boolean; taxVerified?: { by: string; firm: string | null; on: string } | null }
 const MODES: Array<[string, string]> = [["fastServe", "Quick service (pay first)"], ["restaurant", "Table service (pay after)"], ["delivery", "Delivery"]];
 
 /**
@@ -73,7 +73,7 @@ export function MerchantsPanel() {
         <div className="tab" key={m.id}>
           <div>
             <b>{m.name}</b> <span className="muted">· {location.origin}{m.path}{m.host ? ` and ${m.host}` : ""} · {MODES.find(([k]) => k === m.mode)?.[1] ?? m.mode}{m.active ? "" : " · switched off"}</span>
-            <div className={m.active && !m.running ? "error" : "muted"}>{m.active ? (m.running ? "Its shop is answering" : byItself ? "Its shop is starting (within a minute)" : "Its shop starts after the server is next restarted") : "Not running"} · first outlet {m.outletName} · {m.owners} owner{m.owners === 1 ? "" : "s"} · {m.devices} device{m.devices === 1 ? "" : "s"}</div>
+            <div className={m.active && !m.running ? "error" : "muted"}>{m.active ? (m.running ? "Its shop is answering" : byItself ? "Its shop is starting (within a minute)" : "Its shop starts after the server is next restarted") : "Not running"} · first outlet {m.outletName} · {m.owners} owner{m.owners === 1 ? "" : "s"} · {m.devices} device{m.devices === 1 ? "" : "s"} · {m.taxVerified ? `tax setup verified by ${m.taxVerified.by}${m.taxVerified.firm ? ` (${m.taxVerified.firm})` : ""} on ${m.taxVerified.on}` : "tax setup not verified yet"}</div>
             {code?.for === m.id && <div className="flash codebox"><div>Code for {m.name}'s first device</div><b className="bigcode">{code.code}</b><div className="muted">On that device, open {code.address.startsWith("/") ? `${location.origin}${code.path ?? code.address}/pos` : code.address} and type it. Works once, for 15 minutes. The device joins outlet {code.outlet}.</div></div>}
             {owner?.for === m.id && (
               <div className="row" style={{ marginTop: 8 }}>

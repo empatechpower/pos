@@ -8,6 +8,7 @@ import { PromoBox, type AppliedPromo } from "./PromoBox";
 import { StoresSheet, useStores } from "./StoresSheet";
 import { JoinTabSheet, PageBell, TabScreen, leaveOtherTabs, otherTabSessions, useTab } from "./TabView";
 import "../shopProto.css";
+import { orderHeaders, rememberOrderKey } from "../orderKeys";
 import { go, onRouteChange, queryParams } from "../nav";
 import { BASE, BASE_OUTLET, MERCHANT_BASE, apiUrl, appPath, atBase } from "../base";
 import { ShopPaynowQr } from "./ShopPaynowQr";
@@ -123,6 +124,8 @@ interface MemberView {
   phone: string | null;
   pointsBalance: number;
   prefs?: { orderUpdates: boolean; promos: boolean };
+  /** Saved with the account (specification 9.5): the kind of payment, never a card, and the addresses. */
+  saved?: { pay?: "card" | "paynow" | "counter"; addresses?: { home?: string; office?: string; pick?: "home" | "office" } };
   /** Prepaid credit the member can pay with, in cents. */
   creditCents?: number;
   /** Credit is frozen and this member is not on the allowed list: they cannot spend it. */
@@ -572,11 +575,28 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
   const [guestOk, setGuestOk] = useState(false);
   const [guestForm, setGuestForm] = useState(false);
   const [acctPanel, setAcctPanel] = useState<null | "profile" | "help" | "notif" | "prefs" | "pay" | "addr">(import.meta.env.DEV ? ((params().get("panel") as "profile" | "help" | "notif" | "prefs" | "pay" | "addr" | null) ?? null) : null); // (development only: ?panel=profile opens a panel, for screenshots)
-  // What the customer saved on this device: how they like to pay, and an address. Only the kind of payment is kept, never card details.
-  const [savedPay, setSavedPay] = useState<string>(() => { try { return localStorage.getItem("shop.savedPay") ?? ""; } catch { return ""; } });
+  // What the customer saved: how they like to pay, and an address. Only the kind of payment is kept, never card details. A member's is kept
+  // with their account (specification 9.5: one source of truth per member), so it is the same on every phone; this device holds a copy.
+  const [savedPay, setSavedPayRaw] = useState<string>(() => { try { return localStorage.getItem("shop.savedPay") ?? ""; } catch { return ""; } });
+  const pushSaved = (pay: string, b: { home: string; office: string; pick: "" | "home" | "office" }) => {
+    const t = localStorage.getItem(LS_MEMBER);
+    if (!t) return;
+    const saved = { ...(pay === "card" || pay === "paynow" || pay === "counter" ? { pay } : {}), addresses: { ...(b.home ? { home: b.home } : {}), ...(b.office ? { office: b.office } : {}), ...(b.pick ? { pick: b.pick } : {}) } };
+    void fetch("/api/shop/me", { method: "PATCH", headers: { authorization: `Bearer ${t}`, "content-type": "application/json" }, body: JSON.stringify({ saved }) }).catch(() => { /* this device still has it; it goes up with the next change */ });
+  };
+  const setSavedPay = (m: string) => { setSavedPayRaw(m); pushSaved(m, addrBook); };
   type AddrBook = { home: string; office: string; pick: "" | "home" | "office" };
   const [addrBook, setAddrBook] = useState<AddrBook>(() => { try { const j = JSON.parse(localStorage.getItem("shop.addrBook") ?? "null") as Partial<AddrBook> | null; return { home: j?.home ?? "", office: j?.office ?? "", pick: j?.pick === "home" || j?.pick === "office" ? j.pick : "" }; } catch { return { home: "", office: "", pick: "" }; } });
-  const saveBook = (b: AddrBook) => { setAddrBook(b); try { localStorage.setItem("shop.addrBook", JSON.stringify(b)); } catch { /* not kept */ } };
+  const saveBook = (b: AddrBook) => { setAddrBook(b); try { localStorage.setItem("shop.addrBook", JSON.stringify(b)); } catch { /* not kept */ } pushSaved(savedPay, b); };
+  /** On sign-in: what the account holds wins; an account with nothing saved yet takes what this device has. */
+  const takeSaved = (sv: MemberView["saved"]) => {
+    const has = !!sv && (!!sv.pay || !!sv.addresses?.home || !!sv.addresses?.office);
+    if (!has) { if (savedPay || addrBook.home || addrBook.office) pushSaved(savedPay, addrBook); return; }
+    const b: AddrBook = { home: sv!.addresses?.home ?? "", office: sv!.addresses?.office ?? "", pick: sv!.addresses?.pick ?? "" };
+    setSavedPayRaw(sv!.pay ?? ""); setAddrBook(b);
+    try { if (sv!.pay) localStorage.setItem("shop.savedPay", sv!.pay); else localStorage.removeItem("shop.savedPay"); localStorage.setItem("shop.addrBook", JSON.stringify(b)); } catch { /* not kept */ }
+    if (sv!.pay && !info.membersOnly && (sv!.pay === "counter" || (info.payments.online && info.payments.methods.includes(sv!.pay)))) setPayMethod(sv!.pay);
+  };
   const addrLabel = (k: "home" | "office") => (k === "home" ? tx("Home") : tx("Office"));
   const savedAddr = addrBook.pick && addrBook[addrBook.pick] ? `${addrLabel(addrBook.pick)} — ${addrBook[addrBook.pick]}` : "";
   const [addrEdit, setAddrEdit] = useState<"" | "home" | "office">("");
@@ -658,6 +678,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
     if (r?.ok) {
       const j = (await r.json()) as { member: MemberView; creditCents?: number; creditBlocked?: boolean; coupons?: CouponView[]; stamps?: StampView | null; pointsExpireAt?: string | null };
       setMember({ ...j.member, creditCents: j.creditCents ?? 0, creditBlocked: j.creditBlocked === true });
+      takeSaved(j.member.saved);
       setCoupons(j.coupons ?? []);
       setStamps(j.stamps ?? null);
       setPointsExpireAt(j.pointsExpireAt ?? null);
@@ -697,6 +718,9 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
     if (t) await fetch("/api/shop/auth/logout", { method: "POST", headers: { authorization: `Bearer ${t}` } }).catch(() => undefined);
     localStorage.removeItem(LS_MEMBER);
     sessionStorage.removeItem(LS_ENTERED);
+    // What was saved belongs to the account: a guest on this phone afterwards has nothing saved (specification 9.5).
+    try { localStorage.removeItem("shop.savedPay"); localStorage.removeItem("shop.addrBook"); } catch { /* nothing kept */ }
+    setSavedPayRaw(""); setAddrBook({ home: "", office: "", pick: "" });
     setMember(null);
     setCoupons([]);
     setStamps(null);
@@ -890,7 +914,8 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
         headers: { "content-type": "application/json", ...(member ? { authorization: `Bearer ${localStorage.getItem(LS_MEMBER) ?? ""}` } : {}) },
         body: JSON.stringify({ channelId, outletId: info.outletId, items, customerName: name, customerPhone: phone, spot: tableMode ? spot : "", expectedTotalCents: agreed ?? total, ...(!member && keen && keenEmail.trim() ? { keen: { email: keenEmail.trim() } } : {}), ...(pickupAt ? { pickupAt } : {}), ...(payMethod === "credit" && member ? { payWithCredit: true, idempotencyKey: purchaseKey(JSON.stringify({ channelId, items, spot, m: member.id })) } : {}), ...(pointsAsk ? { usePoints: reqPts ?? "max" } : {}), ...(chosen && chosenOk ? { couponId: chosen.id } : {}), ...(promo ? { promoCode: promo.code } : {}) }),
       });
-      const j = (await res.json().catch(() => ({}))) as { orderId?: string; error?: string; totalCents?: number };
+      const j = (await res.json().catch(() => ({}))) as { orderId?: string; orderKey?: string; error?: string; totalCents?: number };
+      if (j.orderId) rememberOrderKey(j.orderId, j.orderKey);
       if (res.ok && j.orderId) {
         localStorage.setItem(LS_LAST, j.orderId);
         rememberGuestOrder(j.orderId);
@@ -903,7 +928,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
         } else if (payMethod === "card" || payMethod === "paynow") {
           // The order exists; now send the customer to the card / PayNow page. If that is unavailable they land on the
           // order's page, which offers to pay again or to pay at the counter.
-          const pr = await fetch(`/api/shop/orders/${j.orderId}/pay`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ method: payMethod }) })
+          const pr = await fetch(`/api/shop/orders/${j.orderId}/pay`, { method: "POST", headers: orderHeaders(j.orderId, { "content-type": "application/json" }), body: JSON.stringify({ method: payMethod }) })
             .then((r) => r.json() as Promise<{ url?: string }>)
             .catch(() => ({}) as { url?: string });
           if (pr.url) {
@@ -993,7 +1018,8 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
     setNote(null);
     try {
       const res = await fetch("/api/shop/orders", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ channelId, outletId: info.outletId, items, customerName: tab.view?.me?.name ?? "", customerPhone: "", spot, expectedTotalCents: agreed ?? total, tab: { participantId: tab.session.participantId, token: tab.session.token } }) });
-      const j = (await res.json().catch(() => ({}))) as { orderId?: string; error?: string; totalCents?: number };
+      const j = (await res.json().catch(() => ({}))) as { orderId?: string; orderKey?: string; error?: string; totalCents?: number };
+      if (j.orderId) rememberOrderKey(j.orderId, j.orderKey);
       if (res.ok && j.orderId) {
         saveBag(bagKey, [], spot);
         setBag([]);
@@ -1413,6 +1439,8 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
 
   /* ================= Account ================= */
   const payName = (m: string) => (m === "card" ? tx("Card") : m === "paynow" ? "PayNow" : tx("Cash on pickup"));
+  /** The member's saved way to pay, when this shop takes it: shown on the summary and pre-selected at payment (specification 9.5). */
+  const savedHere = !!member && (savedPay === "counter" || ((savedPay === "card" || savedPay === "paynow") && info.payments.online && info.payments.methods.includes(savedPay)));
   const acctRow = (ic: keyof typeof ICONS, title: string, desc: string, onClick: () => void) => (
     <button className="acct-row" onClick={onClick}><span className="aic"><Icon name={ic} size={21} /></span><span className="at">{tx(title)}{desc && <span className="ad">{tx(desc)}</span>}</span><span className="chev"><Icon name="chevR" size={16} /></span></button>
   );
@@ -1785,8 +1813,10 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
           {info.membersOnly && member ? (
             <div className="sum-link-row" style={{ cursor: "default" }}><span className="sl-ic"><Icon name="stack" size={21} /></span><span className="sl-t">{tx("Paying with member credit")}<span className="sl-d">{credit >= shownTotal ? tx("{a} now → {b} after this order", { a: formatMoney(credit), b: formatMoney(credit - shownTotal) }) : tx("Not enough credit: {amt} available.", { amt: formatMoney(credit) })}</span></span></div>
           ) : (
-          <button className="sum-link-row" onClick={() => setScreen("payment")}><span className="sl-ic"><Icon name="card" size={21} /></span><span className="sl-t">{t("payMethodW", "Payment method")}<span className="sl-d">{tx("None saved")}</span></span><span className="sl-v">{tx("Choose at payment")}</span><span className="chev"><Icon name="chevR" size={16} /></span></button>
+          <button className="sum-link-row" onClick={() => setScreen("payment")}><span className="sl-ic"><Icon name="card" size={21} /></span><span className="sl-t">{t("payMethodW", "Payment method")}<span className="sl-d">{savedHere ? tx("Saved in your account") : tx("None saved")}</span></span><span className="sl-v">{savedHere ? payName(savedPay) : tx("Choose at payment")}</span><span className="chev"><Icon name="chevR" size={16} /></span></button>
           )}
+          {/* Specification 9.5: a member's saved address is labelled as an account detail; the line under it says where this order is actually going. A guest has nothing saved. */}
+          {member && savedAddr && <div className="sum-link-row" style={{ cursor: "default" }}><span className="sl-ic"><Icon name="pin" size={21} /></span><span className="sl-t">{savedAddr}<span className="sl-d">{tx("Saved in your account")}</span></span></div>}
           <div className="sum-link-row" style={{ cursor: "default" }}><span className="sl-ic"><Icon name="pin" size={21} /></span><span className="sl-t">{dine ? tx("Dine in at {outlet} · {spot}", { outlet: info.outletName, spot: spotLabel(spot) || tx("no table yet") }) : `${channel?.name} · Pickup counter`}<span className="sl-d">{info.outletName}</span></span></div>
         </div>
         {detailsCard}
@@ -2276,7 +2306,7 @@ function Status({ orderId, info }: { orderId: string; info: Info }) {
 
   const load = async () => {
     try {
-      const res = await fetch(`/api/shop/orders/${orderId}`);
+      const res = await fetch(`/api/shop/orders/${orderId}`, { headers: orderHeaders(orderId) });
       if (res.status === 404) return setProblem(tx("We can't find that order."));
       if (!res.ok) return setProblem(tx("Couldn't refresh. Retrying…"));
       const next = (await res.json()) as OrderView;
@@ -2294,7 +2324,7 @@ function Status({ orderId, info }: { orderId: string; info: Info }) {
   };
   async function moveTable(spot: string) {
     setTableErr("");
-    const r = await fetch(`/api/shop/orders/${orderId}/table`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ spot }) });
+    const r = await fetch(`/api/shop/orders/${orderId}/table`, { method: "POST", headers: orderHeaders(orderId, { "content-type": "application/json" }), body: JSON.stringify({ spot }) });
     if (r.ok) { setTableOpen(false); await load(); } else setTableErr(tx("Could not change the table. Please ask at the counter."));
   }
   async function refreshNow() {
@@ -2338,7 +2368,7 @@ function Status({ orderId, info }: { orderId: string; info: Info }) {
 
   async function cancel() {
     setWorking(true);
-    const r = await fetch(`/api/shop/orders/${orderId}/cancel`, { method: "POST" }).catch(() => null);
+    const r = await fetch(`/api/shop/orders/${orderId}/cancel`, { method: "POST", headers: orderHeaders(orderId) }).catch(() => null);
     setConfirmCancel(false);
     setWorking(false);
     if (r?.ok) await load();
@@ -2346,7 +2376,7 @@ function Status({ orderId, info }: { orderId: string; info: Info }) {
   }
   async function pay(method: "card" | "paynow") {
     setWorking(true);
-    const j = await fetch(`/api/shop/orders/${orderId}/pay`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ method }) })
+    const j = await fetch(`/api/shop/orders/${orderId}/pay`, { method: "POST", headers: orderHeaders(orderId, { "content-type": "application/json" }), body: JSON.stringify({ method }) })
       .then((r) => r.json() as Promise<{ url?: string }>)
       .catch(() => ({}) as { url?: string });
     setWorking(false);

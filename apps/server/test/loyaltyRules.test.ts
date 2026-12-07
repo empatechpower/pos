@@ -168,6 +168,43 @@ describe("stamp cards tied to items, with an expiry", () => {
   });
 });
 
+describe("a refunded bill takes back what it gave (contract addendum 6.5)", () => {
+  const voidIt = (orderId: string) => call(`/api/orders/${orderId}/void`, { body: { reason: "Customer returned it" }, bearer: owner, device: till.token });
+  it("the points it earned and the stamps it gave go; a reward voucher those stamps won goes too if unused", async () => {
+    await setRules({ pointsMinSpendCents: 0, pointsValidDays: 0, stampCard: { enabled: true, target: 3, validDays: 0 } });
+    const u = await signIn("uma@example.com");
+    const a = await place([{ productId: "kaya-toast", qty: 2 }], u.token);
+    await pay(a.json.orderId, a.json.totalCents);
+    const b = await place([{ productId: "kaya-toast", qty: 2 }], u.token); // 2 + 2 = 4: one full card, one stamp over
+    await pay(b.json.orderId, b.json.totalCents);
+    let m = await me(u.token);
+    expect(m.stamps).toMatchObject({ count: 1, completed: 1 });
+    expect(m.coupons.filter((c: any) => c.title === "Free toast")).toHaveLength(1);
+    const before = m.member.pointsBalance;
+    expect(before).toBeGreaterThan(0);
+
+    expect((await voidIt(b.json.orderId)).status).toBe(200);
+    m = await me(u.token);
+    expect(m.stamps).toMatchObject({ count: 2, completed: 0 }); // back to where the first bill left it
+    expect(m.coupons.filter((c: any) => c.title === "Free toast")).toHaveLength(0);
+    expect(m.member.pointsBalance).toBe(before - Math.floor(b.json.totalCents / 100));
+
+    // Once only: nothing more comes off when the same bill is looked at again.
+    await app.inject({ method: "GET", url: "/api/health" });
+    expect((await voidIt(b.json.orderId)).status).toBe(409);
+    expect((await me(u.token)).stamps).toMatchObject({ count: 2, completed: 0 });
+  });
+  it("a reward already used stays used: the card just empties", async () => {
+    const u = await signIn("vik@example.com");
+    const a = await place([{ productId: "kaya-toast", qty: 3 }], u.token); // fills the card
+    await pay(a.json.orderId, a.json.totalCents);
+    expect((await me(u.token)).stamps).toMatchObject({ count: 0, completed: 1 });
+    await db.query("UPDATE member_coupons SET used_order_id='some-other-order' WHERE member_id=$1 AND source_key LIKE 'stamp:%'", [u.member.id]);
+    expect((await voidIt(a.json.orderId)).status).toBe(200);
+    expect((await me(u.token)).stamps).toMatchObject({ count: 0, completed: 1 });
+  });
+});
+
 describe("a voucher good for named items only", () => {
   it("is worth what those items cost on the bill, and nothing when none is on it", () => {
     const v = { amountCents: 500, productIds: ["latte"], categories: ["Cake"] };

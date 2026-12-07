@@ -10,9 +10,12 @@ import type { WatchTarget } from "./paynowMatcher.js";
  * timed look does (same sender check, same DKIM/SPF/DMARC check, same matching). So a forged nudge can cause one extra look and nothing
  * else, and a nudge that never arrives costs nothing either: the timed looks carry on underneath as before.
  *
- * It needs, on the server: GMAIL_PUSH_TOPIC (the Pub/Sub topic's full name) and GMAIL_PUSH_TOKEN (a long random word that is part of the
- * address Google posts to). Without both it is off. Only mailboxes signed in to through Google's own sign-in (kind "gmail", and the
- * server's own Gmail) can be watched this way; a mailbox read with an app password (IMAP) keeps its timed looks.
+ * A mailbox read with a password (IMAP) needs none of that: the mail server itself says when mail arrives, over a connection kept
+ * open to it (imapMailbox.ts `listen`, started by `startMailboxListen` below). That is on by itself, with nothing to set up.
+ *
+ * The Google way needs, on the server: GMAIL_PUSH_TOPIC (the Pub/Sub topic's full name) and GMAIL_PUSH_TOKEN (a long random word that is part of the
+ * address Google posts to). Without both it is off. It is for mailboxes signed in to through Google's own sign-in (kind "gmail", and the
+ * server's own Gmail), which have no connection of their own to wait on.
  */
 const listeners = new Set<(address: string) => void>();
 
@@ -89,4 +92,27 @@ export function startGmailWatch(o: { topic: string; targets: () => Promise<Watch
   const timer = setInterval(() => { void ask().catch(() => undefined); }, o.everyMs ?? 24 * 3_600_000);
   timer.unref?.();
   return () => { stopped = true; clearInterval(timer); };
+}
+
+/**
+ * Keep a listening connection to every mailbox that can listen (see the top of this file), and ask for a look when one speaks.
+ * Which mailboxes are in use is looked at again every few minutes: one that was added starts being listened to, one that was removed
+ * or edited stops.
+ */
+export function startMailboxListen(o: { targets: () => Promise<WatchTarget[]>; onMail: () => void; everyMs?: number }): () => void {
+  const open = new Map<object, () => void>();
+  let stopped = false;
+  const sync = async () => {
+    const now = new Set<object>();
+    for (const t of await o.targets()) {
+      if (!t.mailbox.listen) continue;
+      now.add(t.mailbox);
+      if (!stopped && !open.has(t.mailbox)) open.set(t.mailbox, t.mailbox.listen(o.onMail));
+    }
+    for (const [mailbox, stop] of open) if (!now.has(mailbox)) { stop(); open.delete(mailbox); }
+  };
+  void sync().catch(() => undefined);
+  const timer = setInterval(() => { void sync().catch(() => undefined); }, o.everyMs ?? 5 * 60_000);
+  timer.unref?.();
+  return () => { stopped = true; clearInterval(timer); for (const stop of open.values()) stop(); open.clear(); };
 }

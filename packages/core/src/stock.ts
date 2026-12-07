@@ -55,12 +55,13 @@ export function unitUse(p: Pick<Product, "stock"> | undefined): StockUse[] {
 const merge = (uses: StockUse[]): StockUse[] => {
   const m = new Map<string, number>();
   for (const u of uses) m.set(u.itemId, (m.get(u.itemId) ?? 0) + u.qty);
-  return [...m].filter(([, q]) => q !== 0).map(([itemId, qty]) => ({ itemId, qty }));
+  // Leaving an ingredient out can cancel a use, never turn it into stock coming back.
+  return [...m].filter(([, q]) => q > 0).map(([itemId, qty]) => ({ itemId, qty }));
 };
 
 /**
  * The single consumption plan for one order line: the product's own use, plus the use of every product it links to (combo parts, linked and
- * build-your-own options), all multiplied by the line's quantity. Totals are merged per stock item, so each element deducts exactly once.
+ * build-your-own options), plus what each chosen option uses itself (a variant's or a mapped modifier's), all multiplied by the line's quantity. Totals are merged per stock item, so each element deducts exactly once.
  */
 export function consumptionPlan(catalog: Pick<Catalog, "products">, line: { productId: string; qty: number; options?: readonly ChosenOption[]; build?: Pick<StoredBuild, "selections"> }): StockUse[] {
   if (!(line.qty > 0)) return [];
@@ -71,7 +72,11 @@ export function consumptionPlan(catalog: Pick<Catalog, "products">, line: { prod
     for (const u of unitUse(p)) uses.push({ itemId: u.itemId, qty: u.qty * times });
   };
   add(line.productId, line.qty);
-  for (const o of line.options ?? []) if (o.productId) add(o.productId, line.qty * Math.max(1, o.qty));
+  for (const o of line.options ?? []) {
+    if (o.productId) add(o.productId, line.qty * Math.max(1, o.qty));
+    // What the choice itself uses, as it was set at the sale: a larger size's extra ingredients, an add-on's, or (negative) what a "No" leaves out.
+    for (const u of o.uses ?? []) uses.push({ itemId: u.itemId, qty: u.qty * line.qty * Math.max(1, o.qty) });
+  }
   for (const s of line.build?.selections ?? []) if (s.productId) add(s.productId, line.qty * Math.max(1, s.qty));
   return merge(uses);
 }

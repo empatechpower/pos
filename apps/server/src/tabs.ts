@@ -601,6 +601,9 @@ export class TabService {
       for (const p of done) { const to = p.host_keep ? host : p.payer_id; byPayer.set(to, (byPayer.get(to) ?? 0) + p.amount_cents); }
       const qualifying = [...byPayer].filter(([, c]) => c > 0 && c >= card.minPaidCents).map(([id]) => id);
       const winners = qualifying.length ? qualifying : [...byPayer.values()].reduce((n, v) => n + v, 0) >= card.minPaidCents ? [host] : [];
+      // Remembered, so a refund after settlement can take the stamp back (6.5).
+      const remember = (pid: string, memberId: string, units: number, minPaidCents: number, on: typeof done) =>
+        this.d.db.query("INSERT INTO tab_stamp_credits (tab_id, participant_id, member_id, units, min_paid_cents, payment_ids) VALUES ($1,$2,$3,$4,$5,$6::jsonb)", [s.tab.id, pid, memberId, units, minPaidCents, JSON.stringify(on.map((p) => p.id))]);
       if (stampCardByItem(card)) {
         // A card tied to items: one stamp for each of those items on the tab. They cannot be shared out between several payers,
         // so a tab one person paid stamps that person's card, and a tab several people paid stamps the Host's.
@@ -608,11 +611,12 @@ export class TabService {
         const pid = winners.length === 1 ? winners[0]! : winners.length ? host : undefined;
         const who = s.people.find((x) => x.id === pid);
         const dest = who?.member_id ?? who?.claimed_by;
-        if (dest && units > 0) await this.d.members.stampOnce(dest, `tab:${s.tab.id}:${pid}`, card, units);
+        if (dest && units > 0 && (await this.d.members.stampOnce(dest, `tab:${s.tab.id}:${pid}`, card, units))) await remember(pid!, dest, units, 0, done);
       } else for (const pid of winners) {
         const who = s.people.find((x) => x.id === pid);
         const dest = who?.member_id ?? who?.claimed_by;
-        if (dest) await this.d.members.stampOnce(dest, `tab:${s.tab.id}:${pid}`, card);
+        // The payer's own stamp was earned on that payer's payments; the Host's stamp for the whole tab, on all of them.
+        if (dest && (await this.d.members.stampOnce(dest, `tab:${s.tab.id}:${pid}`, card))) await remember(pid, dest, 1, card.minPaidCents, qualifying.length ? done.filter((p) => (p.host_keep ? host : p.payer_id) === pid) : done);
       }
     }
   }
@@ -987,6 +991,18 @@ export class TabService {
       else await this.d.db.query("UPDATE tab_entitlements SET points = GREATEST(0, points - $3) WHERE tab_id=$1 AND participant_id=$2", [tabId, c.beneficiary_id, delta]);
       await this.d.db.query("UPDATE tab_reward_credits SET reversed = reversed + $2 WHERE id=$1", [c.id, delta]);
       total += delta;
+    }
+    // Stamps cannot be given back in part: a stamp is taken back once the payments it was earned on, less what was refunded, no longer
+    // reach what the card asks for (for a card tied to items: once they are refunded in full). One reversal per stamp credit.
+    if (this.d.members) {
+      for (const c of (await this.d.db.query("SELECT id, member_id, units, min_paid_cents, payment_ids FROM tab_stamp_credits WHERE tab_id=$1 AND reversed_at IS NULL", [tabId])).rows) {
+        const ids = (c.payment_ids as string[]) ?? [];
+        if (!ids.includes(paymentId)) continue;
+        const net = Number((await this.d.db.query("SELECT COALESCE(sum(amount_cents - refunded_cents),0)::int AS net FROM tab_payments WHERE id = ANY($1::uuid[])", [ids])).rows[0].net);
+        if (net > 0 && net >= Number(c.min_paid_cents)) continue;
+        const mine = (await this.d.db.query("UPDATE tab_stamp_credits SET reversed_at=now() WHERE id=$1 AND reversed_at IS NULL RETURNING id", [c.id])).rowCount;
+        if (mine) await this.d.members.takeBackStamps(c.member_id as string, Number(c.units), this.d.config.rewards.stampCard.target);
+      }
     }
     return total;
   }

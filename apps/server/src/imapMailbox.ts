@@ -20,6 +20,21 @@ export const realImap: ImapFactory = (c) =>
 
 const strip = (h: string) => h.replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
 
+/**
+ * What waiting for new mail needs from an IMAP connection (the real one is ImapFlow, which sits in IMAP's own "IDLE" while nothing else
+ * is asked of it and says `exists` when the inbox grows).
+ */
+export interface ImapListener {
+  connect(): Promise<void>;
+  mailboxOpen(path: string): Promise<unknown>;
+  on(event: "exists" | "close" | "error", fn: (...a: unknown[]) => void): unknown;
+  logout(): Promise<void>;
+}
+export type ImapListenFactory = (c: ImapCred) => ImapListener;
+/** A connection kept open to be told of new mail: the wait is renewed every four minutes, so a server or router that drops quiet connections does not. */
+export const realImapListen: ImapListenFactory = (c) =>
+  new ImapFlow({ host: c.host, port: c.port, secure: c.port === 993, auth: { user: c.user, pass: c.pass }, logger: false, maxIdleTime: 4 * 60_000, socketTimeout: 6 * 60_000, greetingTimeout: 15_000, connectionTimeout: 15_000 }) as unknown as ImapListener;
+
 /** One raw email turned into what the matcher reads. Authentication-Results is the receiving server's own verdict on DKIM, SPF and DMARC. */
 export async function rawToAlert(source: Buffer, id: string): Promise<RawAlert> {
   const m = await simpleParser(source);
@@ -30,7 +45,54 @@ export async function rawToAlert(source: Buffer, id: string): Promise<RawAlert> 
 
 /** Reads a merchant's alert mailbox over IMAP (any provider; with Gmail, an app password). Only mail from the bank's sender is fetched, newest few. */
 export class ImapMailbox implements AlertMailbox {
-  constructor(private cred: ImapCred, private factory: ImapFactory = realImap) {}
+  /**
+   * `listenFactory`: how the connection that waits for new mail is made. Left out, it is the real one when the reading connection is the
+   * real one, and none otherwise (a test's stand-in mailbox never reaches out to a real mail server).
+   */
+  constructor(private cred: ImapCred, private factory: ImapFactory = realImap, private listenFactory: ImapListenFactory | null = factory === realImap ? realImapListen : null) {
+    if (this.listenFactory) this.listen = (onMail, o = {}) => this.wait(onMail, o.retryMs ?? 5_000);
+  }
+
+  /**
+   * Be told the moment mail lands in the inbox (PayNow spec section 6, Phase 2, for a mailbox read with a password): one connection is
+   * kept open and the mail server speaks when the inbox grows. It only ever says "look now"; the reading and every check are the timed
+   * look's own. A connection that drops is made again (after 5 seconds, then longer, up to a minute), and a look is asked for then too,
+   * for anything that arrived in between. Nothing here reports a fault: the timed looks carry on and report a mailbox that cannot be read.
+   */
+  listen?: (onMail: () => void, o?: { retryMs?: number }) => () => void;
+
+  private wait(onMail: () => void, retryMs: number): () => void {
+    let stopped = false;
+    let client: ImapListener | null = null;
+    let timer: NodeJS.Timeout | undefined;
+    let pause = retryMs;
+    const again = () => {
+      if (stopped || timer) return;
+      timer = setTimeout(() => { timer = undefined; void open(true); }, pause);
+      timer.unref?.();
+      pause = Math.min(pause * 2, Math.max(retryMs, 60_000));
+    };
+    const open = async (afterGap: boolean) => {
+      if (stopped) return;
+      const c = this.listenFactory!(this.cred);
+      client = c;
+      c.on("exists", () => { if (!stopped && client === c) onMail(); });
+      c.on("error", () => undefined);
+      c.on("close", () => { if (client === c) { client = null; again(); } });
+      try {
+        await c.connect();
+        await c.mailboxOpen("INBOX");
+        pause = retryMs;
+        if (stopped) { await c.logout().catch(() => undefined); return; }
+        if (afterGap) onMail();
+      } catch {
+        if (client === c) { client = null; again(); }
+        await c.logout().catch(() => undefined);
+      }
+    };
+    void open(false);
+    return () => { stopped = true; if (timer) clearTimeout(timer); const c = client; client = null; void c?.logout().catch(() => undefined); };
+  }
 
   async fetch(o: { sender: string; afterMs: number }): Promise<RawAlert[]> {
     const client = this.factory(this.cred);

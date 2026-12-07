@@ -401,3 +401,61 @@ describe("nothing waits in silence, and every order has one timeline (TengSern, 
     expect(texts).toEqual(expect.arrayContaining(["Receipt printed by the till through the hub (no internet) [Counter printer]", "Kitchen ticket sent to the printer [Counter printer]", "Kitchen ticket cleared without printing again [Max]"]));
   });
 });
+
+describe("the hub finds printers on the shop's network (Q&A C-1)", () => {
+  const tlv = (tag: number, body: Buffer) => Buffer.concat([Buffer.from([tag, body.length]), body]);
+  /** A pretend printer's SNMP: answers each asked object from `answers`; silent for anything else. */
+  async function snmpPrinter(answers: Record<string, { oid: number[]; tag: number; value: Buffer }>) {
+    const { createSocket } = await import("node:dgram");
+    const s = createSocket("udp4");
+    s.on("message", (m, from) => {
+      const at = m.lastIndexOf(Buffer.from([0x05, 0x00]));
+      let o = at - 1; while (o > 0 && !(m[o] === 0x06 && o + 2 + m[o + 1]! === at)) o--;
+      const a = answers[hubMod.parseOid(m.subarray(o + 2, at)).join(".")];
+      if (!a) return;
+      const one = Buffer.from([0x02, 1, 0]);
+      const pdu = tlv(0xa2, Buffer.concat([Buffer.from([0x02, 1, 1]), one, one, tlv(0x30, tlv(0x30, Buffer.concat([tlv(0x06, hubMod.oidBytes(a.oid)), tlv(a.tag, a.value)])))]));
+      s.send(tlv(0x30, Buffer.concat([one, tlv(0x04, Buffer.from("public")), pdu])), from.port, from.address);
+    });
+    await new Promise<void>((r) => s.bind(0, "127.0.0.1", r));
+    return { port: s.address().port, close: () => s.close() };
+  }
+
+  it("asks in standard SNMP, and reads the hardware address and the name from the answers", async () => {
+    expect([...hubMod.snmpRequest(0xa1, [1, 3, 6, 1, 2, 1, 2, 2, 1, 6], 1)]).toEqual([0x30, 0x27, 0x02, 0x01, 0x00, 0x04, 0x06, ...Buffer.from("public"), 0xa1, 0x1a, 0x02, 0x01, 0x01, 0x02, 0x01, 0x00, 0x02, 0x01, 0x00, 0x30, 0x0f, 0x30, 0x0d, 0x06, 0x09, 0x2b, 6, 1, 2, 1, 2, 2, 1, 6, 0x05, 0x00]);
+    expect([...hubMod.oidBytes([1, 3, 200])]).toEqual([0x2b, 0x81, 0x48]);
+    const root = "1.3.6.1.2.1.2.2.1.6";
+    const snmp = await snmpPrinter({
+      [root]: { oid: [1, 3, 6, 1, 2, 1, 2, 2, 1, 6, 1], tag: 0x04, value: Buffer.alloc(0) }, // a port with no address
+      [`${root}.1`]: { oid: [1, 3, 6, 1, 2, 1, 2, 2, 1, 6, 2], tag: 0x04, value: Buffer.from([0x00, 0x11, 0x22, 0xaa, 0xbb, 0xcc]) },
+      "1.3.6.1.2.1.25.3.2.1.3.1": { oid: [1, 3, 6, 1, 2, 1, 25, 3, 2, 1, 3, 1], tag: 0x04, value: Buffer.from("EPSON TM-T82X") },
+    });
+    const printer = await fakePrinter("silent");
+    try {
+      expect(await hubMod.snmpMac("127.0.0.1", { port: snmp.port, timeoutMs: 500 })).toBe("00:11:22:AA:BB:CC");
+      // "We" are 127.0.0.2; the pretend printer listens on 127.0.0.1 only.
+      expect(await hubMod.sweep("127.0.0.2", { port: printer.port, from: 1, to: 3, timeoutMs: 300 })).toEqual(["127.0.0.1"]);
+      expect(await hubMod.findPrinters({ myIp: "127.0.0.2", port: printer.port, snmpPort: snmp.port, sweepOpts: { from: 1, to: 3, timeoutMs: 300 } })).toEqual([{ kind: "network", host: "127.0.0.1", port: printer.port, mac: "00:11:22:AA:BB:CC", name: "EPSON TM-T82X" }]);
+    } finally { snmp.close(); }
+    // A printer that says nothing by SNMP is still found, by its address alone.
+    const quiet = await snmpPrinter({});
+    try { expect(await hubMod.findPrinters({ myIp: "127.0.0.2", port: printer.port, snmpPort: quiet.port, sweepOpts: { from: 1, to: 1, timeoutMs: 300 } })).toEqual([{ kind: "network", host: "127.0.0.1", port: printer.port }]); } finally { quiet.close(); }
+    expect(hubMod.snmpParse(Buffer.from([0x30, 0x7f, 1]))).toBeNull();
+  }, 20_000);
+
+  it("looks only when the shop asks, and the Printers screen then shows what it found", async () => {
+    let looks = 0;
+    const find = async () => { looks++; return [{ kind: "network", host: "192.168.1.50", port: 9100, mac: "00:11:22:AA:BB:CC", name: "EPSON TM-T82X" }]; };
+    await hubMod.runOnce({ baseUrl: base, token: hub.token, find, lookPauseMs: 0 });
+    expect(looks).toBe(0);
+    expect((await call("/api/printers/find", { body: {}, staff: mgr, device: till.token })).json.looking).toBe(true);
+    await hubMod.runOnce({ baseUrl: base, token: hub.token, find, lookPauseMs: 0 });
+    let seen: any = null;
+    for (let i = 0; i < 40; i++) { seen = (await call("/api/printers/found", { staff: mgr, device: till.token })).json; if (!seen.looking) break; await new Promise((r) => setTimeout(r, 50)); }
+    expect(looks).toBe(1);
+    expect(seen.found).toEqual([{ kind: "network", host: "192.168.1.50", port: 9100, mac: "00:11:22:AA:BB:CC", name: "EPSON TM-T82X", printerId: null }]);
+    await new Promise((r) => setTimeout(r, 50));
+    await hubMod.runOnce({ baseUrl: base, token: hub.token, find, lookPauseMs: 0 });
+    expect(looks).toBe(1); // answered: not asked again
+  });
+});

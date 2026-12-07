@@ -17,6 +17,25 @@ export interface Member {
   phone: string | null;
   pointsBalance: number;
   prefs: { orderUpdates: boolean; promos: boolean };
+  /** Saved for next time (specification 9.5): the kind of payment, never a card, and the member's addresses. */
+  saved: MemberSaved;
+}
+export interface MemberSaved { pay?: "card" | "paynow" | "counter"; addresses?: { home?: string; office?: string; pick?: "home" | "office" } }
+
+/** What a member may save, cleaned: anything else is dropped. Null when it is not an object at all. */
+export function cleanSaved(v: unknown): MemberSaved | null {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const o = v as { pay?: unknown; addresses?: { home?: unknown; office?: unknown; pick?: unknown } };
+  const out: MemberSaved = {};
+  if (o.pay === "card" || o.pay === "paynow" || o.pay === "counter") out.pay = o.pay;
+  const a = o.addresses && typeof o.addresses === "object" ? o.addresses : null;
+  if (a) {
+    const line = (x: unknown) => (typeof x === "string" ? x.trim().slice(0, 200) : "");
+    const home = line(a.home), office = line(a.office);
+    const pick = a.pick === "home" && home ? "home" : a.pick === "office" && office ? "office" : undefined;
+    if (home || office) out.addresses = { ...(home ? { home } : {}), ...(office ? { office } : {}), ...(pick ? { pick } : {}) };
+  }
+  return out;
 }
 
 export interface Coupon {
@@ -40,7 +59,7 @@ export type PointsKind = "welcome" | "earn" | "redeem" | "refund" | "adjust" | "
 type Live<T> = T | (() => T);
 const live = <T,>(v: Live<T>): T => (typeof v === "function" ? (v as () => T)() : v);
 
-const toMember = (r: Record<string, any>): Member => ({ id: r.id, email: r.email, name: r.name, phone: r.phone, pointsBalance: Number(r.points_balance), prefs: { orderUpdates: r.pref_order_updates !== false, promos: r.pref_promos === true } });
+const toMember = (r: Record<string, any>): Member => ({ id: r.id, email: r.email, name: r.name, phone: r.phone, pointsBalance: Number(r.points_balance), prefs: { orderUpdates: r.pref_order_updates !== false, promos: r.pref_promos === true }, saved: cleanSaved(r.saved) ?? {} });
 
 export const normaliseEmail = (s: unknown): string | null => {
   if (typeof s !== "string") return null;
@@ -303,6 +322,11 @@ export class MemberStore {
     return r.rows[0] ? toMember(r.rows[0]) : null;
   }
 
+  /** Replace what the member saved for next time. */
+  async saveSaved(id: string, saved: MemberSaved): Promise<void> {
+    await this.db.query("UPDATE members SET saved=$3::jsonb WHERE id=$1 AND merchant_id=$2", [id, this.merchantId, JSON.stringify(saved)]);
+  }
+
   async updateProfile(id: string, p: { name?: string; phone?: string; orderUpdates?: boolean; promos?: boolean }): Promise<void> {
     await this.db.query("UPDATE members SET name=COALESCE($3,name), phone=COALESCE($4,phone), pref_order_updates=COALESCE($5,pref_order_updates), pref_promos=COALESCE($6,pref_promos) WHERE id=$1 AND merchant_id=$2", [id, this.merchantId, p.name?.trim().slice(0, 40) || null, p.phone?.trim().slice(0, 20) || null, typeof p.orderUpdates === "boolean" ? p.orderUpdates : null, typeof p.promos === "boolean" ? p.promos : null]);
   }
@@ -476,6 +500,7 @@ export class MemberStore {
     if (!card.enabled || card.target < 1) return null;
     const claim = await this.db.query("UPDATE member_orders SET stamped=true WHERE order_id=$1 AND merchant_id=$2 AND NOT stamped RETURNING member_id", [orderId, this.merchantId]);
     if (!claim.rows[0] || !(units >= 1)) return null;
+    await this.db.query("UPDATE member_orders SET stamp_units=$3 WHERE order_id=$1 AND merchant_id=$2", [orderId, this.merchantId, Math.floor(units)]);
     return this.addStamps(claim.rows[0].member_id as string, Math.floor(units), orderId, card);
   }
 
@@ -545,12 +570,45 @@ export class MemberStore {
     return pts;
   }
 
-  /** A cancelled order gives back the points it spent, once. Points it earned (if paid) are taken back too. */
-  async reverseForOrder(orderId: string): Promise<void> {
-    const r = await this.db.query("UPDATE member_orders SET redeem_refunded=true WHERE order_id=$1 AND merchant_id=$2 AND NOT redeem_refunded RETURNING member_id, points_redeemed, earned_points", [orderId, this.merchantId]);
+  /**
+   * Take stamps back off a card (the order that gave them was refunded). Where those stamps had already filled the card, the reward
+   * voucher it gave is taken back too if it has not been used, and the card goes back to where it stood; a reward already used stays
+   * used and the card simply empties. Never below nothing.
+   */
+  /** Stamps given outside a single order (a table's tab), taken back when that is refunded. A reward already earned from them and not yet used goes too. */
+  async takeBackStamps(memberId: string, units: number, target: number): Promise<void> {
+    if (units > 0) await this.removeStamps(memberId, units, target);
+  }
+
+  private async removeStamps(memberId: string, units: number, target: number): Promise<void> {
+    const r = await this.db.query("SELECT count, cards_completed FROM member_stamps WHERE member_id=$1", [memberId]);
+    if (!r.rows[0]) return;
+    let count = Number(r.rows[0].count) - units;
+    let cards = Number(r.rows[0].cards_completed);
+    while (count < 0 && cards > 0 && target >= 1) {
+      const gone = await this.db.query(
+        "DELETE FROM member_coupons WHERE id = (SELECT id FROM member_coupons WHERE member_id=$1 AND merchant_id=$2 AND source_key LIKE 'stamp:%' AND used_order_id IS NULL ORDER BY created_at DESC LIMIT 1) RETURNING id",
+        [memberId, this.merchantId],
+      );
+      if (!gone.rowCount) break;
+      cards -= 1;
+      count += target;
+    }
+    await this.db.query("UPDATE member_stamps SET count=$2, cards_completed=$3 WHERE member_id=$1", [memberId, Math.max(0, count), cards]);
+  }
+
+  /**
+   * An order called off or refunded undoes what it did to the member's rewards, once: the points it spent come back and a coupon it
+   * used is free again; and if it had been paid, the points it earned are taken back (in full, even if already spent) and so are the
+   * stamps it put on the card (contract addendum 6.5).
+   */
+  async reverseForOrder(orderId: string, card?: Pick<StampCardConfig, "target">): Promise<void> {
+    const r = await this.db.query("UPDATE member_orders SET redeem_refunded=true WHERE order_id=$1 AND merchant_id=$2 AND NOT redeem_refunded RETURNING member_id, points_redeemed, earned_points, stamp_units", [orderId, this.merchantId]);
     const row = r.rows[0];
     if (!row) return;
     await this.db.query("UPDATE member_coupons SET used_order_id=NULL WHERE used_order_id=$1 AND merchant_id=$2", [orderId, this.merchantId]);
     if (Number(row.points_redeemed) > 0) await this.post(row.member_id, "refund", Number(row.points_redeemed), `refund:${orderId}`, { orderId });
+    if (Number(row.earned_points) > 0) await this.reverse(row.member_id, Number(row.earned_points), `unearn:${orderId}`, { orderId, note: "Order refunded" });
+    if (Number(row.stamp_units) > 0) await this.removeStamps(row.member_id, Number(row.stamp_units), card?.target ?? 0);
   }
 }

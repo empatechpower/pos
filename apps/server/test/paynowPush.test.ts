@@ -97,3 +97,82 @@ describe("PayNow alerts the moment they arrive (Gmail push)", () => {
     expect(JSON.parse(asked.find((a) => a.url.endsWith("/users/me/watch"))!.body!)).toEqual({ topicName: TOPIC, labelIds: ["INBOX"], labelFilterBehavior: "include" });
   });
 });
+
+import { EventEmitter } from "node:events";
+import { ImapMailbox, type ImapLike, type ImapListener } from "../src/imapMailbox.js";
+import { startMailboxListen } from "../src/paynowPush.js";
+
+describe("a mailbox read with a password says when mail arrives (IMAP)", () => {
+  /** A pretend mail server connection that can be made to speak, drop, or refuse. */
+  class FakeListener extends EventEmitter implements ImapListener {
+    static made: FakeListener[] = [];
+    static refuse = false;
+    opened: string[] = []; out = false;
+    constructor() { super(); FakeListener.made.push(this); }
+    async connect() { if (FakeListener.refuse) throw new Error("ECONNREFUSED"); }
+    async mailboxOpen(path: string) { this.opened.push(path); return {}; }
+    async logout() { this.out = true; }
+  }
+  const cred = { host: "imap.example.com", port: 993, user: "alerts@example.com", pass: "x" };
+  const noRead = (() => { throw new Error("not read in this test"); }) as unknown as () => ImapLike;
+  const until = async (f: () => boolean, ms = 2000) => { const end = Date.now() + ms; while (Date.now() < end) { if (f()) return true; await new Promise((r) => setTimeout(r, 10)); } return false; };
+
+  it("waits on the inbox, asks for a look each time it grows, and stops when told to", async () => {
+    FakeListener.made = []; FakeListener.refuse = false;
+    let looks = 0;
+    const stop = new ImapMailbox(cred, noRead, () => new FakeListener()).listen!(() => { looks++; });
+    expect(await until(() => FakeListener.made[0]?.opened[0] === "INBOX")).toBe(true);
+    expect(looks).toBe(0);
+    FakeListener.made[0]!.emit("exists", { path: "INBOX", count: 5, prevCount: 4 });
+    FakeListener.made[0]!.emit("exists", { path: "INBOX", count: 6, prevCount: 5 });
+    expect(looks).toBe(2);
+    stop();
+    FakeListener.made[0]!.emit("exists", {});
+    expect(looks).toBe(2);
+    expect(await until(() => FakeListener.made[0]!.out)).toBe(true);
+  });
+
+  it("a dropped connection is made again, and a look is asked for then, for what arrived in between", async () => {
+    FakeListener.made = []; FakeListener.refuse = false;
+    let looks = 0;
+    const stop = new ImapMailbox(cred, noRead, () => new FakeListener()).listen!(() => { looks++; }, { retryMs: 20 });
+    expect(await until(() => FakeListener.made.length === 1 && FakeListener.made[0]!.opened.length === 1)).toBe(true);
+    FakeListener.refuse = true; // the mail server is away for a while
+    FakeListener.made[0]!.emit("close");
+    expect(await until(() => FakeListener.made.length >= 3)).toBe(true); // it keeps trying
+    expect(looks).toBe(0);
+    FakeListener.refuse = false;
+    expect(await until(() => looks === 1)).toBe(true);
+    const live = FakeListener.made.at(-1)!;
+    live.emit("exists", {});
+    expect(looks).toBe(2);
+    FakeListener.made[0]!.emit("exists", {}); // the old connection no longer counts
+    expect(looks).toBe(2);
+    stop();
+    const n = FakeListener.made.length;
+    live.emit("close");
+    await new Promise((r) => setTimeout(r, 80));
+    expect(FakeListener.made.length).toBe(n); // stopped: not made again
+  });
+
+  it("a test's stand-in mailbox never reaches out to a real mail server", () => {
+    expect(new ImapMailbox(cred, noRead).listen).toBeUndefined();
+    expect(typeof new ImapMailbox(cred).listen).toBe("function");
+  });
+
+  it("listens to the mailboxes in use, and stops listening to one that is no longer used", async () => {
+    const log: string[] = [];
+    const box = (name: string): AlertMailbox => ({ fetch: async () => [], listen: (onMail) => { log.push(`${name} on`); void onMail; return () => log.push(`${name} off`); } });
+    const a = box("a"), b = box("b"), plain: AlertMailbox = { fetch: async () => [] };
+    let inUse = [a, plain];
+    let looks = 0;
+    const stop = startMailboxListen({ targets: async () => inUse.map((mailbox, i) => ({ key: String(i), mailbox, configs: [] })), onMail: () => { looks++; }, everyMs: 20 });
+    expect(await until(() => log.includes("a on"))).toBe(true);
+    inUse = [b];
+    expect(await until(() => log.includes("a off") && log.includes("b on"))).toBe(true);
+    expect(log.filter((x) => x === "a on")).toHaveLength(1); // not opened twice while it stayed in use
+    stop();
+    expect(log.at(-1)).toBe("b off");
+    expect(looks).toBe(0);
+  });
+});

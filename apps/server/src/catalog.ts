@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { subcategoryKey, validateCatalog, withComboAvailability, type BuilderSpec, type Catalog, type Channel, type ChannelKind, type OptionGroup, type PricebookAssignment, type PriceChange, type PriceOverride, type PriceZone, type Product, type ProductStock, type Promotion, validatePromotion } from "@pos/core";
+import { PART_SEP, optionPriceKey, subcategoryKey, validateCatalog, withComboAvailability, type BuilderSpec, type Catalog, type Channel, type ChannelKind, type OptionGroup, type PricebookAssignment, type PriceChange, type PriceOverride, type PriceZone, type Product, type TaxGroup, type TaxRule, validateTax, type ProductStock, type Promotion, validatePromotion } from "@pos/core";
 import { MAX_IMAGE_BYTES, sniffImage } from "./brand.js";
 import type pg from "pg";
 import type { Db } from "./db/pool.js";
@@ -87,7 +87,7 @@ export class PgCatalogStore implements CatalogStore {
 
   private async read(q: Pick<pg.Pool, "query">): Promise<Catalog> {
     const m = this.merchantId;
-    const [meta, products, books, prices, channels, assigns, offs, catNames, zoneRows, zoneOutlets, zoneBooks, overrideRows, changeRows, promoRows, outletDates] = await Promise.all([
+    const [meta, products, books, prices, channels, assigns, offs, catNames, zoneRows, zoneOutlets, zoneBooks, overrideRows, changeRows, promoRows, outletDates, taxGroupRows, taxRuleRows, optionPriceRows] = await Promise.all([
       q.query("SELECT version, default_pricebook_id FROM catalog_meta WHERE merchant_id=$1", [m]),
       q.query("SELECT barcode,id,name,category,subcategory,sold_out,points_exempt,description,alt_name,options,image_version,bcrs,bcrs_units,names,builder,tax_inclusive,tax_group,stock,by_weight,extract(epoch from sell_from)*1000 AS sell_from_ms,extract(epoch from sell_until)*1000 AS sell_until_ms FROM products WHERE merchant_id=$1 ORDER BY sort", [m]),
       q.query("SELECT id,name,missing FROM pricebooks WHERE merchant_id=$1 ORDER BY name", [m]),
@@ -103,6 +103,9 @@ export class PgCatalogStore implements CatalogStore {
       q.query("SELECT id, product_id, pricebook_id, price_cents, extract(epoch from effective_at)*1000 AS from_ms FROM price_changes WHERE merchant_id=$1 ORDER BY effective_at, id", [m]),
       q.query("SELECT data FROM promotions WHERE merchant_id=$1 ORDER BY created_at, id", [m]),
       q.query("SELECT product_id, outlet_id, extract(epoch from sell_from)*1000 AS from_ms, extract(epoch from sell_until)*1000 AS until_ms FROM product_outlet_dates WHERE merchant_id=$1", [m]),
+      q.query("SELECT id, name, rate FROM tax_groups WHERE merchant_id=$1 ORDER BY name, id", [m]),
+      q.query("SELECT id, pricebook_id, channel_id, product_id, category, tax_group FROM tax_rules WHERE merchant_id=$1 ORDER BY sort, id", [m]),
+      q.query("SELECT pricebook_id, product_id, group_id, choice_id, price_cents FROM pricebook_option_prices WHERE merchant_id=$1", [m]),
     ]);
     const liveCategories = new Set(products.rows.map((p) => p.category as string));
     for (const p of products.rows) if (p.subcategory) liveCategories.add(subcategoryKey(p.category as string, p.subcategory as string)); // a subcategory's names sit beside its category's
@@ -113,6 +116,17 @@ export class PgCatalogStore implements CatalogStore {
     if (!meta.rows[0]) throw new Error("catalog not initialised");
     const pb = new Map<string, Record<string, number>>(books.rows.map((b) => [b.id as string, {}]));
     const memberBy = new Map<string, Record<string, number>>();
+    // Option prices of a price list (handout 1.6). One for an option the item no longer has is passed over, so editing an item's options never fails on it.
+    const has = new Set<string>();
+    for (const p of products.rows) for (const g of (p.options as OptionGroup[] | null) ?? []) for (const ch of g.choices ?? []) has.add(optionPriceKey(p.id as string, g.id, ch.id));
+    const optionBy = new Map<string, Record<string, number>>();
+    for (const r of optionPriceRows.rows) {
+      const key = optionPriceKey(r.product_id as string, r.group_id as string, r.choice_id as string);
+      if (!has.has(key)) continue;
+      const ob = optionBy.get(r.pricebook_id as string) ?? {};
+      ob[key] = Number(r.price_cents);
+      optionBy.set(r.pricebook_id as string, ob);
+    }
     for (const r of prices.rows) {
       const book = pb.get(r.pricebook_id as string);
       if (book) book[r.product_id as string] = Number(r.price_cents);
@@ -153,7 +167,7 @@ export class PgCatalogStore implements CatalogStore {
           ...(datesBy.get(p.id) ? { outletSell: datesBy.get(p.id)! } : {}),
         }),
       ),
-      pricebooks: books.rows.map((b) => ({ id: b.id, name: b.name, missing: b.missing, prices: pb.get(b.id)!, ...(offBy.get(b.id)?.length ? { off: offBy.get(b.id)! } : {}), ...(memberBy.get(b.id) ? { memberPrices: memberBy.get(b.id)! } : {}) })),
+      pricebooks: books.rows.map((b) => ({ id: b.id, name: b.name, missing: b.missing, prices: pb.get(b.id)!, ...(offBy.get(b.id)?.length ? { off: offBy.get(b.id)! } : {}), ...(memberBy.get(b.id) ? { memberPrices: memberBy.get(b.id)! } : {}), ...(optionBy.get(b.id) ? { optionPrices: optionBy.get(b.id)! } : {}) })),
       channels: channels.rows.map((c): Channel => ({ id: c.id, name: c.name, kind: c.kind as ChannelKind, serviceCharge: c.service_charge, active: c.active, ...(c.commission_rate_pct !== null && c.commission_rate_pct !== undefined ? { commission: { ratePct: Number(c.commission_rate_pct) } } : {}) })),
       assignments: assigns.rows.map((a): PricebookAssignment => ({ pricebookId: a.pricebook_id, outletId: a.outlet_id ?? undefined, channelId: a.channel_id ?? undefined })),
       ...(zoneRows.rows.length
@@ -172,6 +186,10 @@ export class PgCatalogStore implements CatalogStore {
         : {}),
       ...(Object.keys(categoryNames).length ? { categoryNames } : {}),
       ...(promoRows.rows.length ? { promotions: promoRows.rows.map((r) => r.data as Promotion) } : {}),
+      ...(taxGroupRows.rows.length ? { taxGroups: Object.fromEntries(taxGroupRows.rows.map((g) => [g.id as string, { name: g.name as string, rate: Number(g.rate) }])) } : {}),
+      ...(taxRuleRows.rows.length
+        ? { taxRules: taxRuleRows.rows.map((r): TaxRule => ({ id: r.id, ...(r.pricebook_id ? { pricebookId: r.pricebook_id as string } : {}), ...(r.channel_id ? { channelId: r.channel_id as string } : {}), ...(r.product_id ? { productId: r.product_id as string } : {}), ...(r.category ? { category: r.category as string } : {}), taxGroup: r.tax_group })) }
+        : {}),
     };
   }
 
@@ -283,7 +301,7 @@ export class PgCatalogStore implements CatalogStore {
     });
   }
 
-  bulkUpdate(pricebookId: string, edits: { prices?: Record<string, number | null>; off?: Record<string, boolean>; memberPrices?: Record<string, number | null> }) {
+  bulkUpdate(pricebookId: string, edits: { prices?: Record<string, number | null>; off?: Record<string, boolean>; memberPrices?: Record<string, number | null>; /** Keyed by `optionPriceKey`; null puts the option back on its own price. */ optionPrices?: Record<string, number | null> }) {
     return this.change(async (c) => {
       const m = this.merchantId;
       if (!(await c.query("SELECT 1 FROM pricebooks WHERE merchant_id=$1 AND id=$2", [m, pricebookId])).rowCount) throw new ChangeError("pricebook not found");
@@ -314,6 +332,21 @@ export class PgCatalogStore implements CatalogStore {
         await c.query("UPDATE pricebook_prices SET member_price_cents=$4 WHERE merchant_id=$1 AND pricebook_id=$2 AND product_id=$3", [m, pricebookId, pid, cents]);
         priced++;
       }
+      // An option's price on this list (handout 1.6). It must be an option the item has.
+      for (const [key, cents] of Object.entries(edits.optionPrices ?? {})) {
+        const [pid, gid, cid, more] = key.split(PART_SEP);
+        if (!pid || !gid || !cid || more !== undefined || !known.has(pid)) throw new ChangeError(`unknown option ${key}`);
+        const groups = ((await c.query("SELECT options FROM products WHERE merchant_id=$1 AND id=$2", [m, pid])).rows[0]?.options as OptionGroup[] | null) ?? [];
+        if (!groups.find((g) => g.id === gid)?.choices.some((x) => x.id === cid)) throw new ChangeError(`unknown option ${key}`);
+        if (cents === null) { await c.query("DELETE FROM pricebook_option_prices WHERE merchant_id=$1 AND pricebook_id=$2 AND product_id=$3 AND group_id=$4 AND choice_id=$5", [m, pricebookId, pid, gid, cid]); cleared++; continue; }
+        if (!Number.isSafeInteger(cents) || cents < 0) throw new ChangeError(`invalid option price for ${key}`);
+        await c.query(
+          `INSERT INTO pricebook_option_prices (merchant_id,pricebook_id,product_id,group_id,choice_id,price_cents) VALUES ($1,$2,$3,$4,$5,$6)
+           ON CONFLICT (merchant_id,pricebook_id,product_id,group_id,choice_id) DO UPDATE SET price_cents=EXCLUDED.price_cents`,
+          [m, pricebookId, pid, gid, cid, cents],
+        );
+        priced++;
+      }
       for (const [pid, off] of Object.entries(edits.off ?? {})) {
         if (!known.has(pid)) throw new ChangeError(`unknown item ${pid}`);
         if (off) await c.query("INSERT INTO pricebook_off (merchant_id,pricebook_id,product_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING", [m, pricebookId, pid]);
@@ -338,6 +371,7 @@ export class PgCatalogStore implements CatalogStore {
       const id = shortId("pb");
       await c.query("INSERT INTO pricebooks (merchant_id,id,name,missing) VALUES ($1,$2,$3,$4)", [m, id, name, src.rows[0].missing]);
       const prices = await c.query("INSERT INTO pricebook_prices (merchant_id,pricebook_id,product_id,price_cents,member_price_cents) SELECT merchant_id, $3, product_id, price_cents, member_price_cents FROM pricebook_prices WHERE merchant_id=$1 AND pricebook_id=$2", [m, from, id]);
+      await c.query("INSERT INTO pricebook_option_prices (merchant_id,pricebook_id,product_id,group_id,choice_id,price_cents) SELECT merchant_id, $3, product_id, group_id, choice_id, price_cents FROM pricebook_option_prices WHERE merchant_id=$1 AND pricebook_id=$2", [m, from, id]);
       await c.query("INSERT INTO pricebook_off (merchant_id,pricebook_id,product_id) SELECT merchant_id, $3, product_id FROM pricebook_off WHERE merchant_id=$1 AND pricebook_id=$2", [m, from, id]);
       // The channel to copy: the one that uses the source book, else a dine-in channel, else any.
       const srcChannel = (
@@ -404,6 +438,21 @@ export class PgCatalogStore implements CatalogStore {
   }
 
   /** Create or replace a Price Zone: its name, its outlets (taken from any other zone) and its pricebook per channel. HQ only (the route checks). */
+  /** The merchant's tax rates and the rules that say where each applies, replaced as one set. */
+  saveTax(groups: Record<string, TaxGroup>, rules: Array<Omit<TaxRule, "id">>) {
+    return this.change(async (c) => {
+      const m = this.merchantId;
+      const problems = validateTax(await this.read(c), groups, rules.map((r, i) => ({ ...r, id: `r${i + 1}` })));
+      if (problems.length) throw new ChangeError(problems.join("; "));
+      await c.query("DELETE FROM tax_rules WHERE merchant_id=$1", [m]);
+      await c.query("DELETE FROM tax_groups WHERE merchant_id=$1", [m]);
+      for (const [id, g] of Object.entries(groups)) await c.query("INSERT INTO tax_groups (merchant_id,id,name,rate) VALUES ($1,$2,$3,$4)", [m, id, g.name.trim(), g.rate]);
+      let i = 0;
+      for (const r of rules) { i += 1; await c.query("INSERT INTO tax_rules (merchant_id,id,sort,pricebook_id,channel_id,product_id,category,tax_group) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)", [m, `r${i}`, i, r.pricebookId ?? null, r.channelId ?? null, r.productId ?? null, r.category ?? null, r.taxGroup]); }
+      return { rates: Object.keys(groups).length, rules: rules.length };
+    });
+  }
+
   saveZone(z: { id?: string; name: string; outletIds: string[]; books: Array<{ channelId?: string; pricebookId: string }> }) {
     return this.change(async (c) => {
       const m = this.merchantId;

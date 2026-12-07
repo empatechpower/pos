@@ -7,6 +7,7 @@ import { StockPanel } from "./StockPanel";
 import { ImportPanel } from "./ImportPanel";
 import { PromoPanel } from "./PromoPanel";
 import { ZonesPanel } from "./ZonesPanel";
+import { TaxPanel } from "./TaxPanel";
 import { PromoPricesPanel } from "./PromoPricesPanel";
 import { PriceChangesPanel } from "./PriceChangesPanel";
 import { PromotionsPanel } from "./PromotionsPanel";
@@ -125,7 +126,7 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
   }
 
   /** Save an item's option groups and combo slots. Returns the reason in plain words when it did not work. */
-  async function saveOptions(productId: string, options: OptionGroup[], bcrs: boolean, bcrsUnits: number): Promise<string | null> {
+  async function saveOptions(productId: string, options: OptionGroup[], bcrs: boolean, bcrsUnits: number, optionPrices: Record<string, Record<string, number | null>> = {}): Promise<string | null> {
     const p = catalog.products.find((x) => x.id === productId);
     if (!p) return "That item is gone.";
     const res = await fetch("/api/catalog/products", { method: "POST", headers: { "content-type": "application/json", ...authHeader() }, body: JSON.stringify({ id: p.id, name: p.name, category: p.category, pointsExempt: p.pointsExempt, soldOut: p.soldOut, bcrs, bcrsUnits, options }) }).catch(() => null);
@@ -134,6 +135,16 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
     if (!res.ok) {
       const j = (await res.json().catch(() => ({}))) as { problems?: string[]; error?: string };
       return `Not saved: ${j.problems?.join("; ") ?? priceRefusal(j.error) ?? j.error ?? res.status}`;
+    }
+    // The options' prices on the other price lists (handout 1.6), one price list at a time, after the options themselves are saved.
+    for (const [bookId, changes] of Object.entries(optionPrices)) {
+      if (!Object.keys(changes).length) continue;
+      const r2 = await fetch(`/api/catalog/pricebooks/${encodeURIComponent(bookId)}/bulk`, { method: "POST", headers: { "content-type": "application/json", ...authHeader() }, body: JSON.stringify({ optionPrices: changes }) }).catch(() => null);
+      if (!r2?.ok) {
+        const j = r2 ? ((await r2.json().catch(() => ({}))) as { problems?: string[]; error?: string }) : {};
+        window.dispatchEvent(new Event("pos:catalog-refresh"));
+        return `The options were saved, but their prices on ${catalog.pricebooks.find((b) => b.id === bookId)?.name ?? "a price list"} were not: ${j.problems?.join("; ") ?? priceRefusal(j.error) ?? j.error ?? "could not reach the server"}.`;
+      }
     }
     setEditingOptions(null);
     setMsg(options.length ? `Options saved for ${p.name}.` : `Options cleared for ${p.name}.`);
@@ -317,7 +328,7 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
 
       {editingOptions && (() => {
         const p = catalog.products.find((x) => x.id === editingOptions);
-        return p ? <OptionsEditor product={p} catalog={catalog} onSave={(groups, bcrs, units) => saveOptions(p.id, groups, bcrs, units)} onClose={() => setEditingOptions(null)} /> : null;
+        return p ? <OptionsEditor product={p} catalog={catalog} onSave={(groups, bcrs, units, optionPrices) => saveOptions(p.id, groups, bcrs, units, optionPrices)} onClose={() => setEditingOptions(null)} /> : null;
       })()}
 
       {renaming && (() => {
@@ -478,6 +489,7 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
       <ImportPanel catalog={catalog} outletId={outletId} onChanged={() => window.dispatchEvent(new Event("pos:catalog-refresh"))} />
       <StockPanel catalog={catalog} outletId={outletId} />
       <ZonesPanel catalog={catalog} />
+      <TaxPanel catalog={catalog} />
       <PromotionsPanel catalog={catalog} outletId={outletId} />
       <PromoPricesPanel catalog={catalog} />
       <PriceChangesPanel catalog={catalog} />

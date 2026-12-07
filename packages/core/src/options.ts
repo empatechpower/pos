@@ -23,6 +23,23 @@ export interface OptionChoice {
    * group where each may otherwise be taken twice). Absent = the group's.
    */
   maxEach?: number;
+  /**
+   * What this choice costs the shop, on top of the item's own cost (14 Nov handout 1.2 and 1.3: a variant has its own cost, and each
+   * modifier option has its own extra price and cost). For reports only.
+   */
+  costCents?: Cents;
+  /**
+   * Stock this choice uses on top of the item's own (handout 1.2: Large uses more of the same ingredients; 1.3: an option affects stock
+   * only when it has been mapped to an ingredient in setup). Whole numbers in each stock item's own unit. A negative number leaves that
+   * much of an ingredient out ("No onion" mapped to the onion it saves); an item's use never goes below zero.
+   */
+  uses?: Array<{ itemId: string; qty: number }>;
+  /**
+   * Combos, filled in when the menu is served (never saved with the item): what the part sells for alone on this price list, and the
+   * part's own options, which are chosen inside the combo (14 Nov handout 1.5).
+   */
+  aloneCents?: Cents;
+  partOptions?: OptionGroup[];
   /** In a variant group (a size): how many parts an item of this size is cut into, when it differs from the split group's own number (a small cake in 4, a large one in 8). */
   splitParts?: number;
 }
@@ -57,7 +74,52 @@ export interface OptionGroup {
    * Not for quantity groups or variant groups.
    */
   split?: { parts: number; fullPrice?: boolean };
+  /**
+   * Combos: this set's allocation (14 Nov handout 1.5), the part of the combo's price that belongs to this set (Main S$7, Side S$3). For
+   * reports only: it never changes what the customer pays. Without one, the combo's price is shared by what the parts sell for alone.
+   */
+  allocCents?: Cents;
+  /** Set by `shownGroups` on a combo part's own group: the part it belongs to. */
+  partOf?: string;
   choices: OptionChoice[];
+}
+
+/** Between the ids of a combo's set, the part chosen in it, and one of that part's own option groups. Never in an id an editor makes. */
+export const PART_SEP = ">";
+
+/**
+ * The groups to show and to price for a selection: the item's own, and under each combo part that is chosen, that part's own option
+ * groups (extra cheese on the burger of a meal). A part's group gets an id made of the set, the part and the group, and is named after
+ * the part, so a selection, a bag line and a receipt can tell the burger's cheese from anything else. A part's variation (Hot / Iced)
+ * is an ordinary choice here: the combo is one bag line whatever its parts are.
+ */
+export function shownGroups(groups: readonly OptionGroup[] | undefined, sel: readonly ChosenOptionInput[] = []): OptionGroup[] {
+  const out: OptionGroup[] = [];
+  for (const g of groups ?? []) {
+    out.push(g);
+    for (const c of g.choices) {
+      if (!c.partOptions?.length || !sel.some((s) => s.groupId === g.id && s.choiceId === c.id)) continue;
+      for (const sub of c.partOptions) {
+        const { variant: _v, split: _s, allocCents: _a, ...rest } = sub;
+        out.push({ ...rest, id: [g.id, c.id, sub.id].join(PART_SEP), name: `${c.name}: ${sub.name}`, partOf: c.productId ?? c.id, choices: sub.choices.map(({ partOptions: _p, aloneCents: _c, ...x }) => x) });
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * A selection made whole after a change: a newly chosen combo part gets the usual starting choice in each of its own groups that must be
+ * answered. Choices made for a part that is no longer chosen are left alone: they are not priced, and come back if the part does.
+ */
+export function withPartDefaults(groups: readonly OptionGroup[] | undefined, sel: readonly ChosenOptionInput[]): ChosenOptionInput[] {
+  const out = [...sel];
+  for (const g of shownGroups(groups, sel)) {
+    if (!g.partOf || g.kind !== "single" || !g.required || out.some((s) => s.groupId === g.id)) continue;
+    const c = g.choices.find((x) => x.default && !x.soldOut) ?? g.choices.find((x) => !x.soldOut);
+    if (c) out.push({ groupId: g.id, choiceId: c.id });
+  }
+  return out;
 }
 
 /** The fewest and most parts an item can be cut into. */
@@ -81,6 +143,14 @@ export interface ChosenOption {
   priceCents: Cents;
   /** Combos: the menu item chosen for this part. */
   productId?: string;
+  /** Combos, kept as they were at the sale: what this part sold for alone, and its set's allocation. The combo's price is shared back to the parts from these (`comboAllocation`). */
+  aloneCents?: Cents;
+  setCents?: Cents;
+  /** A choice made for one part of a combo (the burger's extra cheese): that part's item. */
+  partOf?: string;
+  /** Kept as they were at the sale: what this choice cost the shop, and the stock it used, for one unit of it. */
+  costCents?: Cents;
+  uses?: Array<{ itemId: string; qty: number }>;
   /** How many of `qty` fell inside the group's free allowance (charged 0). */
   freeQty?: number;
   prefix?: OptionPrefix;
@@ -130,6 +200,14 @@ export function splitShares(items: ReadonlyArray<{ priceCents: Cents; parts: num
  * (what is charged) and in the app (the live total), so they cannot disagree.
  */
 export function resolveOptions(groups: readonly OptionGroup[] | undefined, input: readonly ChosenOptionInput[] = []): Resolved {
+  if (!groups?.some((g) => g.choices.some((c) => c.partOptions?.length))) return resolveFlat(groups, input);
+  // A combo whose parts have options of their own: those groups count while their part is chosen, and are passed over while it is not.
+  const shown = shownGroups(groups, input);
+  const ids = new Set(shown.map((g) => g.id));
+  return resolveFlat(shown, input.filter((s) => ids.has(s.groupId) || !s.groupId.includes(PART_SEP)));
+}
+
+function resolveFlat(groups: readonly OptionGroup[] | undefined, input: readonly ChosenOptionInput[] = []): Resolved {
   const byGroup = new Map<string, Map<string, number>>();
   const freeBy = new Map<string, Map<string, number>>(); // group -> choice -> units that fell inside the free allowance
   const freeLeft = new Map<string, number>();
@@ -209,7 +287,7 @@ export function resolveOptions(groups: readonly OptionGroup[] | undefined, input
       const free = freeBy.get(g.id)?.get(c.id) ?? 0;
       const ps = split?.get(c.id);
       const price = ps ? shares[splitChoices.indexOf(c)]! : c.priceCents;
-      options.push({ group: g.name, name: c.name, qty: q, priceCents: price, ...(c.productId ? { productId: c.productId } : {}), ...(free ? { freeQty: free } : {}), ...(c.prefix ? { prefix: c.prefix } : {}), ...(g.variant ? { variant: true } : {}), ...(ps ? { parts: ps, ofParts: n } : {}) });
+      options.push({ group: g.name, name: c.name, qty: q, priceCents: price, ...(c.productId ? { productId: c.productId } : {}), ...(c.productId && !g.partOf && c.aloneCents !== undefined ? { aloneCents: c.aloneCents } : {}), ...(c.productId && !g.partOf && g.allocCents !== undefined ? { setCents: g.allocCents } : {}), ...(g.partOf ? { partOf: g.partOf } : {}), ...(c.costCents ? { costCents: c.costCents } : {}), ...(c.uses?.length ? { uses: c.uses } : {}), ...(free ? { freeQty: free } : {}), ...(c.prefix ? { prefix: c.prefix } : {}), ...(g.variant ? { variant: true } : {}), ...(ps ? { parts: ps, ofParts: n } : {}) });
       extra += price * (q - free);
       keyParts.push(`${g.id}:${c.id}:${q}${ps ? `@${ps.join(".")}/${n}` : ""}`);
     }
@@ -285,7 +363,7 @@ export function defaultSelection(groups: readonly OptionGroup[] | undefined): Ch
     const c = g.choices.find((x) => x.default && !x.soldOut) ?? g.choices.find((x) => !x.soldOut);
     if (c) out.push({ groupId: g.id, choiceId: c.id });
   }
-  return out;
+  return withPartDefaults(groups, out);
 }
 
 /** Lowest and highest price from the required single-choice groups (e.g. Hot S$2.20 to Cold S$3.00). Extras are not counted. */
@@ -306,7 +384,9 @@ export function priceRange(baseCents: Cents, groups: readonly OptionGroup[] | un
 export function optionLines(options: readonly ChosenOption[] | undefined): string[] {
   return (options ?? []).map((o) => {
     const name = `${o.prefix ? `${PREFIX_LABEL[o.prefix]} ${o.name}` : o.name}${o.parts && o.ofParts ? ` (${partsLabel(o.parts, o.ofParts)})` : ""}`;
-    return o.qty > 1 ? `${name} x${o.qty}` : name;
+    // A choice made for one part of a combo says which part: "Extra Cheese (Beef Burger)".
+    const of = o.partOf && o.group.includes(": ") ? ` (${o.group.slice(0, o.group.indexOf(": "))})` : "";
+    return `${o.qty > 1 ? `${name} x${o.qty}` : name}${of}`;
   });
 }
 
@@ -349,15 +429,58 @@ export function comboSaving(baseCents: Cents, groups: readonly OptionGroup[] | u
   return Math.max(0, alone - paid);
 }
 
+/** A chosen option that is one of a combo's parts (not a choice made for a part). */
+export const isComboPart = (o: Pick<ChosenOption, "productId" | "partOf">): boolean => !!o.productId && !o.partOf;
+
+/**
+ * Combo allocation (14 Nov handout 1.5, the one method): what was charged for a combo line, shared back to its parts for reporting.
+ *  - Each set first receives its set allocation, split inside the set by what its chosen parts sell for alone.
+ *  - Any difference from what was charged (upgrades, the parts' own options, a combo price that differs from the sets' figures) is
+ *    spread over all the parts by what they sell for alone.
+ *  - Shares are whole cents rounded by largest remainder, so they add up exactly to the charge. Earlier parts win a tie.
+ * A set that was skipped has no part here, so it gets nothing. The figures are the ones kept on the line at the sale; for a line sold
+ * before they were kept, `aloneOf` gives the part's price as it is now. With no prices at all the parts share equally. A share is never
+ * below zero: if the sets' figures come to more than was charged, the charge is simply shared by the parts' own prices. A line that is
+ * not a combo gives an empty list.
+ */
+export function comboAllocation(line: { qty: number; unitCents: Cents; options?: readonly ChosenOption[] }, aloneOf: (productId: string) => Cents | null = () => null): Array<{ productId: string; name: string; qty: number; cents: Cents }> {
+  const parts = (line.options ?? []).filter(isComboPart);
+  if (!parts.length) return [];
+  const charged = Math.max(0, line.unitCents * line.qty);
+  let weights = parts.map((o) => Math.max(0, o.aloneCents ?? aloneOf(o.productId!) ?? 0) * Math.max(1, o.qty));
+  if (weights.every((w) => w === 0)) weights = parts.map((o) => Math.max(1, o.qty));
+  const all = weights.reduce((n, w) => n + w, 0);
+  // Each set's figure (for every unit of the line), split inside the set by the parts' own prices.
+  const sets = new Map<string, { cents: Cents; weight: number }>();
+  parts.forEach((o, i) => {
+    if (o.setCents === undefined) return;
+    const x = sets.get(o.group) ?? { cents: Math.max(0, o.setCents) * line.qty, weight: 0 };
+    x.weight += weights[i]!;
+    sets.set(o.group, x);
+  });
+  const first = parts.map((o, i) => { const x = o.setCents === undefined ? undefined : sets.get(o.group); return x ? (x.weight > 0 ? (x.cents * weights[i]!) / x.weight : 0) : 0; });
+  const difference = charged - first.reduce((n, x) => n + x, 0);
+  let exact = first.map((x, i) => x + (difference * weights[i]!) / all);
+  if (exact.some((x) => x < 0)) exact = weights.map((w) => (charged * w) / all);
+  const cents = exact.map((x) => Math.floor(x + 1e-9));
+  let left = charged - cents.reduce((n, x) => n + x, 0);
+  const order = exact.map((x, i) => ({ i, frac: x - Math.floor(x + 1e-9) })).sort((a, b) => b.frac - a.frac || a.i - b.i);
+  for (const o of order) { if (left <= 0) break; cents[o.i]! += 1; left -= 1; }
+  return parts.map((o, i) => ({ productId: o.productId!, name: o.name, qty: line.qty * Math.max(1, o.qty), cents: cents[i]! }));
+}
+
 /**
  * Split a combo order line into one line per part, so each part goes to the printer for its own kind of item
  * (the drink to the drink printer, the burger to the kitchen). Choices that are not parts (a "no ice" note) stay with the first part.
  * A line that is not a combo comes back unchanged. Part line ids are the combo's id plus "#n".
  */
 export function splitComboLine<L extends { lineId: string; productId: string; name: string; qty: number; unitCents: Cents; options?: ChosenOption[] }>(line: L): L[] {
-  const parts = (line.options ?? []).filter((o) => o.productId);
+  const parts = (line.options ?? []).filter(isComboPart);
   if (!parts.length) return [line];
-  const others = (line.options ?? []).filter((o) => !o.productId);
+  // A choice made for one part goes to the kitchen with that part, under its own group's name; the rest stay with the first part.
+  const own = (o: ChosenOption) => (line.options ?? []).filter((x) => x.partOf === o.productId && x.group.startsWith(`${o.name}: `)).map(({ partOf: _p, ...x }) => ({ ...x, group: x.group.slice(o.name.length + 2) }));
+  const taken = new Set(parts.flatMap((o) => (line.options ?? []).filter((x) => x.partOf === o.productId && x.group.startsWith(`${o.name}: `))));
+  const others = (line.options ?? []).filter((o) => !isComboPart(o) && !taken.has(o));
   return parts.map((o, i) => ({
     ...line,
     lineId: `${line.lineId}#${i}`,
@@ -365,6 +488,6 @@ export function splitComboLine<L extends { lineId: string; productId: string; na
     name: o.name,
     qty: line.qty * o.qty,
     unitCents: 0,
-    options: [{ group: "Combo", name: line.name, qty: 1, priceCents: 0 }, ...(i === 0 ? others : [])],
+    options: [{ group: "Combo", name: line.name, qty: 1, priceCents: 0 }, ...own(o), ...(i === 0 ? others : [])],
   }));
 }

@@ -155,12 +155,12 @@ describe("an order paid with a gift card", () => {
     ]);
     expect(pushed.status).toBe(200);
     expect(await balance(code)).toBe(1200);
-    const part = await call("/api/orders/gc-order-1/refund", { staff: owner, body: { paymentId: "p-gc", amountCents: 300, reason: "Wrong item", refundId: "refund-gc-0001" } });
+    const part = await call("/api/orders/gc-order-1/refund", { staff: owner, body: { paymentId: "p-gc", amountCents: 800, reason: "Wrong item", refundId: "refund-gc-0001" } });
     expect(part.json).toMatchObject({ ok: true, manual: false });
-    expect(await balance(code)).toBe(1500);
+    expect(await balance(code)).toBe(2000);
     // the same refund sent again changes nothing
-    await call("/api/orders/gc-order-1/refund", { staff: owner, body: { paymentId: "p-gc", amountCents: 300, reason: "Wrong item", refundId: "refund-gc-0001" } });
-    expect(await balance(code)).toBe(1500);
+    await call("/api/orders/gc-order-1/refund", { staff: owner, body: { paymentId: "p-gc", amountCents: 800, reason: "Wrong item", refundId: "refund-gc-0001" } });
+    expect(await balance(code)).toBe(2000);
     const voided = await call("/api/orders/gc-order-1/void", { staff: owner, body: { reason: "Customer left", voidId: "void-gc-0001" } });
     expect(voided.status).toBe(200);
     expect(await balance(code)).toBe(2000);

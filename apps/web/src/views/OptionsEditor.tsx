@@ -1,5 +1,6 @@
-import { useState } from "react";
-import { OPTION_PREFIXES, PREFIX_LABEL, SPLIT_MAX_PARTS, SPLIT_MIN_PARTS, comboSaving, formatMoney, isCombo, validateOptions, type Catalog, type OptionChoice, type OptionGroup, type Product } from "@pos/core";
+import { Fragment, useEffect, useState } from "react";
+import { staffFetch } from "../auth";
+import { OPTION_PREFIXES, PREFIX_LABEL, SPLIT_MAX_PARTS, SPLIT_MIN_PARTS, comboSaving, formatMoney, isCombo, optionPriceKey, validateOptions, type Catalog, type OptionChoice, type OptionGroup, type Product } from "@pos/core";
 
 const uid = (p: string) => `${p}${Math.random().toString(36).slice(2, 7)}`;
 const toCents = (t: string): number | null => {
@@ -12,7 +13,8 @@ interface Props {
   product: Product;
   catalog: Catalog;
   /** Saves the groups ([] clears them). Resolves to an error message, or null when it worked. */
-  onSave: (groups: OptionGroup[], bcrs: boolean, bcrsUnits: number) => Promise<string | null>;
+  /** `optionPrices`: per price list, the option prices that changed ("group>choice" ids as `optionPriceKey`; null = back to the option's own price). */
+  onSave: (groups: OptionGroup[], bcrs: boolean, bcrsUnits: number, optionPrices: Record<string, Record<string, number | null>>) => Promise<string | null>;
   onClose: () => void;
 }
 
@@ -33,6 +35,27 @@ export function OptionsEditor({ product, catalog, onSave, onClose }: Props) {
   const defaultBook = catalog.pricebooks.find((b) => b.id === catalog.defaultPricebookId);
   const priceOf = (id: string) => defaultBook?.prices[id] ?? null;
   const isSlot = (g: OptionGroup) => g.choices.some((c) => c.productId) || (g as OptionGroup & { _slot?: boolean })._slot === true;
+
+  // Option prices on the other price lists (14 Nov handout 1.6: modifier prices, variant prices and combo upcharges follow the price list,
+  // like the item's own price). Typed as text; empty = the same as the price on the option itself.
+  const otherBooks = catalog.pricebooks.filter((b) => b.id !== catalog.defaultPricebookId);
+  const bookKey = (bookId: string, gid: string, cid: string) => `${bookId}\u0000${gid}\u0000${cid}`;
+  const [bookPrices, setBookPrices] = useState<Record<string, string>>(() => {
+    const out: Record<string, string> = {};
+    for (const b of otherBooks) for (const g of product.options ?? []) for (const c of g.choices) { const v = b.optionPrices?.[optionPriceKey(product.id, g.id, c.id)]; if (v !== undefined) out[bookKey(b.id, g.id, c.id)] = (v / 100).toFixed(2); }
+    return out;
+  });
+  const [showBooks, setShowBooks] = useState(() => Object.keys(bookPrices).length > 0);
+  const centsOf = (t: string | undefined): number | null | "bad" => { const x = (t ?? "").trim(); if (!x) return null; const n = Math.round(Number(x) * 100); return /^\d+(\.\d{1,2})?$/.test(x) && Number.isSafeInteger(n) ? n : "bad"; };
+
+  // The shop's stock items, for a choice that uses stock of its own (handout 1.2 and 1.3).
+  const [stockItems, setStockItems] = useState<Array<{ id: string; name: string; unit: string }>>([]);
+  useEffect(() => {
+    void (async () => {
+      const r = await staffFetch("/api/inventory");
+      if ("res" in r && r.res.ok) setStockItems(((await r.res.json()) as { items: Array<{ id: string; name: string; unit: string }> }).items);
+    })();
+  }, []);
 
   const patch = (gi: number, f: (g: OptionGroup) => OptionGroup) => setGroups((cur) => cur.map((g, i) => (i === gi ? f(g) : g)));
   const patchChoice = (gi: number, ci: number, f: (c: OptionChoice) => OptionChoice) => patch(gi, (g) => ({ ...g, choices: g.choices.map((c, i) => (i === ci ? f(c) : c)) }));
@@ -63,6 +86,7 @@ export function OptionsEditor({ product, catalog, onSave, onClose }: Props) {
         required: rest.kind === "single" ? rest.required : false,
         variant: rest.kind === "single" && rest.required && rest.variant ? true : undefined,
         // Splitting into parts is for choose-one and choose-any groups that are not the item's size; only a size sets its own number of parts.
+        allocCents: rest.choices.some((c) => c.productId) ? rest.allocCents : undefined,
         split: rest.split && rest.kind !== "qty" && !(rest.kind === "single" && rest.required && rest.variant) && !rest.choices.some((c) => c.productId) ? rest.split : undefined,
         choices: rest.choices.map((c) => ({ ...c, name: c.name.trim(), default: rest.kind === "single" && rest.required ? c.default : undefined, splitParts: rest.kind === "single" && rest.required && rest.variant && anySplit ? c.splitParts : undefined })),
       };
@@ -75,8 +99,17 @@ export function OptionsEditor({ product, catalog, onSave, onClose }: Props) {
     // A required choose-one group needs a starting choice: use the first one when none is marked.
     const out = clean().map((g) => (g.kind === "single" && g.required && g.choices.length && !g.choices.some((c) => c.default) ? { ...g, choices: g.choices.map((c, i) => (i === 0 ? { ...c, default: true } : c)) } : g));
     if (bcrs && unitsN === null) return setError("Containers per item must be a whole number from 1 to 99.");
+    // What changed on the other price lists, for the options that are still here.
+    const changes: Record<string, Record<string, number | null>> = {};
+    for (const b of otherBooks) for (const g of out) for (const c of g.choices) {
+      const want = centsOf(bookPrices[bookKey(b.id, g.id, c.id)]);
+      if (want === "bad") return setError(`The price of ${c.name || "an option"} on ${b.name} must be an amount like 1.50, or empty.`);
+      const key = optionPriceKey(product.id, g.id, c.id);
+      const have = b.optionPrices?.[key] ?? null;
+      if (want !== have) (changes[b.id] ??= {})[key] = want;
+    }
     setSaving(true);
-    setError(await onSave(out, bcrs, bcrs ? unitsN! : 1));
+    setError(await onSave(out, bcrs, bcrs ? unitsN! : 1, changes));
     setSaving(false);
   }
 
@@ -145,10 +178,19 @@ export function OptionsEditor({ product, catalog, onSave, onClose }: Props) {
                   )}
                 </div>
               )}
-              {slot && <div className="muted oe-note">Customer picks one. The ● part is what they get unless they change it. One part only = a fixed part.</div>}
+              {slot && <div className="muted oe-note">Customer picks one. The ● part is what they get unless they change it. One part only = a fixed part. If a part has options of its own (Hot or Iced, extra cheese), the customer chooses them here inside the combo.</div>}
+              {slot && (
+                <div className="oe-row">
+                  <label title="For reports only: how much of the combo's price belongs to this slot (Main S$7, Side S$3, Drink S$2). It never changes what the customer pays. Leave empty and the combo's price is shared by what the parts sell for alone.">
+                    This slot's share of the combo price, for reports (optional) S$ <input style={{ width: 80 }} inputMode="decimal" aria-label={`Share of the combo price for ${g.name || "this slot"}`} placeholder="by price" defaultValue={g.allocCents === undefined ? "" : (g.allocCents / 100).toFixed(2)}
+                      onBlur={(e) => { const t = e.target.value.trim(); const n = Math.round(Number(t) * 100); const v = t === "" || !Number.isFinite(n) || n < 0 ? undefined : n; e.target.value = v === undefined ? "" : (v / 100).toFixed(2); patch(gi, (x) => ({ ...x, allocCents: v })); }} />
+                  </label>
+                </div>
+              )}
 
               {g.choices.map((c, ci) => (
-                <div className="oe-choice" key={c.id}>
+                <Fragment key={c.id}>
+                <div className="oe-choice">
                   {g.kind === "single" && g.required && (
                     <input type="radio" name={`def-${g.id}`} checked={!!c.default} onChange={() => setDefault(gi, ci)} aria-label="Starting choice" title="Starting choice" />
                   )}
@@ -173,6 +215,30 @@ export function OptionsEditor({ product, catalog, onSave, onClose }: Props) {
                   {!slot && <label className="oe-so"><input type="checkbox" checked={!!c.soldOut} onChange={(e) => patchChoice(gi, ci, (x) => ({ ...x, soldOut: e.target.checked || undefined }))} /> Sold out</label>}
                   <button className="secondary sm" aria-label={`Remove ${c.name || "choice"}`} onClick={() => patch(gi, (x) => ({ ...x, choices: x.choices.filter((_, i) => i !== ci) }))}>✕</button>
                 </div>
+                {!slot && (
+                  <details className="oe-more" open={!!c.costCents || !!c.uses?.length || undefined}>
+                    <summary className="muted">Cost and stock for {c.name || "this choice"}{c.costCents ? ` · costs you ${formatMoney(c.costCents)}` : ""}{c.uses?.length ? ` · uses ${c.uses.length} stock item${c.uses.length === 1 ? "" : "s"}` : ""}</summary>
+                    <div className="oe-row">
+                      <label title="What this choice costs you, on top of the item's own cost. Used for the profit in reports; the customer never sees it.">Costs you S$ <input style={{ width: 72 }} inputMode="decimal" placeholder="0.00" aria-label={`Cost of ${c.name || "this choice"}`} defaultValue={c.costCents ? (c.costCents / 100).toFixed(2) : ""}
+                        onBlur={(e) => { const v = toCents(e.target.value); e.target.value = v ? (v / 100).toFixed(2) : ""; patchChoice(gi, ci, (x) => { const { costCents: _c, ...rest } = x; void _c; return v ? { ...rest, costCents: v } : rest; }); }} /></label>
+                    </div>
+                    {(c.uses ?? []).map((u, ui) => (
+                      <div className="oe-row" key={ui}>
+                        <select aria-label={`Stock item ${ui + 1} used by ${c.name || "this choice"}`} value={u.itemId} onChange={(e) => patchChoice(gi, ci, (x) => ({ ...x, uses: (x.uses ?? []).map((y, i) => (i === ui ? { ...y, itemId: e.target.value } : y)) }))}>
+                          {!stockItems.some((i) => i.id === u.itemId) && <option value={u.itemId}>{u.itemId || "Choose a stock item"}</option>}
+                          {stockItems.map((i) => <option key={i.id} value={i.id}>{i.name} ({i.unit})</option>)}
+                        </select>
+                        <label title="How much of it one of this choice uses, in the stock item's own unit. A minus number leaves that much out of the item's usual recipe (No onion: -10).">Uses <input style={{ width: 72 }} inputMode="numeric" aria-label={`Quantity of stock item ${ui + 1}`} defaultValue={u.qty}
+                          onBlur={(e) => { const n = Math.trunc(Number(e.target.value)); const v = Number.isFinite(n) && n !== 0 ? n : u.qty; e.target.value = String(v); patchChoice(gi, ci, (x) => ({ ...x, uses: (x.uses ?? []).map((y, i) => (i === ui ? { ...y, qty: v } : y)) })); }} /></label>
+                        <button className="secondary sm" aria-label="Remove this stock use" onClick={() => patchChoice(gi, ci, (x) => { const left = (x.uses ?? []).filter((_, i) => i !== ui); const { uses: _u, ...rest } = x; void _u; return left.length ? { ...rest, uses: left } : rest; })}>✕</button>
+                      </div>
+                    ))}
+                    {stockItems.length > 0
+                      ? <button className="secondary sm" onClick={() => patchChoice(gi, ci, (x) => ({ ...x, uses: [...(x.uses ?? []), { itemId: stockItems[0]!.id, qty: 1 }] }))}>+ Uses a stock item</button>
+                      : <span className="muted">Add stock items under Stock first if this choice should use stock (a larger size, an extra shot).</span>}
+                  </details>
+                )}
+                </Fragment>
               ))}
 
               {slot ? (
@@ -191,6 +257,33 @@ export function OptionsEditor({ product, catalog, onSave, onClose }: Props) {
           <button className="secondary sm" onClick={() => addGroup(false)}>+ Add option group</button>
           <button className="secondary sm" onClick={() => addGroup(true)}>+ Add combo slot</button>
         </div>
+
+        {otherBooks.length > 0 && groups.some((g) => g.choices.length) && (
+          <section className="oe-group">
+            <label><input type="checkbox" checked={showBooks} onChange={(e) => setShowBooks(e.target.checked)} /> Different option prices on other price lists</label>
+            {showBooks && (
+              <>
+                <div className="muted oe-note">The price typed beside each option above is its price on {defaultBook?.name ?? "the standard price list"} and everywhere else, unless you give another one here. Leave a box empty to use that price.</div>
+                <div style={{ overflowX: "auto" }}>
+                  <table className="oe-books">
+                    <thead><tr><th style={{ textAlign: "left" }}>Option</th><th>{defaultBook?.name ?? "Standard"}</th>{otherBooks.map((b) => <th key={b.id}>{b.name}</th>)}</tr></thead>
+                    <tbody>
+                      {groups.flatMap((g) => g.choices.map((c) => (
+                        <tr key={`${g.id}/${c.id}`}>
+                          <td>{g.name || "Group"} · {c.name || "Option"}</td>
+                          <td style={{ textAlign: "center" }}>{formatMoney(c.priceCents)}</td>
+                          {otherBooks.map((b) => (
+                            <td key={b.id}><input style={{ width: 72 }} inputMode="decimal" placeholder={(c.priceCents / 100).toFixed(2)} aria-label={`Price of ${c.name} on ${b.name}`} value={bookPrices[bookKey(b.id, g.id, c.id)] ?? ""} onChange={(e) => setBookPrices((cur) => ({ ...cur, [bookKey(b.id, g.id, c.id)]: e.target.value }))} /></td>
+                          ))}
+                        </tr>
+                      )))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
+          </section>
+        )}
 
         {saved > 0 && <p className="oe-save">Customers save {formatMoney(saved)} compared with buying the starting parts separately.</p>}
         {slotWithoutPart && <p className="oe-err">Add at least one menu item to each combo slot.</p>}

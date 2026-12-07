@@ -83,7 +83,7 @@ describe("who opened an order, and the order's whole story", () => {
     await push({ type: "PaymentRecorded", paymentId: "tp1", method: "cash", amountCents: o.totalCents, confirmed: true });
     await push({ type: "OrderNoted", note: "Allergy: nuts", byName: "Cat Cashier" });
     await call(`/api/orders/${o.orderId}/viewed`, { bearer: tok.C1, body: { seenIn: "Online orders" } });
-    await call(`/api/orders/${o.orderId}/refund`, { bearer: tok.M1, body: { paymentId: "tp1", amountCents: 100, reason: "Wrong item" } });
+    await call(`/api/orders/${o.orderId}/refund`, { bearer: tok.M1, body: { paymentId: "tp1", amountCents: o.totalCents, reason: "Wrong item" } });
     expect((await call(`/api/orders/${o.orderId}/trail`, { bearer: tok.C1 })).status).toBe(403);
     const t = (await call(`/api/orders/${o.orderId}/trail`, { bearer: tok.M1 })).json.entries as Array<{ kind: string; text: string; who: string; at: number }>;
     const kinds = t.map((e) => e.kind);

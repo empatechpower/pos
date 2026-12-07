@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 // Small order limits so the limiter can be exercised: per member, and per address for guests.
 process.env.ORDER_LIMIT_MEMBER = "4";
 process.env.ORDER_LIMIT_IP = "3";
-import { PRESETS } from "@pos/core";
+import { PRESETS, comboAllocation, reduceOrder } from "@pos/core";
 import { buildApp } from "../src/app.js";
 import { createStaff } from "../src/auth.js";
 import { PgCatalogStore } from "../src/catalog.js";
@@ -250,6 +250,62 @@ describe("paying for an order with member credit", () => {
     // Put it back.
     const teh = (await call("/api/catalog")).json.products.find((p: any) => p.id === "teh");
     await call("/api/catalog/products", { staff: mgr, body: { id: "teh", name: teh.name, category: teh.category, soldOut: false } });
+  });
+
+  // 14 Nov handout 1.5: a part's own options are chosen inside the combo and charged on top; each set can carry its own figure; and what
+  // each part sold for alone is kept on the order, so the combo's price can be shared back to its parts.
+  it("a combo part with options of its own: chosen inside the combo, charged, and the shares kept with the order", async () => {
+    const products = async () => (await call("/api/catalog")).json.products as any[];
+    const kopi = (await products()).find((p) => p.id === "kopi");
+    const withOptions = await call("/api/catalog/products", { staff: mgr, body: { id: "kopi", name: kopi.name, category: kopi.category, options: [
+      { id: "temp", name: "Hot or iced", kind: "single", required: true, choices: [{ id: "hot", name: "Hot", priceCents: 0, default: true }, { id: "iced", name: "Iced", priceCents: 80 }] },
+      { id: "extra", name: "Extras", kind: "multi", required: false, choices: [{ id: "shot", name: "Extra shot", priceCents: 100 }] },
+    ] } });
+    expect(withOptions.status).toBe(200);
+    const part = (id: string, name: string, extra = 0, d = false) => ({ id, name, priceCents: extra, productId: id, ...(d ? { default: true } : {}) });
+    const made = await call("/api/catalog/products", { staff: mgr, body: { id: "set-b", name: "Set B", category: "Combos", priceCents: 400, options: [
+      { id: "main", name: "Main", kind: "single", required: true, allocCents: 250, choices: [part("kaya-toast", "Kaya Toast", 0, true)] },
+      { id: "drink", name: "Drink", kind: "single", required: true, allocCents: 150, choices: [part("kopi", "Coffee", 0, true)] },
+    ] } });
+    expect(made.status).toBe(200);
+    // A figure that is not an amount is refused.
+    expect((await call("/api/catalog/products", { staff: mgr, body: { id: "set-c", name: "Set C", category: "Combos", priceCents: 400, options: [{ id: "main", name: "Main", kind: "single", required: true, allocCents: -5, choices: [part("kaya-toast", "Kaya Toast", 0, true)] }] } })).status).toBe(400);
+
+    await createMember({ name: "Eve", email: "eve.combo@example.com", creditCents: 5000 });
+    const s = await emailIn("eve.combo@example.com");
+    const pick = (extra: object[]) => [{ productId: "set-b", qty: 1, options: [{ groupId: "main", choiceId: "kaya-toast" }, { groupId: "drink", choiceId: "kopi" }, ...extra] }];
+    // The coffee's hot-or-iced must be answered inside the combo.
+    expect((await order(s.token, { items: pick([]) })).status).toBe(400);
+    const o = await order(s.token, { items: pick([{ groupId: "drink>kopi>temp", choiceId: "iced" }, { groupId: "drink>kopi>extra", choiceId: "shot" }]) });
+    expect(o.status).toBe(200);
+    expect(o.json.totalCents).toBe(580); // 4.00 + 0.80 iced + 1.00 extra shot; the coffee's own 2.20 is never added
+
+    const state = reduceOrder(o.json.orderId, await new PgEventStore(db, "bp", "EV").eventsForOrder(o.json.orderId))!;
+    const line = state.lines[0]!;
+    expect(line.options!.map((x) => [x.group, x.name])).toEqual([["Main", "Kaya Toast"], ["Drink", "Coffee"], ["Coffee: Hot or iced", "Iced"], ["Coffee: Extras", "Extra shot"]]);
+    expect(line.options![1]).toMatchObject({ productId: "kopi", aloneCents: 220, setCents: 150 });
+    expect(line.options![2]).toMatchObject({ partOf: "kopi" });
+    const shares = comboAllocation(line);
+    expect(shares.reduce((n, x) => n + x.cents, 0)).toBe(580);
+    expect(shares.map((x) => x.productId)).toEqual(["kaya-toast", "kopi"]);
+    expect(shares.every((x) => x.cents > 0)).toBe(true);
+
+    // Handout 1.6: an option's price follows the price list. On the list take-away orders use here, Iced is S$1.00, not 80c.
+    const cat = (await call("/api/catalog")).json;
+    const bookId = (cat.assignments.find((a: any) => a.channelId === "take-away" && !a.outletId) ?? cat.assignments.find((a: any) => a.channelId === "take-away"))?.pricebookId ?? cat.defaultPricebookId;
+    const bulk = (optionPrices: object, staff = mgr) => call(`/api/catalog/pricebooks/${bookId}/bulk`, { staff, body: { optionPrices } });
+    expect((await bulk({ "kopi>temp>nope": 100 })).status).toBe(400); // not an option this item has
+    expect((await bulk({ "kopi>temp>iced": -1 })).status).toBe(400);
+    expect((await bulk({ "kopi>temp>iced": 100 }, cashier)).status).toBe(403);
+    expect((await bulk({ "kopi>temp>iced": 100 })).status).toBe(200);
+    expect((await call("/api/catalog")).json.pricebooks.find((b: any) => b.id === bookId).optionPrices).toEqual({ "kopi>temp>iced": 100 });
+    const dearer = await order(s.token, { items: pick([{ groupId: "drink>kopi>temp", choiceId: "iced" }]) });
+    expect(dearer.json.totalCents).toBe(500); // 4.00 + 1.00
+    expect((await bulk({ "kopi>temp>iced": null })).status).toBe(200);
+    expect((await order(s.token, { items: pick([{ groupId: "drink>kopi>temp", choiceId: "iced" }]) })).json.totalCents).toBe(480);
+
+    // Put the coffee back as it was, so it is a plain part again.
+    expect((await call("/api/catalog/products", { staff: mgr, body: { id: "kopi", name: kopi.name, category: kopi.category, options: [] } })).status).toBe(200);
   });
 
   it("charges the container deposit for an item set to carry it, and a rename does not switch it off", async () => {

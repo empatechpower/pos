@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { PREFIX_LABEL, defaultSelection, formatMoney, keepValidSplits, partsLabel, partsMap, pickSplit, resolveOptions, splitPartsFor, type ChosenOptionInput, type OptionChoice, type OptionGroup } from "@pos/core";
+import { PREFIX_LABEL, defaultSelection, formatMoney, keepValidSplits, partsLabel, partsMap, pickSplit, resolveOptions, shownGroups, splitPartsFor, withPartDefaults, type ChosenOptionInput, type OptionChoice, type OptionGroup } from "@pos/core";
 import { PART_COLOURS, PartsPicker } from "./PartsPicker";
 import { ProtoDialog } from "../proto/ProtoDialog";
 
@@ -16,15 +16,20 @@ const label = (c: OptionChoice) => (c.prefix ? `${PREFIX_LABEL[c.prefix]} ${c.na
  * The selection is checked and priced by the same call the server uses, so what is shown is what is charged.
  */
 export function TillOptions({ name, description, baseCents, groups, initial, onAdd, onClose }: { name: string; description?: string; baseCents: number; groups: OptionGroup[]; /** The line's present choices, when changing them. */ initial?: ChosenOptionInput[]; onAdd: (selection: ChosenOptionInput[]) => void; onClose: () => void }) {
-  const [sel, setSel] = useState<ChosenOptionInput[]>(initial ?? defaultSelection(groups));
+  const [sel, setSelRaw] = useState<ChosenOptionInput[]>(initial ?? defaultSelection(groups));
+  // A set meal: choosing a part brings in that part's own options (the burger's extra cheese), each with its usual starting choice.
+  const setSel = (f: (cur: ChosenOptionInput[]) => ChosenOptionInput[]) => setSelRaw((cur) => withPartDefaults(groups, f(cur)));
+  const shown = useMemo(() => shownGroups(groups, sel), [groups, sel]);
   const variants = groups.filter((g) => g.variant && g.kind === "single");
-  const mods = groups.filter((g) => !variants.includes(g));
+  const mods = shown.filter((g) => !variants.includes(g));
   const [tab, setTab] = useState(0);
   // Split groups: the slices tapped on the diagram, which the next choice goes on (none = the whole item).
   const [active, setActive] = useState<number[]>([]);
   const r = useMemo(() => resolveOptions(groups, sel), [groups, sel]);
   const total = baseCents + (r.ok ? r.extraCents : 0);
-  const unmet = groups.filter((g) => usedIn(sel, g) < minOf(g)).map((g) => g.name);
+  const unmet = shown.filter((g) => usedIn(sel, g) < minOf(g)).map((g) => g.name);
+  // What is handed back: only the choices that count (those made for a part that was then swapped out are left behind).
+  const kept = () => sel.filter((x) => shown.some((g) => g.id === x.groupId));
 
   const variantPrice = (g: OptionGroup, choiceId: string) => {
     const r2 = resolveOptions(groups, [...sel.filter((s) => s.groupId !== g.id), { groupId: g.id, choiceId }]);
@@ -125,7 +130,7 @@ export function TillOptions({ name, description, baseCents, groups, initial, onA
           </div>
           <div className="choices">
             <button onClick={onClose}>Cancel</button>
-            <button id="confirmOptions" className="primary" disabled={!r.ok} onClick={() => r.ok && onAdd(sel)}>{initial ? "Save" : "Add"} · {formatMoney(total)}</button>
+            <button id="confirmOptions" className="primary" disabled={!r.ok} onClick={() => r.ok && onAdd(kept())}>{initial ? "Save" : "Add"} · {formatMoney(total)}</button>
           </div>
         </div>
       </ProtoDialog>

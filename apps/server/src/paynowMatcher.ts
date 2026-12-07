@@ -8,6 +8,8 @@ export interface AlertMailbox {
   fetch(o: { sender: string; afterMs: number }): Promise<RawAlert[]>;
   /** Where the provider can do it: ask to be told of new mail at once (paynowPush.ts). Gives the mailbox's address and when the asking runs out (ms). */
   watch?(topic: string): Promise<{ address: string; expiresAt: number }>;
+  /** Where the mailbox can do it by itself (IMAP): call `onMail` the moment mail arrives. Returns how to stop. */
+  listen?(onMail: () => void): () => void;
 }
 
 /** Records the payment against the order. False when it cannot be applied (order gone, already paid, cancelled, or the amount is no longer what is owed). */

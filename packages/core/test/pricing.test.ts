@@ -135,6 +135,28 @@ describe("points (100 points = S$1)", () => {
   });
 });
 
+describe("points paying the tax when items carry different tax rates", () => {
+  const cfg = { ...DEFAULT_PRICING, gstOn: true, taxGroups: { zero: { name: "Zero-rated", rate: 0 } }, pointsDeduct: { items: "all" as const, service: true, tax: true, deposit: false } };
+  const lines: PricedLine[] = [
+    { name: "Burger", unitCents: 1000, qty: 1 },
+    { name: "Rice (zero-rated)", unitCents: 1000, qty: 1, taxGroup: "zero" },
+  ];
+
+  it("the most points that can be used is the whole bill, with each rate on its own items", () => {
+    const plain = priceOrder({ lines, fulfilment: "takeaway", config: cfg });
+    expect(plain.gst).toBe(90); // 9% on the burger only
+    const r = priceOrder({ lines, fulfilment: "takeaway", points: { balance: 99999, requested: null }, config: cfg });
+    expect(r.pointsUsed).toBe(2090); // not 2180, which the standard rate on everything would give
+    expect(r.total).toBe(0);
+  });
+
+  it("tax already inside the prices is not counted a second time", () => {
+    const r = priceOrder({ lines: [{ name: "Burger", unitCents: 1090, qty: 1, taxInclusive: true }], fulfilment: "takeaway", points: { balance: 99999, requested: null }, config: cfg });
+    expect(r.pointsUsed).toBe(1090);
+    expect(r.total).toBe(0);
+  });
+});
+
 describe("stacking", () => {
   const coupon = { amountCents: 500, minSpendCents: 0 };
   const lines: PricedLine[] = [{ name: "Set", unitCents: 2000, qty: 1 }];

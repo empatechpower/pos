@@ -7,12 +7,12 @@ import { liveSmsNumber } from "./devices.js";
 import type { Db } from "./db/pool.js";
 import { balanceOf, creditBlockedFor, creditFrozen, creditSpendable, creditState, refund as refundCredit, spend as spendCredit } from "./ledger.js";
 import { FailureLimiter } from "./rateLimit.js";
-import { onGmailPush, pushTopic, registerGmailPush, startGmailWatch } from "./paynowPush.js";
+import { onGmailPush, pushTopic, registerGmailPush, startGmailWatch, startMailboxListen } from "./paynowPush.js";
 import { itemNames, onHandAt, stockVersion } from "./stock.js";
 import { TabError, type TabService } from "./tabs.js";
 import { judgeVoucher, redeemVouchers, type RedeemedVoucher, type VoucherVerdict } from "./vouchers.js";
 import { PROMO_BASIS, claimPromo, judgePromo, promoStacksWithCoupons, releasePromo, type PromoVerdict } from "./promo.js";
-import { couponWorth, normaliseEmail, type MemberStore } from "./members.js";
+import { cleanSaved, couponWorth, normaliseEmail, type MemberStore } from "./members.js";
 import { assignUnassigned, dismissUnassigned, GmailMailbox, listUnassigned, processAlertFor, startAlertWatchMulti, type AlertMailbox, type ApplyPayment } from "./paynowMatcher.js";
 import { watchTargets } from "./paynowWatch.js";
 import { CHECK_EVERY_MS, mailboxProblems, noteMailboxLook, problemAtOutlet } from "./mailboxHealth.js";
@@ -60,6 +60,8 @@ interface ShopDeps {
   /** Tests: the Pub/Sub topic to ask mailboxes to post to (else GMAIL_PUSH_TOPIC), and where its log lines go. */
   gmailPushTopic?: string;
   gmailPushLog?: (line: string) => void;
+  /** Tests: how often the mailboxes in use are looked over for ones to listen to (default five minutes). */
+  mailboxListenMs?: number;
   /** How often each alert mailbox is signed in to while no QR shows (tests). Default 15 minutes. */
   mailboxCheckMs?: number;
 }
@@ -387,6 +389,29 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
   const authLimit = new FailureLimiter(envNum("AUTH_LIMIT", 30), 10 * 60_000);
   const members = d.members;
   /** The order limit: counted on the signed-in member when there is one, otherwise on the address. Returns the member for the caller to reuse. */
+  /**
+   * An order's own pages open with its id and its key together, never the id alone (specification section 17): the id is printed and
+   * shown to staff, the key is given once to the device that placed the order. A signed-in member opens their own orders without it.
+   * An order with no key on record was placed before keys existed. SHOP_ORDER_KEYS=off is for automated tests only.
+   */
+  const keysOn = env.SHOP_ORDER_KEYS !== "off";
+  const keyHash = (k: string) => createHash("sha256").update(k).digest("hex");
+  const issueOrderKey = async (orderId: string): Promise<string> => {
+    const key = randomBytes(18).toString("base64url");
+    await d.db.query("INSERT INTO shop_order_keys (merchant_id, order_id, key_hash) VALUES ($1,$2,$3) ON CONFLICT (merchant_id, order_id) DO UPDATE SET key_hash=EXCLUDED.key_hash", [merchantId, orderId, keyHash(key)]);
+    return key;
+  };
+  const mayOpenOrder = async (req: FastifyRequest, orderId: string): Promise<boolean> => {
+    if (!keysOn || !d.db) return true;
+    const row = (await d.db.query("SELECT key_hash FROM shop_order_keys WHERE merchant_id=$1 AND order_id=$2", [merchantId, orderId])).rows[0];
+    if (!row) return true;
+    const given = String(req.headers["x-order-key"] ?? "");
+    if (given && sameSecret(keyHash(given), row.key_hash as string)) return true;
+    const member = members ? await members.fromToken(bearer(req)) : null;
+    if (!member) return false;
+    return (await d.db.query("SELECT 1 FROM member_orders WHERE merchant_id=$1 AND order_id=$2 AND member_id=$3", [merchantId, orderId, member.id])).rows.length > 0;
+  };
+
   const orderGate = async (req: FastifyRequest, reply: FastifyReply) => {
     const member = members ? await members.fromToken(bearer(req)) : null;
     const blocked = member ? limited(orderLimitMember, req, reply, member.id) : limited(orderLimitIp, req, reply);
@@ -430,9 +455,15 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       return { ok: true };
     });
 
-    app.patch<{ Body: { name?: string; phone?: string; orderUpdates?: boolean; promos?: boolean } }>("/api/shop/me", async (req, reply) => {
+    app.patch<{ Body: { name?: string; phone?: string; orderUpdates?: boolean; promos?: boolean; saved?: unknown } }>("/api/shop/me", async (req, reply) => {
       const m = await members.fromToken(bearer(req));
       if (!m) return reply.code(401).send({ error: "not_signed_in" });
+      // The saved way to pay and addresses (specification 9.5), kept with the member so every screen and every phone reads the same.
+      if (req.body?.saved !== undefined) {
+        const saved = cleanSaved(req.body.saved);
+        if (!saved) return reply.code(400).send({ error: "saved must be the saved payment kind and addresses" });
+        await members.saveSaved(m.id, saved);
+      }
       await members.updateProfile(m.id, { name: clean(req.body?.name, 40), phone: clean(req.body?.phone, 20), orderUpdates: req.body?.orderUpdates, promos: req.body?.promos });
       return { member: await members.byId(m.id) };
     });
@@ -898,7 +929,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     let roundNo: number | undefined;
     if (tabCtx) roundNo = await d.tabs!.addRound(tabCtx.tabId, orderId, tabCtx.participantId);
     if (pickupAt !== undefined) await d.db.query("INSERT INTO scheduled_orders (merchant_id, order_id, outlet_id, fire_at) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING", [merchantId, orderId, outlet.id, pickupAt - (outlet.prepMinutes ?? 0) * 60_000]);
-    return { orderId, queueNumber, totalCents: quote.priced.total, pointsUsed, couponDiscountCents: quote.priced.couponDiscount, ...(promoUsed ? { promoCode: promo!.promo.code } : {}), ...(voucherUsed ? { voucherCode: voucherUsed.code, voucherDiscountCents: quote.priced.voucherDiscount } : {}), ...(tabCtx ? { tabId: tabCtx.tabId, round: roundNo } : {}), paidWithCreditCents: creditCents, creditBalanceCents: member ? await balanceOf(d.db, merchantId, member.id) : undefined, status: creditCents > 0 || nothingDue ? "queued" : "received" };
+    return { orderId, orderKey: await issueOrderKey(orderId), queueNumber, totalCents: quote.priced.total, pointsUsed, couponDiscountCents: quote.priced.couponDiscount, ...(promoUsed ? { promoCode: promo!.promo.code } : {}), ...(voucherUsed ? { voucherCode: voucherUsed.code, voucherDiscountCents: quote.priced.voucherDiscount } : {}), ...(tabCtx ? { tabId: tabCtx.tabId, round: roundNo } : {}), paidWithCreditCents: creditCents, creditBalanceCents: member ? await balanceOf(d.db, merchantId, member.id) : undefined, status: creditCents > 0 || nothingDue ? "queued" : "received" };
     });
     } catch (e) {
       await dropAttempt();
@@ -1192,6 +1223,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
   /** Status for the customer. The order id is a long random value, so only whoever placed it has it. */
   app.get<{ Params: { id: string } }>("/api/shop/orders/:id", async (req, reply) => {
     if (limited(readLimit, req, reply)) return;
+    if (!(await mayOpenOrder(req, req.params.id))) return reply.code(404).send({ error: "order_not_found" });
     const order = reduceOrder(req.params.id, await d.store.eventsForOrder(req.params.id));
     if (!order || order.source !== "online") return reply.code(404).send({ error: "order_not_found" });
     const priced = orderTotals(order, d.config);
@@ -1229,6 +1261,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
 
   app.post<{ Params: { id: string } }>("/api/shop/orders/:id/cancel", async (req, reply) => {
     if ((await orderGate(req, reply)).blocked) return;
+    if (!(await mayOpenOrder(req, req.params.id))) return reply.code(404).send({ error: "order_not_found" });
     const order = reduceOrder(req.params.id, await d.store.eventsForOrder(req.params.id));
     if (!order || order.source !== "online") return reply.code(404).send({ error: "order_not_found" });
     if (order.stage === "cancelled") return { status: "cancelled" };
@@ -1241,6 +1274,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
   /** The customer moved to another table after ordering: the same order changes its table (kept: old table, new table, time). */
   app.post<{ Params: { id: string }; Body: { spot?: string } }>("/api/shop/orders/:id/table", async (req, reply) => {
     if ((await orderGate(req, reply)).blocked) return;
+    if (!(await mayOpenOrder(req, req.params.id))) return reply.code(404).send({ error: "order_not_found" });
     const order = reduceOrder(req.params.id, await d.store.eventsForOrder(req.params.id));
     if (!order || order.source !== "online") return reply.code(404).send({ error: "order_not_found" });
     if (order.onTab) return reply.code(409).send({ error: "on_a_tab", message: "Ask the host to move the whole tab." });
@@ -1260,6 +1294,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
   /** Start a payment for what is still owed on an order. The customer is sent to the hosted payment page. */
   app.post<{ Params: { id: string }; Body: { method?: string; display?: string; surface?: string } }>("/api/shop/orders/:id/pay", async (req, reply) => {
     if ((await orderGate(req, reply)).blocked) return;
+    if (!(await mayOpenOrder(req, req.params.id))) return reply.code(404).send({ error: "order_not_found" });
     const pn = d.db ? await loadPaynow(d.db, merchantId, env, await outletOfOrder(req.params.id)) : null;
     const wantsQr = req.body?.display === "qr" && req.body?.method === "paynow";
     if (!integ.yeahpay && !integ.stripe && !(pn && wantsQr)) return reply.code(404).send({ error: "online_payment_not_available" });
@@ -1316,6 +1351,9 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       const stop = startAlertWatchMulti({ db: d.db, merchantId, targets, apply: applyPaynow, now, liveMs: d.alertWatchMs, idleMs: d.alertWatchMs ? d.alertWatchMs * 4 : undefined, onLook, checkEveryMs: d.mailboxCheckMs ?? CHECK_EVERY_MS });
       app.addHook("onClose", async () => stop());
       // Told at once (paynowPush.ts): when Google says one of this merchant's mailboxes has new mail, it is read then, not at the next tick.
+      // A mailbox read with a password says so itself, over a connection kept open to it: nothing to set up.
+      const stopListen = startMailboxListen({ targets, onMail: () => stop.lookNow(), everyMs: d.mailboxListenMs });
+      app.addHook("onClose", async () => stopListen());
       const topic = d.gmailPushTopic ?? pushTopic(env);
       if (topic) {
         const mine = new Set<string>();

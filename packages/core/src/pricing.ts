@@ -292,7 +292,9 @@ export function priceOrder(input: PriceInput): PriceResult {
   let pointsUsed = 0;
   let pointsDiscount = 0;
   if (points) {
-    const taxPart = cfg.gstOn && !removed ? percentOf(subtotal + service, cfg.gstRate) : 0;
+    // The tax that is added on top of the items and the service charge, each tax rate on its own items. Tax already inside the prices is
+    // part of the items, so it is not counted a second time.
+    const taxPart = removed ? 0 : taxOf(lines, subtotal, service, 0, cfg).added;
     const deductibleBase =
       (cfg.pointsDeduct.items === "eligible" ? subtotal - exempt : subtotal) +
       (cfg.pointsDeduct.service ? service : 0) +

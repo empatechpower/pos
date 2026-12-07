@@ -36,8 +36,9 @@ const ERRORS: Record<string, string> = {
 };
 
 /**
- * Giving money back on an order: refund part or all of one payment, or void the whole order. A reason is always asked for, and a manager always
- * approves: a signed-in manager does it themselves, a cashier types a manager's code and PIN. Every refund records who approved and why.
+ * Giving money back on an order: return items (the bill is voided and what is kept is rung up again), or void the whole order. There is
+ * no refund of an amount on its own (TengSern, 7 Dec 2026). A reason is always asked for, and a manager always approves: a signed-in
+ * manager does it themselves, a cashier types a manager's code and PIN. Every refund records who approved and why.
  */
 /** With no connection the server cannot send the slip to the receipt printer: it goes to this device's own print dialog. */
 function printSlip(lines: string[]) {

@@ -129,6 +129,12 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     Object.assign(config.pricing, p);
   }
   await applyOutletTax();
+  /** The merchant's own tax rates (a reduced rate, zero-rated) are kept with the menu; the pricing rules read them from here. */
+  async function applyTaxGroups(): Promise<void> {
+    const c = catalog ? await catalog.load().catch(() => null) : null;
+    if (c?.taxGroups) config.pricing.taxGroups = c.taxGroups; else delete config.pricing.taxGroups;
+  }
+  await applyTaxGroups();
   /**
    * The shop's rules as one outlet trades by them: its country's tax pack, and whether it charges tax at all (its own answer, or the brand's
    * switch when it has none). Everything else is the brand's. An order keeps the answer it was opened with (`taxOn`), so it never reprices.
@@ -298,29 +304,18 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   (app as unknown as { setRewardsAllowed?: typeof setRewardsAllowed }).setRewardsAllowed = setRewardsAllowed;
   const members = db ? new MemberStore(db, merchantId, () => (config.rewards.pointsEnabled ? config.rewards.welcomePoints : 0), () => config.rewards.welcomeVoucherCents, () => config.rewards) : undefined;
 
-  /** Email a member once when their order is ready, if they have an email and want order updates. */
-  async function tellReady(o: NonNullable<ReturnType<typeof reduceOrder>>) {
-    if (!integrations?.mail || o.source !== "online") return;
-    const m = await members!.byId(o.memberId!);
-    if (!m?.email || !m.prefs.orderUpdates) return;
-    if (!(await members!.claimNotice(o.orderId, "ready"))) return;
-    const ok = await sendMail(integrations, { to: m.email, subject: `Your order ${o.queueNumber ?? ""} is ready`.replace("  ", " "), text: `Hi${m.name ? ` ${m.name}` : ""},\n\nYour order ${o.queueNumber ?? ""} at ${config.name} is ready to collect.\n\nYou can turn these emails off in Account > Preferences.` });
-    if (!ok) console.error(`[mail] could not send the ready notice for order ${o.orderId}`);
-  }
-
   /** Points follow the order: earned once when it is paid, spent points returned if it is cancelled. */
   async function settleMemberOrders(orderIds: string[]) {
     for (const id of orderIds) {
       const o = reduceOrder(id, await store.eventsForOrder(id));
       if (!o?.memberId) continue;
-      if (shopStatus(o, config) === "ready") await tellReady(o);
       if (o.stage === "cancelled") {
         // Credit the customer paid with comes back when the order is called off. One refund per order, whatever happens twice.
         // Less what was already returned by a part-refund, and what a return carried onto the new sale for the items kept.
         const gone = (o.refunds ?? []).filter((r) => r.paymentId === `credit:${id}`).reduce((n, r) => n + (r.voided ? (r.carriedCents ?? 0) : r.amountCents), 0);
         const credit = o.payments.filter((p) => p.confirmed && p.method === "credit" && p.paymentId === `credit:${id}`).reduce((n, p) => n + p.amountCents, 0) - gone;
         if (credit > 0 && db) await refund(db, { merchantId, customerId: o.memberId, amountCents: credit, idempotencyKey: `cancel-refund:${id}`, orderId: id, deviceId: "shop", outletId: config.outletName, note: "Order cancelled" });
-        await members!.reverseForOrder(id);
+        await members!.reverseForOrder(id, config.rewards.stampCard);
       }
       else if (isFullyPaid(o, config)) {
         const paid = confirmedPaid(o);
@@ -864,6 +859,9 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     const cents = Number(b.amountCents);
     const left = remainingOn(order, pay.paymentId, pay.amountCents);
     if (!Number.isSafeInteger(cents) || cents <= 0 || cents > left) return reply.code(400).send({ error: "amount_not_allowed", remainingCents: left });
+    // A payment goes back whole or not at all (TengSern, 7 Dec 2026): no refund of part of an amount. A customer who returns something
+    // goes through the return (void the bill, ring up what is kept). This route is what clears the payments of a split bill.
+    if (cents !== left) return reply.code(400).send({ error: "whole_payment_only", remainingCents: left });
     const ap = await approvalFor(req.staff!, b);
     if (!ap.ok) return reply.code(ap.status).send({ error: ap.error });
     const back = await giveBack(order, pay, cents, refundId, false);
@@ -1627,13 +1625,14 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       await audit(db, merchantId, req.staff!.id, "catalog.prices_table", { books: Object.fromEntries(Object.entries(books).map(([k, v]) => [k, Object.keys(v).length])) });
       return { ok: true, version: r.version, ...r.detail };
     });
-    app.post<{ Params: { id: string }; Body: { prices?: Record<string, number | null>; off?: Record<string, boolean>; memberPrices?: Record<string, number | null> } }>("/api/catalog/pricebooks/:id/bulk", manage, async (req, reply) => {
-      const { prices, off, memberPrices } = req.body ?? {};
-      if ((!prices && !off && !memberPrices) || Object.keys(prices ?? {}).length + Object.keys(off ?? {}).length + Object.keys(memberPrices ?? {}).length > 2000) return bad(reply, "send prices, memberPrices and/or off, up to 2000 changes");
+    app.post<{ Params: { id: string }; Body: { prices?: Record<string, number | null>; off?: Record<string, boolean>; memberPrices?: Record<string, number | null>; optionPrices?: Record<string, number | null> } }>("/api/catalog/pricebooks/:id/bulk", manage, async (req, reply) => {
+      const { prices, off, memberPrices, optionPrices } = req.body ?? {};
+      if ((!prices && !off && !memberPrices && !optionPrices) || Object.keys(prices ?? {}).length + Object.keys(off ?? {}).length + Object.keys(memberPrices ?? {}).length + Object.keys(optionPrices ?? {}).length > 2000) return bad(reply, "send prices, memberPrices, optionPrices and/or off, up to 2000 changes");
+      for (const v of Object.values(optionPrices ?? {})) if (v !== null && !isCents(v)) return bad(reply, "every option price must be a whole number of cents, 0 or more, or null to use the option's own price");
       for (const v of Object.values(memberPrices ?? {})) if (v !== null && !isCents(v)) return bad(reply, "every member price must be a whole number of cents, 0 or more, or null to remove");
       for (const v of Object.values(prices ?? {})) if (v !== null && !isCents(v)) return bad(reply, "every price must be a whole number of cents, 0 or more, or null to remove");
       for (const v of Object.values(off ?? {})) if (typeof v !== "boolean") return bad(reply, "off values must be true or false");
-      return changed(req, reply, "pricebook.bulk", () => cat.bulkUpdate(req.params.id, { prices, off, memberPrices }), [req.params.id]);
+      return changed(req, reply, "pricebook.bulk", () => cat.bulkUpdate(req.params.id, { prices, off, memberPrices, optionPrices }), [req.params.id]);
     });
 
     /** A new pricebook that copies this one (every price and switch), with a new channel of the same name pointed at it. */
@@ -1680,6 +1679,52 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     app.delete<{ Params: { id: string } }>("/api/catalog/zones/:id", manage, async (req, reply) => {
       if ((await visibleOutletIds(db, merchantId, req.staff!)) !== null) return reply.code(403).send({ error: "brand_only" });
       return changed(req, reply, "zone.delete", () => cat.deleteZone(req.params.id));
+    });
+
+    // Tax by price list and dining option (TengSern, 25 Nov 2026): the merchant's own tax rates and where each applies, saved as one set.
+    // Head office only. The country's standard rate is not set here: it follows the outlet's country.
+    app.put<{ Body: { groups?: unknown; rules?: unknown } }>("/api/catalog/tax", manage, async (req, reply) => {
+      const b = req.body ?? {};
+      if (!b.groups || typeof b.groups !== "object" || Array.isArray(b.groups)) return bad(reply, "groups must be the tax rates, by id");
+      if (!Array.isArray(b.rules)) return bad(reply, "rules must be a list");
+      const groups: Record<string, { name: string; rate: number }> = {};
+      for (const [id, g] of Object.entries(b.groups as Record<string, { name?: unknown; rate?: unknown }>)) groups[id] = { name: typeof g?.name === "string" ? g.name.trim() : "", rate: typeof g?.rate === "number" ? g.rate : NaN };
+      const text = (v: unknown) => (typeof v === "string" && v ? v : undefined);
+      const rules = (b.rules as Array<Record<string, unknown>>).map((r) => ({
+        ...(text(r?.pricebookId) ? { pricebookId: text(r.pricebookId)! } : {}), ...(text(r?.channelId) ? { channelId: text(r.channelId)! } : {}),
+        ...(text(r?.productId) ? { productId: text(r.productId)! } : {}), ...(text(r?.category) ? { category: text(r.category)! } : {}),
+        taxGroup: text(r?.taxGroup) ?? "",
+      }));
+      const out = await changed(req, reply, "tax", () => cat.saveTax(groups, rules));
+      await applyTaxGroups();
+      return out;
+    });
+
+    // Who verified the tax setup, and when (Contract Addendum 2.5). The merchant's accounting or tax adviser checks the rates, the items'
+    // tax classes, whether prices include tax, and the tax on the service charge; head office records it here. Records are only added.
+    const verifications = async () => {
+      const rows = (await db.query("SELECT id, verified_by, firm, to_char(verified_on,'YYYY-MM-DD') AS verified_on, note, recorded_by_name, recorded_at FROM tax_verifications WHERE merchant_id=$1 ORDER BY recorded_at DESC, id DESC LIMIT 20", [merchantId])).rows;
+      const list = rows.map((r) => ({ id: Number(r.id), verifiedBy: r.verified_by as string, firm: (r.firm as string | null) ?? null, verifiedOn: r.verified_on as string, note: (r.note as string | null) ?? null, recordedBy: r.recorded_by_name as string, recordedAt: new Date(r.recorded_at).getTime() }));
+      // Tax rates or rules saved after the newest record: the adviser has not seen the setup as it is now.
+      const changedSince = list[0] ? Number((await db.query("SELECT count(*)::int AS n FROM audit_log WHERE merchant_id=$1 AND action='catalog.tax' AND created_at > $2", [merchantId, new Date(list[0].recordedAt)])).rows[0].n) > 0 : false;
+      return { verifications: list, changedSince };
+    };
+    app.get("/api/tax/verifications", manage, async () => verifications());
+    app.post<{ Body: { verifiedBy?: unknown; firm?: unknown; verifiedOn?: unknown; note?: unknown } }>("/api/tax/verifications", manage, async (req, reply) => {
+      if ((await visibleOutletIds(db, merchantId, req.staff!)) !== null) return reply.code(403).send({ error: "brand_only" });
+      const b = req.body ?? {};
+      const line = (v: unknown, max: number) => (typeof v === "string" ? v.trim().slice(0, max) : "");
+      const verifiedBy = line(b.verifiedBy, 80);
+      const verifiedOn = line(b.verifiedOn, 10);
+      if (!verifiedBy) return bad(reply, "verifiedBy is the name of the adviser who checked the tax setup");
+      const day = /^\d{4}-\d{2}-\d{2}$/.test(verifiedOn) ? new Date(`${verifiedOn}T00:00:00Z`) : null;
+      if (!day || Number.isNaN(day.getTime()) || day.toISOString().slice(0, 10) !== verifiedOn) return bad(reply, "verifiedOn is the date it was checked, as YYYY-MM-DD");
+      if (day.getTime() > Date.now() + 86_400_000) return bad(reply, "verifiedOn cannot be in the future");
+      const firm = line(b.firm, 80) || null;
+      const note = line(b.note, 300) || null;
+      await db.query("INSERT INTO tax_verifications (merchant_id, verified_by, firm, verified_on, note, recorded_by, recorded_by_name) VALUES ($1,$2,$3,$4,$5,$6,$7)", [merchantId, verifiedBy, firm, verifiedOn, note, req.staff!.id, req.staff!.name]);
+      await audit(db, merchantId, req.staff!.id, "tax.verified", { verifiedBy, firm, verifiedOn });
+      return verifications();
     });
 
     // Promotional prices: a price for one item for a stretch of time. HQ (brand-wide logins) only.
@@ -1795,6 +1840,13 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
           const known = new Set((await db.query("SELECT id FROM inventory_items WHERE merchant_id=$1", [merchantId])).rows.map((x) => x.id as string));
           const problems = validateProductStock(b.stock, b.name ?? "this product", (id) => known.has(id));
           if (problems.length) return reply.code(400).send({ error: "invalid_stock", problems });
+        }
+        // An option that uses stock (a larger size, a mapped add-on) must name stock items that exist.
+        const optionItems = (Array.isArray(b.options) ? b.options : []).flatMap((g: OptionGroup) => (g?.choices ?? []).flatMap((c) => (Array.isArray(c?.uses) ? c.uses.map((u) => String(u?.itemId ?? "")) : [])));
+        if (optionItems.length) {
+          const known = new Set((await db.query("SELECT id FROM inventory_items WHERE merchant_id=$1", [merchantId])).rows.map((x) => x.id as string));
+          const missing = [...new Set(optionItems.filter((id: string) => !known.has(id)))];
+          if (missing.length) return reply.code(400).send({ error: "invalid_stock", problems: missing.map((id) => `stock item "${id}" does not exist`) });
         }
         if (b.bcrsUnits !== undefined && (!Number.isInteger(b.bcrsUnits) || b.bcrsUnits < 1 || b.bcrsUnits > 99)) return bad(reply, "bcrsUnits (containers per item) must be a whole number from 1 to 99");
         if (b.taxGroup !== undefined && b.taxGroup !== null && (typeof b.taxGroup !== "string" || b.taxGroup.length > 40)) return bad(reply, "taxGroup must be a short name or null");

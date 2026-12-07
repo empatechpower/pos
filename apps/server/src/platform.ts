@@ -39,7 +39,9 @@ export function registerPlatform(app: FastifyInstance, d: PlatformDeps) {
   const view = async () => {
     const counts = new Map((await db.query("SELECT merchant_id, count(*) FILTER (WHERE active)::int AS devices FROM devices GROUP BY 1")).rows.map((r) => [r.merchant_id as string, Number(r.devices)]));
     const owners = new Map((await db.query("SELECT merchant_id, count(*)::int AS n FROM staff WHERE role='owner' AND active GROUP BY 1")).rows.map((r) => [r.merchant_id as string, Number(r.n)]));
-    return (await listMerchants(db)).map((m) => ({ ...m, path: shopPath(m), rewardsLive: !!d.setRewards, devices: counts.get(m.id) ?? 0, owners: owners.get(m.id) ?? 0, running: d.running(m.id) }));
+    // Who last verified each merchant's tax setup, and when (Contract Addendum 2.5). Nothing else about a merchant's books shows here.
+    const verified = new Map((await db.query("SELECT DISTINCT ON (merchant_id) merchant_id, verified_by, firm, to_char(verified_on,'YYYY-MM-DD') AS verified_on FROM tax_verifications ORDER BY merchant_id, recorded_at DESC, id DESC")).rows.map((r) => [r.merchant_id as string, { by: r.verified_by as string, firm: (r.firm as string | null) ?? null, on: r.verified_on as string }]));
+    return (await listMerchants(db)).map((m) => ({ ...m, path: shopPath(m), rewardsLive: !!d.setRewards, devices: counts.get(m.id) ?? 0, owners: owners.get(m.id) ?? 0, running: d.running(m.id), taxVerified: verified.get(m.id) ?? null }));
   };
 
   app.get("/api/platform/merchants", { preHandler: admin }, async () => ({ first: firstId, merchants: await view(), startsByItself: d.several() }));

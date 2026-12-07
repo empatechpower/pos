@@ -710,6 +710,29 @@ describe("money safety: manual fallback, provider events, refunds and reward rev
     const balNow = (await db.query("SELECT w.balance_cents FROM wallets w WHERE w.customer_id=$1", [m.member.id])).rows[0].balance_cents;
     expect(Number(balNow) - Number(balAfterPay)).toBe(q.json.amountCents); // the credit went back
   });
+  it("a stamp the tab gave is taken back, once, when the payment it was earned on is refunded in full; a part refund that still qualifies keeps it", async () => {
+    const before = config.rewards.stampCard;
+    config.rewards.stampCard = { ...before, enabled: true, target: 5, minPaidCents: 500 };
+    try {
+      const m = await members().signInWithIdentity("test", "rf-stamp", { name: "Stan" });
+      await topUp(db, { merchantId: "bp", customerId: m.member.id, amountCents: 3000, idempotencyKey: "tab-rf-stamp-topup", kind: "topup" } as never);
+      const stan = await join("M6", "x", m.token);
+      await orderRound(stan, [{ productId: tornado, qty: 1 }]); // S$11.77 with service
+      await tcall(`/api/tabs/${stan.tabId}/release`, { method: "POST", body: {}, staff: staffTok });
+      const q = await quote(stan, { mode: "all" });
+      const r = await tcall("/api/shop/tab/pay", { body: { quoteId: q.json.quoteId, method: "credit", idempotencyKey: "idem-rf-stamp" }, who: stan, bearer: m.token });
+      expect(r.json.status).toBe("completed");
+      const stamps = async () => Number((await db.query("SELECT count FROM member_stamps WHERE member_id=$1", [m.member.id])).rows[0]?.count ?? 0);
+      expect(await stamps()).toBe(1);
+      // S$1 back: S$10.77 is still above the card's S$5, so the stamp stays.
+      await asOwner(`/api/tabs/payments/${r.json.paymentId}/refund`, { amountCents: 100, reason: "one item short" });
+      expect(await stamps()).toBe(1);
+      // The rest back: nothing was paid in the end, so the stamp goes.
+      await asOwner(`/api/tabs/payments/${r.json.paymentId}/refund`, { amountCents: q.json.amountCents - 100, reason: "customer left" });
+      expect(await stamps()).toBe(0);
+      expect((await db.query("SELECT count(*)::int AS n FROM tab_stamp_credits WHERE tab_id=$1 AND reversed_at IS NOT NULL", [stan.tabId])).rows[0].n).toBe(1);
+    } finally { config.rewards.stampCard = before; }
+  });
 });
 
 describe("bar tabs and staff-added items (Spec 12.1, 12.3)", () => {

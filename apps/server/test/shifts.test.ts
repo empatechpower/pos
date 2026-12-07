@@ -93,11 +93,11 @@ describe("shifts, floats and drawers", () => {
     expect(r2.expectedCashCents).toBe(3000 + x.totalCents);
 
     // Cash given back leaves the serving cashier's drawer.
-    const rf = await call(`/api/orders/${a.orderId}/refund`, { bearer: tok.C1, body: { paymentId: cashA, amountCents: 150, reason: "Wrong item", approverCode: "M1", approverPin: "222222" } });
+    const rf = await call(`/api/orders/${a.orderId}/refund`, { bearer: tok.C1, body: { paymentId: cashA, amountCents: a.totalCents, reason: "Wrong item", approverCode: "M1", approverPin: "222222" } });
     expect(rf.status).toBe(200);
     r = (await call(`/api/shifts/${c1.id}/report`, { bearer: tok.C1 })).json;
-    expect(r.tenders[0]).toMatchObject({ method: "cash", refundsCents: 150, netCents: a.totalCents - 150 });
-    expect(r.expectedCashCents).toBe(5000 + a.totalCents - 150 - 100 + 50);
+    expect(r.tenders[0]).toMatchObject({ method: "cash", refundsCents: a.totalCents, netCents: 0 });
+    expect(r.expectedCashCents).toBe(5000 - 100 + 50);
     (c1 as any).expected = r.expectedCashCents;
 
     // A count in the middle of the shift is kept and answered with what the till expected.
@@ -112,7 +112,7 @@ describe("shifts, floats and drawers", () => {
     expect(whats.filter((w: string) => w === "Cash sale")).toHaveLength(1);
     expect(whats).toEqual(expect.arrayContaining(["Cash sale", "Cash refund", "Cash in", "Cash out"]));
     expect(h.rows.some((x: any) => x.what.startsWith("Drawer count"))).toBe(true);
-    expect(h.rows.find((x: any) => x.what.startsWith("Cash refund")).amountCents).toBe(-150);
+    expect(h.rows.find((x: any) => x.what.startsWith("Cash refund")).amountCents).toBe(-a.totalCents);
     expect(h.rows.find((x: any) => x.what.startsWith("Cash out")).amountCents).toBe(-100);
     expect(h.openingFloatCents).toBe(5000);
     expect((await call(`/api/shifts/${c1.id}/history`, { bearer: tok.C2 })).status).toBe(403);

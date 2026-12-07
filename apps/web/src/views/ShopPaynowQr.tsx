@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { orderHeaders } from "../orderKeys";
 import QRCode from "qrcode";
 import { formatMoney } from "@pos/core";
 
@@ -14,7 +15,7 @@ export function ShopPaynowQr({ orderId, amountCents, tx, onPaid, onClose }: { or
 
   const make = useCallback(async () => {
     setProblem(""); setQr(null);
-    const r = await fetch(`/api/shop/orders/${orderId}/pay`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ method: "paynow", display: "qr", surface: "online" }) }).catch(() => null);
+    const r = await fetch(`/api/shop/orders/${orderId}/pay`, { method: "POST", headers: orderHeaders(orderId, { "content-type": "application/json" }), body: JSON.stringify({ method: "paynow", display: "qr", surface: "online" }) }).catch(() => null);
     const j = (await r?.json().catch(() => null)) as { url?: string; paymentId?: string; expiresAt?: number; error?: string; minCents?: number; maxCents?: number } | null;
     if (!r || !r.ok || !j?.url || !j.paymentId || !j.expiresAt) {
       setProblem(j?.error === "amount_not_allowed" ? tx("PayNow can't be used for this amount. You can pay at the counter.") : tx("Could not get a PayNow QR. Please try again or pay at the counter."));

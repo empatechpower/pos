@@ -12,12 +12,16 @@
  * is down for a while nothing is lost. If a job is sent but the connection breaks before the printer confirms,
  * the server marks it "print unconfirmed" for a person to check. It is never printed twice on its own.
  *
+ * When a manager presses "Find printers" (or a printer goes missing), it also looks along the shop's network for printers and tells
+ * the server what it found, each with its hardware address where the printer gives one.
+ *
  * It is also the shop's relay for when the internet is down: a till hands its orders to it and the kitchen screen takes them
  * from it, over the shop's own network (port 8791). The shop's server stays the record; each device still sends its own orders
  * there once the internet is back. Orders handed to the relay are kept in a file beside the settings, so a restart loses nothing.
  */
 import { createConnection } from "node:net";
 import { createServer } from "node:http";
+import { createSocket } from "node:dgram";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, hostname, networkInterfaces } from "node:os";
 import { join } from "node:path";
@@ -156,17 +160,123 @@ async function deliver(baseUrl, token, jobs, send) {
 }
 
 /** One pass: claim jobs, send them (different printers at the same time), report. */
-export async function runOnce({ baseUrl, token, send = sendRaw }) {
+let looking = false;
+export async function runOnce({ baseUrl, token, send = sendRaw, find = () => findPrinters(), lookPauseMs = 5000 }) {
   const res = await fetch(`${baseUrl}/api/print/claim`, { method: "POST", headers: { "content-type": "application/json", "x-device-token": token }, body: JSON.stringify({ limit: 25 }) });
   if (res.status === 401) throw Object.assign(new Error("Rezein is not linked (or was removed). Run setup again."), { removed: true });
   if (!res.ok) throw new Error(`the server answered ${res.status}`);
-  const { jobs } = await res.json();
+  const { jobs, find: wanted } = await res.json();
+  // The shop asked this hub to look for printers. Looking takes a few seconds, so it runs beside the printing, one look at a time.
+  if (wanted && !looking) {
+    looking = true;
+    void (async () => {
+      try {
+        const found = await find();
+        await fetch(`${baseUrl}/api/print/found`, { method: "POST", headers: { "content-type": "application/json", "x-device-token": token }, body: JSON.stringify({ printers: found }) });
+        log(found.length ? `Found ${found.length} printer(s): ${found.map((f) => f.name ?? f.host).join(", ")}` : "Looked for printers: none found");
+      } catch (err) {
+        log(`!! could not look for printers: ${err instanceof Error ? err.message : err}`);
+      } finally {
+        await sleep(lookPauseMs);
+        looking = false;
+      }
+    })();
+  }
   const byPrinter = new Map();
   for (const j of jobs) byPrinter.set(j.printer.id, [...(byPrinter.get(j.printer.id) ?? []), j]);
   const results = await Promise.all([...byPrinter.values()].map((group) => deliver(baseUrl, token, group, send)));
   return results.reduce((a, r) => ({ delivered: a.delivered + r.delivered, failed: a.failed + r.failed }), { delivered: 0, failed: 0 });
 }
 
+
+// ---- finding printers on the shop's network ---------------------------------------------------------------------------------
+/** Every address beside ours (the same first three numbers) that takes a connection on the printers' raw port. */
+export async function sweep(myIp, { port = 9100, timeoutMs = 400, from = 1, to = 254 } = {}) {
+  const prefix = myIp.split(".").slice(0, 3).join(".");
+  const hosts = [];
+  for (let i = from; i <= to; i++) if (`${prefix}.${i}` !== myIp) hosts.push(`${prefix}.${i}`);
+  const answers = await Promise.all(hosts.map((host) => new Promise((resolve) => {
+    const s = createConnection({ host, port, timeout: timeoutMs });
+    const end = (ok) => { s.destroy(); resolve(ok ? host : null); };
+    s.once("connect", () => end(true)); s.once("timeout", () => end(false)); s.once("error", () => end(false));
+  })));
+  return answers.filter(Boolean);
+}
+
+// The little of SNMP (version 1, the "public" community printers answer by default) needed to ask a printer who it is.
+const tlv = (tag, body) => Buffer.concat([Buffer.from(body.length < 128 ? [tag, body.length] : body.length < 256 ? [tag, 0x81, body.length] : [tag, 0x82, body.length >> 8, body.length & 0xff]), body]);
+const small = (v) => tlv(0x02, Buffer.from([v]));
+export function oidBytes(oid) {
+  const out = [oid[0] * 40 + oid[1]];
+  for (const n of oid.slice(2)) { const parts = [n & 0x7f]; for (let v = n >> 7; v > 0; v >>= 7) parts.unshift((v & 0x7f) | 0x80); out.push(...parts); }
+  return Buffer.from(out);
+}
+export function parseOid(b) {
+  if (!b.length) return [];
+  const out = [Math.floor(b[0] / 40), b[0] % 40];
+  let v = 0;
+  for (const x of b.subarray(1)) { v = (v << 7) | (x & 0x7f); if (!(x & 0x80)) { out.push(v); v = 0; } }
+  return out;
+}
+export const snmpRequest = (pdu, oid, id = 1) =>
+  tlv(0x30, Buffer.concat([small(0), tlv(0x04, Buffer.from("public")), tlv(pdu, Buffer.concat([small(id & 0x7f), small(0), small(0), tlv(0x30, tlv(0x30, Buffer.concat([tlv(0x06, oidBytes(oid)), tlv(0x05, Buffer.alloc(0))])))]))]));
+/** The first answer in a reply: { oid, tag, value }. Null when it is not an answer, is cut short, or says "no such thing". */
+export function snmpParse(b) {
+  const read = (at) => {
+    if (at + 2 > b.length) return null;
+    let len = b[at + 1], start = at + 2;
+    if (len & 0x80) { const n = len & 0x7f; if (!n || n > 2 || start + n > b.length) return null; len = 0; for (let i = 0; i < n; i++) len = (len << 8) | b[start + i]; start += n; }
+    return start + len > b.length ? null : { tag: b[at], start, len, end: start + len };
+  };
+  const msg = read(0); if (!msg || msg.tag !== 0x30) return null;
+  const version = read(msg.start); const community = version && read(version.end); const pdu = community && read(community.end);
+  if (!pdu || pdu.tag !== 0xa2) return null;
+  const id = read(pdu.start); const status = id && read(id.end);
+  if (!status || status.len !== 1 || b[status.start] !== 0) return null;
+  const index = read(status.end); const list = index && read(index.end); const bind = list && read(list.start); const oid = bind && read(bind.start); const value = oid && read(oid.end);
+  if (!value || oid.tag !== 0x06) return null;
+  return { oid: parseOid(b.subarray(oid.start, oid.end)), tag: value.tag, value: b.subarray(value.start, value.end) };
+}
+const snmpAsk = (host, port, packet, timeoutMs) => new Promise((resolve) => {
+  const s = createSocket("udp4");
+  const end = (v) => { clearTimeout(timer); try { s.close(); } catch {} resolve(v); };
+  const timer = setTimeout(() => end(null), timeoutMs);
+  s.once("error", () => end(null));
+  s.once("message", (m) => end(snmpParse(m)));
+  s.send(packet, port, host, (err) => { if (err) end(null); });
+});
+const IF_PHYS_ADDRESS = [1, 3, 6, 1, 2, 1, 2, 2, 1, 6];
+/** The hardware address of the printer's network port: the first real one in its list of ports ("00:11:22:AA:BB:CC"), or null. */
+export async function snmpMac(host, { port = 161, timeoutMs = 700 } = {}) {
+  let at = IF_PHYS_ADDRESS;
+  for (let step = 0; step < 8; step++) {
+    const a = await snmpAsk(host, port, snmpRequest(0xa1, at, step + 1), timeoutMs);
+    if (!a || a.oid.length <= IF_PHYS_ADDRESS.length || !IF_PHYS_ADDRESS.every((n, i) => a.oid[i] === n)) return null;
+    if (a.tag === 0x04 && a.value.length === 6 && a.value.some((x) => x !== 0)) return [...a.value].map((x) => x.toString(16).padStart(2, "0").toUpperCase()).join(":");
+    at = a.oid;
+  }
+  return null;
+}
+/** What the printer calls itself: its model if it says, else its own name. */
+export async function snmpName(host, { port = 161, timeoutMs = 700 } = {}) {
+  for (const oid of [[1, 3, 6, 1, 2, 1, 25, 3, 2, 1, 3, 1], [1, 3, 6, 1, 2, 1, 1, 5, 0], [1, 3, 6, 1, 2, 1, 1, 1, 0]]) {
+    const a = await snmpAsk(host, port, snmpRequest(0xa0, oid), timeoutMs);
+    if (!a) return null; // says nothing at all: no point asking twice more
+    const text = a.tag === 0x04 ? a.value.toString("utf8").replace(/[^\x20-\x7e]/g, "").trim().slice(0, 60) : "";
+    if (text) return text;
+  }
+  return null;
+}
+/** Printers on the shop's network, each with its hardware address and name where it gives them. (USB and Bluetooth printers are the Android hub app's.) */
+export async function findPrinters({ myIp = lanAddress(), port = 9100, snmpPort = 161, sweepOpts = {} } = {}) {
+  if (!myIp) return [];
+  const hosts = await sweep(myIp, { port, ...sweepOpts });
+  return Promise.all(hosts.map(async (host) => {
+    const mac = await snmpMac(host, { port: snmpPort }).catch(() => null);
+    const name = await snmpName(host, { port: snmpPort }).catch(() => null);
+    return { kind: "network", host, port, ...(mac ? { mac } : {}), ...(name ? { name } : {}) };
+  }));
+}
 
 // ---- the relay: orders between the shop's own devices when the internet is down ---------------------------------------------
 export const RELAY_PORT = 8791;

@@ -69,10 +69,10 @@ describe("what staff may do", () => {
     expect(view.roles.manager).toEqual(expect.arrayContaining(["order.refund", "discount.approve", "shift.approve"]));
     expect((await login("CAT", "3333")).staff.permissions).not.toContain("order.refund");
     await paidOrder("po-1");
-    const alone = await call("/api/orders/po-1/refund", { body: { paymentId: "po-1-pay", amountCents: 100, reason: "spilled", refundId: "r1" }, staff: cashier });
+    const alone = await call("/api/orders/po-1/refund", { body: { paymentId: "po-1-pay", amountCents: 500, reason: "spilled", refundId: "r1" }, staff: cashier });
     expect(alone.status).toBe(428);
     expect(alone.json.error).toBe("manager_approval_needed");
-    expect((await call("/api/orders/po-1/refund", { body: { paymentId: "po-1-pay", amountCents: 100, reason: "spilled", refundId: "r1", approverCode: "MGR", approverPin: "222222" }, staff: cashier })).status).toBe(200);
+    expect((await call("/api/orders/po-1/refund", { body: { paymentId: "po-1-pay", amountCents: 500, reason: "spilled", refundId: "r1", approverCode: "MGR", approverPin: "222222" }, staff: cashier })).status).toBe(200);
   });
 
   it("only the owner changes it", async () => {
@@ -85,17 +85,17 @@ describe("what staff may do", () => {
     expect(r.status).toBe(200);
     expect(r.json.roles.cashier).toEqual(expect.arrayContaining(["wallet.read", "wallet.spend", "order.refund"])); // selling itself is never switched off
     await paidOrder("po-2");
-    expect((await call("/api/orders/po-2/refund", { body: { paymentId: "po-2-pay", amountCents: 100, reason: "wrong item", refundId: "r2" }, staff: cashier })).status).toBe(200);
+    expect((await call("/api/orders/po-2/refund", { body: { paymentId: "po-2-pay", amountCents: 500, reason: "wrong item", refundId: "r2" }, staff: cashier })).status).toBe(200);
     expect((await login("CAT", "3333")).staff.permissions).toContain("order.refund");
   });
 
   it("a manager can be stopped from approving refunds: their PIN no longer approves one", async () => {
     await call("/api/settings/permissions", { method: "PUT", body: { cashier: ["wallet.topup", "print.reprint"], manager: ["wallet.topup", "print.reprint", "audit.read", "catalog.manage", "wallet.refund", "device.manage", "print.manage", "discount.approve", "shift.approve"] }, staff: owner });
     await paidOrder("po-3");
-    const refused = await call("/api/orders/po-3/refund", { body: { paymentId: "po-3-pay", amountCents: 100, reason: "test", refundId: "r3", approverCode: "MGR", approverPin: "222222" }, staff: cashier });
+    const refused = await call("/api/orders/po-3/refund", { body: { paymentId: "po-3-pay", amountCents: 500, reason: "test", refundId: "r3", approverCode: "MGR", approverPin: "222222" }, staff: cashier });
     expect(refused.status).toBe(422);
     expect(refused.json.error).toBe("approver_cannot_approve");
-    expect((await call("/api/orders/po-3/refund", { body: { paymentId: "po-3-pay", amountCents: 100, reason: "test", refundId: "r3", approverCode: "OWN", approverPin: "555555" }, staff: cashier })).status).toBe(200); // the owner always can
+    expect((await call("/api/orders/po-3/refund", { body: { paymentId: "po-3-pay", amountCents: 500, reason: "test", refundId: "r3", approverCode: "OWN", approverPin: "555555" }, staff: cashier })).status).toBe(200); // the owner always can
   });
 
   it("a name that is not offered for the role is ignored, and switching off the back office really closes it", async () => {
@@ -131,11 +131,12 @@ describe("one person different from their role", () => {
     expect(set.json.allow).toEqual(["order.refund"]); // managing staff can never be given, and unknown names are dropped
     expect(set.json.permissions).toContain("order.refund");
     await paidOrder("pp-1");
-    expect((await call("/api/orders/pp-1/refund", { body: { paymentId: "pp-1-pay", amountCents: 100, reason: "spill", refundId: "pr1" }, staff: cashier })).status).toBe(200); // her open session is allowed at once
-    expect((await call("/api/orders/pp-1/refund", { body: { paymentId: "pp-1-pay", amountCents: 100, reason: "spill", refundId: "pr2" }, staff: dan })).status).toBe(428);
+    expect((await call("/api/orders/pp-1/refund", { body: { paymentId: "pp-1-pay", amountCents: 500, reason: "spill", refundId: "pr1" }, staff: cashier })).status).toBe(200); // her open session is allowed at once
+    await paidOrder("pp-2");
+    expect((await call("/api/orders/pp-2/refund", { body: { paymentId: "pp-2-pay", amountCents: 500, reason: "spill", refundId: "pr2" }, staff: dan })).status).toBe(428);
     expect((await login("CAT", "3333")).staff.permissions).toContain("order.refund");
     // and her code and PIN now approve a refund for someone else
-    expect((await call("/api/orders/pp-1/refund", { body: { paymentId: "pp-1-pay", amountCents: 100, reason: "spill", refundId: "pr2", approverCode: "CAT", approverPin: "3333" }, staff: dan })).status).toBe(200);
+    expect((await call("/api/orders/pp-2/refund", { body: { paymentId: "pp-2-pay", amountCents: 500, reason: "spill", refundId: "pr2", approverCode: "CAT", approverPin: "3333" }, staff: dan })).status).toBe(200);
   });
   it("Max alone is stopped from setting up outlets, while other managers are not; selling cannot be taken away", async () => {
     const set = await call(`/api/staff/${maxId}/permissions`, { method: "PUT", body: { deny: ["device.manage", "wallet.spend"] }, staff: owner });
