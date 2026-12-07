@@ -546,6 +546,26 @@ export const PROMO_EXAMPLES: ReadonlyArray<{ id: string; title: string; hint: st
  * The merchant describes a promotion in their own words; this suggests the mechanism that fits, with the numbers it could read. A
  * suggestion only: the merchant confirms every choice in the guided steps. Null when nothing fits.
  */
+/**
+ * The items a description points at (handbook S4: "buy 2 drinks get 1 free" proposes the drinks pool): the menu's categories whose name
+ * shares a word with the description (drink and beverage count as the same word), and products named in full. Proposed only; the merchant
+ * confirms them.
+ */
+export function proposeTarget(text: string, menu: ReadonlyArray<{ id: string; name: string; category?: string }>): { target: PromoTarget; names: string[] } | null {
+  const SAME: Record<string, string> = { beverage: "drink", bev: "drink", snack: "snack", dessert: "dessert", sweet: "dessert" };
+  const SKIP = new Set(["buy", "get", "free", "off", "for", "the", "and", "any", "half", "price", "spend", "from", "with", "bill", "whole", "each", "every", "percent", "all", "item", "items", "order", "one", "two", "three", "day", "pm", "am"]);
+  const stem = (w: string) => { const s = w.length > 3 && w.endsWith("s") ? w.slice(0, -1) : w; return SAME[s] ?? s; };
+  const words = (s: string) => s.toLowerCase().split(/[^a-z\u00c0-\uffff]+/).filter((w) => w.length > 2 && !SKIP.has(w)).map(stem);
+  const said = new Set(words(text));
+  const low = text.toLowerCase();
+  const productIds = menu.filter((p) => p.name.trim().length > 2 && low.includes(p.name.trim().toLowerCase())).map((p) => p.id);
+  const categories = [...new Set(menu.map((p) => p.category).filter((c): c is string => !!c))].filter((c) => words(c).some((w) => said.has(w)));
+  if (!productIds.length && !categories.length) return null;
+  // A product named outright is more exact than its category.
+  const target: PromoTarget = productIds.length ? { productIds } : { categories };
+  return { target, names: productIds.length ? menu.filter((p) => productIds.includes(p.id)).map((p) => p.name) : categories };
+}
+
 export function recommendMechanic(text: string): { mechanic: PromoMechanic; why: string } | null {
   const t = text.toLowerCase().replace(/[,]/g, "");
   const money = (s: string | undefined) => (s ? Math.round(Number(s) * 100) : undefined);

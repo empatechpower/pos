@@ -285,7 +285,9 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       if (shopStatus(o, config) === "ready") await tellReady(o);
       if (o.stage === "cancelled") {
         // Credit the customer paid with comes back when the order is called off. One refund per order, whatever happens twice.
-        const credit = o.payments.filter((p) => p.confirmed && p.method === "credit" && p.paymentId === `credit:${id}`).reduce((n, p) => n + p.amountCents, 0);
+        // Less what was already returned by a part-refund, and what a return carried onto the new sale for the items kept.
+        const gone = (o.refunds ?? []).filter((r) => r.paymentId === `credit:${id}`).reduce((n, r) => n + (r.voided ? (r.carriedCents ?? 0) : r.amountCents), 0);
+        const credit = o.payments.filter((p) => p.confirmed && p.method === "credit" && p.paymentId === `credit:${id}`).reduce((n, p) => n + p.amountCents, 0) - gone;
         if (credit > 0 && db) await refund(db, { merchantId, customerId: o.memberId, amountCents: credit, idempotencyKey: `cancel-refund:${id}`, orderId: id, deviceId: "shop", outletId: config.outletName, note: "Order cancelled" });
         await members!.reverseForOrder(id);
       }
@@ -915,22 +917,29 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     const oldEvents: OrderEvent[] = [];
     const carry: Array<{ paymentId: string; method: string; tender?: string; tenderName?: string; cents: number; shiftId?: string }> = [];
     const manual: Array<{ method: string; amountCents: number }> = [];
+    /** Given back by the system itself (member credit, gift card, card), for the till to tell the cashier. */
+    const returned: Array<{ method: string; tenderName?: string; amountCents: number }> = [];
     let room = sim.newTotalCents;
     for (const p of order.payments.filter((x) => x.confirmed && x.amountCents > 0)) {
       const left = remainingOn(order, p.paymentId, p.amountCents);
       if (left <= 0) continue;
       const refundId = `${key}-${p.paymentId}`.replace(/[^A-Za-z0-9-]/g, "").slice(0, 64);
-      const back = await giveBack(order, p, left, refundId, true);
-      if (!back.ok) return reply.code(409).send({ error: back.error, paymentId: p.paymentId });
       const shiftId = servingShift ?? p.shiftId;
-      if (back.manual) {
-        // Money staff would hand back themselves: what the new sale needs stays in the till, the rest goes back to the customer.
-        const kept = Math.min(left, room);
-        room -= kept;
-        if (kept > 0) carry.push({ paymentId: p.paymentId, method: p.method, ...(p.tender ? { tender: p.tender } : {}), ...(p.tenderName ? { tenderName: p.tenderName } : {}), cents: kept, ...(shiftId ? { shiftId } : {}) });
-        if (left - kept > 0) manual.push({ method: p.method, amountCents: left - kept });
+      // The difference is settled (handbook section 7, step 5): what the new sale needs stays on it, whatever the money was (cash, member
+      // credit, a gift card, a card), and only the rest goes back. A card paid through YeahPay can only be reversed whole, so it is either
+      // kept whole or given back whole.
+      const whole = p.paymentId.startsWith("yeahpay:");
+      const kept = whole ? (left === p.amountCents && left <= room ? left : 0) : Math.min(left, room);
+      const giveCents = left - kept;
+      if (giveCents > 0) {
+        const back = await giveBack(order, p, giveCents, refundId, true);
+        if (!back.ok) return reply.code(409).send({ error: back.error, paymentId: p.paymentId });
+        if (back.manual) manual.push({ method: p.method, amountCents: giveCents });
+        else returned.push({ method: p.method, ...(p.tenderName ? { tenderName: p.tenderName } : {}), amountCents: giveCents });
       }
-      oldEvents.push({ id: `refund-${refundId}`, orderId: order.orderId, deviceId: "server", ts: now, seq: now + oldEvents.length, type: "RefundRecorded", refundId, paymentId: p.paymentId, method: p.method, amountCents: left, reason, approvedBy: ap.id, approvedByName: ap.name, voided: true, ...(shiftId ? { shiftId } : {}) } as unknown as OrderEvent);
+      room -= kept;
+      if (kept > 0) carry.push({ paymentId: p.paymentId, method: p.method, ...(p.tender ? { tender: p.tender } : {}), ...(p.tenderName ? { tenderName: p.tenderName } : {}), ...(p.reference ? { reference: p.reference } : {}), ...(whole ? { sameId: true } : {}), cents: kept, ...(shiftId ? { shiftId } : {}) });
+      oldEvents.push({ id: `refund-${refundId}`, orderId: order.orderId, deviceId: "server", ts: now, seq: now + oldEvents.length, type: "RefundRecorded", refundId, paymentId: p.paymentId, method: p.method, amountCents: left, reason, approvedBy: ap.id, approvedByName: ap.name, voided: true, ...(kept > 0 ? { carriedCents: kept } : {}), ...(shiftId ? { shiftId } : {}) } as unknown as OrderEvent);
     }
     oldEvents.push({ id: `void-${key}`, orderId: order.orderId, deviceId: "server", ts: now, seq: now + oldEvents.length, type: "OrderVoided", reason, approvedBy: ap.id, approvedByName: ap.name, simulation: code, ...(newOrderId ? { replacedBy: newOrderId } : {}) } as unknown as OrderEvent);
     await ingest(oldEvents, outlet);
@@ -942,8 +951,8 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     }
     const carried = carry.reduce((n, c) => n + c.cents, 0);
     const balanceDueCents = Math.max(0, sim.newTotalCents - carried);
-    await audit(db, merchantId, req.staff!.id, "order.return", { orderId: order.orderId, newOrderId: newOrderId ?? null, simulation: code, signed: true, reason, approvedBy: ap.id, returned: sim.returned, oldTotalCents: sim.oldTotalCents, refundCents: sim.refundCents, newTotalCents: sim.newTotalCents, topUpCents: sim.topUpCents, refundDueCents: sim.refundDueCents, handBack: manual, balanceDueCents });
-    return { ok: true, code, newOrderId: newOrderId ?? null, handBack: manual, balanceDueCents, simulation: sim };
+    await audit(db, merchantId, req.staff!.id, "order.return", { orderId: order.orderId, newOrderId: newOrderId ?? null, simulation: code, signed: true, reason, approvedBy: ap.id, returned: sim.returned, oldTotalCents: sim.oldTotalCents, refundCents: sim.refundCents, newTotalCents: sim.newTotalCents, topUpCents: sim.topUpCents, refundDueCents: sim.refundDueCents, handBack: manual, givenBack: returned, balanceDueCents });
+    return { ok: true, code, newOrderId: newOrderId ?? null, handBack: manual, returned, balanceDueCents, simulation: sim };
   });
 
   /** Sales summary for a date range: totals, by day, by hour, by channel, and products ranked. */

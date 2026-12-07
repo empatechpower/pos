@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { PRESETS } from "@pos/core";
+import { PRESETS, reduceOrder } from "@pos/core";
 import { buildApp } from "../src/app.js";
 import { createStaff } from "../src/auth.js";
 import { PgCatalogStore } from "../src/catalog.js";
@@ -231,3 +231,27 @@ describe("correcting a member's credit by hand", () => {
   });
 });
 
+describe("a return on a bill paid with member credit settles only the difference (promotion handbook section 7, step 5)", () => {
+  const state = async (id: string) => reduceOrder(id, await new PgEventStore(db, "bp", "EV").eventsForOrder(id))!;
+  it("what the new sale needs stays paid from the credit already taken; only the rest comes back; voiding the new sale returns its part", async () => {
+    const m = await member(50);
+    const r = await buy(m.token, "gate-return-0001");
+    const spent = r.json.paidWithCreditCents as number;
+    const o = await state(r.json.orderId);
+    const returns = [{ lineId: o.lines[0]!.lineId, qty: 1 }];
+    const sim = await call(`/api/orders/${o.orderId}/return/simulate`, { body: { returns }, staff: mgr });
+    expect(sim.status).toBe(200);
+    const kept = sim.json.simulation.newTotalCents as number;
+    expect(kept).toBeGreaterThan(0);
+    expect(kept).toBeLessThan(spent);
+    const done = await call(`/api/orders/${o.orderId}/return`, { body: { returns, fingerprint: sim.json.simulation.fingerprint, signed: true, reason: "Customer changed their mind" }, staff: mgr });
+    expect(done.status).toBe(200);
+    expect(done.json).toMatchObject({ handBack: [], returned: [{ method: "credit", amountCents: spent - kept }], balanceDueCents: 0 });
+    // only the difference is back in the wallet, and the new sale is fully paid from the rest
+    expect(Number(await creditOf(m.id))).toBe(5000 - kept);
+    const fresh = await state(done.json.newOrderId);
+    expect(fresh.payments.filter((x) => x.confirmed).reduce((a, x) => a + x.amountCents, 0)).toBe(kept);
+    expect((await call(`/api/orders/${fresh.orderId}/void`, { body: { reason: "Customer left" }, staff: mgr })).status).toBe(200);
+    expect(Number(await creditOf(m.id))).toBe(5000);
+  });
+});

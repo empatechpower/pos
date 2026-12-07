@@ -521,6 +521,30 @@ describe("returns: void-and-re-ring with a signed simulation (handbook section 7
     expect(entries.some((e) => e.action === "order.return")).toBe(true);
   });
 
+  it("settles only the difference on a gift card: what the new sale needs stays on it, the rest goes back onto the card", async () => {
+    const card = (await staffCall("/api/giftcards/load", { body: { amountCents: 1000, idempotencyKey: `ret-gift-${newId()}` } })).json.card.code as string;
+    const bal = async () => (await staffCall(`/api/giftcards/${card}`)).json.card.balanceCents as number;
+    const r = await order({ channelId: "take-away", items: [kaya(3)] });
+    expect((await staffCall(`/api/giftcards/${card}/redeem`, { body: { amountCents: 400, orderId: r.json.orderId, idempotencyKey: `ret-gift-pay-${newId()}` } })).status).toBe(200);
+    await tillPush(r.json.orderId, { type: "PaymentRecorded", paymentId: `ret-gift-${++n}`, method: "card", tender: "giftcard", reference: card, amountCents: 400, confirmed: true });
+    expect(await bal()).toBe(600);
+    const o = await state(r.json.orderId);
+    const returns = [{ lineId: o.lines[0]!.lineId, qty: 1 }];
+    const sim = await asCashier(`/api/orders/${o.orderId}/return/simulate`, { returns });
+    const done = await staffCall(`/api/orders/${o.orderId}/return`, { body: { returns, fingerprint: sim.json.simulation.fingerprint, signed: true, reason: "Customer changed their mind" } });
+    expect(done.status).toBe(200);
+    // 4.00 was paid, the two kept cost 2.00: 2.00 goes back onto the card (not 4.00), nothing by hand, nothing left to pay
+    expect(done.json).toMatchObject({ handBack: [], returned: [{ amountCents: 200 }], balanceDueCents: 0 });
+    expect(await bal()).toBe(800);
+    const old = await state(o.orderId);
+    expect(old.refunds![0]).toMatchObject({ amountCents: 400, voided: true, carriedCents: 200 });
+    const fresh = await state(done.json.newOrderId);
+    expect(fresh.payments.filter((x) => x.confirmed)).toMatchObject([{ tender: "giftcard", reference: card, amountCents: 200 }]);
+    // the new sale voided later: its 2.00 goes back onto the same card
+    expect((await staffCall(`/api/orders/${fresh.orderId}/void`, { body: { reason: "Customer left" } })).status).toBe(200);
+    expect(await bal()).toBe(1000);
+  });
+
   it("refuses to execute a simulation whose figures have changed since it was signed (K5: never a surprise)", async () => {
     const { id, returns } = await paid();
     const sim = await asCashier(`/api/orders/${id}/return/simulate`, { returns });

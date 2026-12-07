@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import {
-  PROMO_EXAMPLES, evaluatePromotions, formatMoney, menuFor, promotionStatus, recommendMechanic, validatePromotion,
+  PROMO_EXAMPLES, evaluatePromotions, proposeTarget, formatMoney, menuFor, promotionStatus, recommendMechanic, validatePromotion,
   type Catalog, type PromoFunder, type PromoMechanic, type Promotion,
 } from "@pos/core";
 import { staffFetch } from "../auth";
@@ -153,7 +153,19 @@ export function PromotionsPanel({ catalog, outletId }: { catalog: Catalog; outle
           <div style={{ marginTop: 8, padding: 12, border: "1.5px solid var(--line, #ddd)", borderRadius: 10 }}>
             <b>Suggested: {MECHANIC_NAME[suggest.mechanic.kind]}</b>
             <p className="muted" style={{ margin: "4px 0 8px" }}>{suggest.why} Nothing is created yet: you confirm the items, the choices and the dates in the next steps.</p>
-            <button className="primary sm" onClick={() => start(suggest.mechanic, { name: words.trim().slice(0, 80) })}>Continue with this</button>
+            {(() => {
+              // The items the words point at are proposed too (not for a whole-bill reward, which has no items to choose).
+              const billWide = suggest.mechanic.kind === "spend" || (suggest.mechanic.kind === "discount" && suggest.mechanic.scope === "bill");
+              const prop = billWide ? null : proposeTarget(words, catalog.products.map((p) => ({ id: p.id, name: p.name, category: p.category })));
+              return (
+                <>
+                  {prop && <p className="muted" style={{ margin: "0 0 8px" }}><b>Proposed items:</b> {prop.target.categories ? `everything in ${prop.names.join(", ")}` : prop.names.join(", ")}. You can change them in step 2.</p>}
+                  {!prop && !billWide && <p className="muted" style={{ margin: "0 0 8px" }}>I could not tell which items you mean: you choose them in step 2.</p>}
+                  <p className="muted" style={{ margin: "0 0 8px" }}>Next you confirm {suggest.mechanic.kind === "bxgy" ? "which unit is free, " : ""}the items and the dates.</p>
+                  <button className="primary sm" onClick={() => start(suggest.mechanic, { name: words.trim().slice(0, 80), ...(prop ? { target: prop.target } : {}) })}>Continue with this</button>
+                </>
+              );
+            })()}
           </div>
         )}
       </div>

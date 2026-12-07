@@ -39,8 +39,6 @@ export function RefundPanel({ order: o, onDone, startOpen, config }: { order: Or
   const staff = useStaff();
   const [open, setOpen] = useState(!!startOpen);
   const [voidAsk, setVoidAsk] = useState(false);
-  const [pay, setPay] = useState("");
-  const [amt, setAmt] = useState("");
   const [why, setWhy] = useState(REASONS[0]!);
   const [other, setOther] = useState("");
   const [code, setCode] = useState("");
@@ -56,9 +54,6 @@ export function RefundPanel({ order: o, onDone, startOpen, config }: { order: Or
   const [practiceSim, setPracticeSim] = useState<ReturnSimulation | null>(null);
   if (!staff || (practice && !config)) return null;
   const needsManager = !hasPerm(staff, "order.refund");
-  const paid = o.payments.filter((p) => p.confirmed && p.amountCents > 0).map((p) => ({ ...p, left: p.amountCents - (o.refunds ?? []).filter((r) => r.paymentId === p.paymentId).reduce((n, r) => n + r.amountCents, 0) }));
-  const refundable = paid.filter((p) => p.left > 0);
-  const chosen = refundable.find((p) => p.paymentId === pay) ?? refundable[0];
   const reason = why === "Other" ? other.trim() : why;
   const approval = needsManager ? { approverCode: code.trim(), approverPin: pin } : {};
   const ready = reason.length >= 3 && (!needsManager || (code.trim() && pin));
@@ -132,28 +127,29 @@ export function RefundPanel({ order: o, onDone, startOpen, config }: { order: Or
     const r = await staffFetch(`/api/orders/${o.orderId}/return`, { method: "POST", body: { returns, fingerprint: sim.simulation.fingerprint, signed, reason, ...approval, returnId: newId() } });
     setBusy(false);
     if (!("res" in r)) return setMsg(r.problem);
-    const j = (await r.res.json().catch(() => ({}))) as { error?: string; simulation?: NonNullable<typeof sim>["simulation"]; code?: string; handBack?: Array<{ method: string; amountCents: number }>; balanceDueCents?: number; newOrderId?: string | null };
+    const j = (await r.res.json().catch(() => ({}))) as { error?: string; simulation?: NonNullable<typeof sim>["simulation"]; code?: string; handBack?: Array<{ method: string; amountCents: number }>; returned?: Array<{ method: string; tenderName?: string; amountCents: number }>; balanceDueCents?: number; newOrderId?: string | null };
     if (r.res.status === 409 && j.error === "simulation_changed") { setSim(null); setSigned(false); void simulate(false); return setMsg(ERRORS.simulation_changed!); }
     if (!r.res.ok) return setMsg(ERRORS[j.error ?? ""] ?? "Could not do that. Try again.");
     setPin("");
     const by = (j.handBack ?? []).map((m) => `${formatMoney(m.amountCents)} ${METHOD[m.method]?.toLowerCase() ?? m.method}`).join(" and ");
-    setMsg(`Return done (${j.code}). The old bill is voided${j.newOrderId ? " and a new bill was made for the items kept" : ""}.${by ? ` Give back ${by} by hand.` : ""}${j.balanceDueCents ? ` The customer tops up ${formatMoney(j.balanceDueCents)}: open the new bill in Orders and take the payment.` : ""}`);
+    // Member credit, a gift card or a card payment goes back by itself: the cashier is told, so they hand nothing over for it.
+    const auto = (j.returned ?? []).map((m) => `${formatMoney(m.amountCents)} to ${m.tenderName ?? (m.method === "credit" ? "member credit" : "the card")}`).join(" and ");
+    setMsg(`Return done (${j.code}). The old bill is voided${j.newOrderId ? " and a new bill was made for the items kept" : ""}.${by ? ` Give back ${by} by hand.` : ""}${auto ? ` Returned automatically: ${auto}.` : ""}${j.balanceDueCents ? ` The customer tops up ${formatMoney(j.balanceDueCents)}: open the new bill in Orders and take the payment.` : ""}`);
     setOpen(false); setSim(null); setBack({});
     onDone?.();
   }
 
-  async function send(path: "refund" | "void") {
+  /** A full refund: the whole order is voided and everything paid goes back. */
+  async function voidOrder() {
     setBusy(true); setMsg("");
-    const body = path === "refund" ? { paymentId: chosen!.paymentId, amountCents: Math.round(Number(amt || chosen!.left / 100) * 100), reason, ...approval, refundId: newId() } : { reason, ...approval, voidId: newId() };
-    const r = await staffFetch(`/api/orders/${o.orderId}/${path}`, { method: "POST", body });
+    const r = await staffFetch(`/api/orders/${o.orderId}/void`, { method: "POST", body: { reason, ...approval, voidId: newId() } });
     setBusy(false);
     if (!("res" in r)) return setMsg(r.problem);
-    const j = (await r.res.json().catch(() => ({}))) as { error?: string; manual?: boolean | Array<{ method: string; amountCents: number }>; amountCents?: number; method?: string; tender?: string };
+    const j = (await r.res.json().catch(() => ({}))) as { error?: string; manual?: Array<{ method: string; amountCents: number }> };
     if (!r.res.ok) return setMsg(ERRORS[j.error ?? ""] ?? "Could not do that. Try again.");
     setPin("");
-    const by = Array.isArray(j.manual) ? j.manual.map((m) => `${formatMoney(m.amountCents)} ${METHOD[m.method]?.toLowerCase() ?? m.method}`).join(" and ") : j.manual ? `${formatMoney(j.amountCents ?? 0)} ${METHOD[j.method ?? ""]?.toLowerCase() ?? j.method}` : "";
-    const toCard = !Array.isArray(j.manual) && !j.manual && j.tender === "giftcard" ? ` ${formatMoney(j.amountCents ?? 0)} went back onto the gift card.` : "";
-    setMsg(path === "void" ? `Order voided.${by ? ` Give back ${by} by hand.` : ""}` : `Refunded.${by ? ` Give back ${by} by hand.` : toCard}`);
+    const by = (Array.isArray(j.manual) ? j.manual : []).map((m) => `${formatMoney(m.amountCents)} ${METHOD[m.method]?.toLowerCase() ?? m.method}`).join(" and ");
+    setMsg(`Order voided.${by ? ` Give back ${by} by hand.` : ""}`);
     setOpen(false);
     onDone?.();
   }
@@ -163,7 +159,7 @@ export function RefundPanel({ order: o, onDone, startOpen, config }: { order: Or
     <div className="od-card">
       {(o.refunds ?? []).map((r) => <div className="od-row" key={r.refundId}><span>Refunded {METHOD[r.method] ?? r.method} · {r.reason} · {r.approvedByName}</span><span>-{formatMoney(r.amountCents)}</span></div>)}
       {msg && <div className="flash" role="status">{msg}</div>}
-      {!open ? <button className="secondary sm" onClick={() => { setOpen(true); setMsg(""); logView(o.orderId, "Refund panel"); }}>Refund or void…</button> : (
+      {!open ? <button className="secondary sm" onClick={() => { setOpen(true); setMsg(""); logView(o.orderId, "Refund panel"); }}>Return items or void…</button> : (
         <div className="editor">
           <b>Return items</b>
           <div className="muted">The old bill is voided and the items kept are rung up again at today's prices and promotions. The customer signs the printed simulation before anything changes.</div>
@@ -186,14 +182,9 @@ export function RefundPanel({ order: o, onDone, startOpen, config }: { order: Or
             </div>
           )}
           <hr style={{ margin: "12px 0" }} />
-          <b>{practice ? "Why, and who approves" : "Refund an amount, or void the whole order"}</b>
-          {practice && <div className="muted">Training mode: only Return items can be practised. A plain refund or void is not offered here.</div>}
-          {!practice && refundable.length > 0 && (
-            <div className="row">
-              <label className="field">Refund from<select value={chosen?.paymentId ?? ""} onChange={(e) => { setPay(e.target.value); setAmt(""); }}>{refundable.map((p) => <option key={p.paymentId} value={p.paymentId}>{METHOD[p.method] ?? p.method} · {formatMoney(p.left)} left</option>)}</select></label>
-              <label className="field">Amount (S$)<input inputMode="decimal" value={amt} placeholder={chosen ? (chosen.left / 100).toFixed(2) : ""} onChange={(e) => setAmt(e.target.value.replace(/[^\d.]/g, ""))} /></label>
-            </div>
-          )}
+          <b>{practice ? "Why, and who approves" : "Why, and who approves. Or void the whole order"}</b>
+          {!practice && <div className="muted">There is no refund of an amount on its own: a customer who returns something goes through Return items above, and a full refund is Void whole order.</div>}
+          {practice && <div className="muted">Training mode: only Return items can be practised. Void whole order is not offered here.</div>}
           <div className="row">
             <label className="field">Why<select value={why} onChange={(e) => setWhy(e.target.value)}>{REASONS.map((r) => <option key={r}>{r}</option>)}</select></label>
             {why === "Other" && <label className="field">Say why<input maxLength={200} value={other} onChange={(e) => setOther(e.target.value)} /></label>}
@@ -205,7 +196,6 @@ export function RefundPanel({ order: o, onDone, startOpen, config }: { order: Or
             </div>
           )}
           <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-            {!practice && chosen && <button className="primary sm" disabled={!ready || busy} onClick={() => void send("refund")}>Refund {formatMoney(Math.round(Number(amt || chosen.left / 100) * 100))}</button>}
             {!practice && !voidAsk && <button className="secondary sm" disabled={!ready || busy} onClick={() => setVoidAsk(true)}>Void whole order</button>}
             {!voidAsk && <button className="secondary sm" onClick={() => setOpen(false)}>Cancel</button>}
           </div>
@@ -214,7 +204,7 @@ export function RefundPanel({ order: o, onDone, startOpen, config }: { order: Or
               Void this whole order and give back everything paid? This cannot be undone.
               <div className="row" style={{ gap: 8, marginTop: 8, justifyContent: "center" }}>
                 <button className="secondary sm" onClick={() => setVoidAsk(false)}>Keep order</button>
-                <button className="primary sm" disabled={!ready || busy} onClick={() => { setVoidAsk(false); void send("void"); }}>Void order</button>
+                <button className="primary sm" disabled={!ready || busy} onClick={() => { setVoidAsk(false); void voidOrder(); }}>Void order</button>
               </div>
             </div>
           )}

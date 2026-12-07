@@ -1421,7 +1421,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
           </ProtoDialog>
         </div>
       )}
-      {refundOpen && linked && <ProtoModal title="Refund Payments" wide onClose={() => setRefundOpen(false)}><p className="muted">Refunding returns a payment to the customer and reopens that part of its check.</p><div className="setours refundbody"><RefundPanel order={linked} config={config} onDone={() => setRefundOpen(false)} startOpen /></div><div className="actions"><button onClick={() => setRefundOpen(false)}>Done</button></div></ProtoModal>}
+      {refundOpen && linked && <ProtoModal title="Return or Void" wide onClose={() => setRefundOpen(false)}><p className="muted">A return voids the whole bill and rings the kept items up again, so the customer settles only the difference. A full refund is a void.</p><div className="setours refundbody"><RefundPanel order={linked} config={config} onDone={() => setRefundOpen(false)} startOpen /></div><div className="actions"><button onClick={() => setRefundOpen(false)}>Done</button></div></ProtoModal>}
       {done && <DoneDialog orderId={done.orderId} queue={done.queue} changeCents={done.change} totalCents={done.total} onClose={() => setDone(null)} />}
       {noteFor && (() => {
         const line = noteFor.scope === "line" ? bag.find((b) => b.key === noteFor.key) : undefined;

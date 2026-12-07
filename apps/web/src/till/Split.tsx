@@ -152,7 +152,7 @@ export function ChecksBoard(p: {
           </div>
           <div className="checks-actions">
             <button onClick={() => p.onPrint()}>Print All Checks</button>
-            <button onClick={p.onRefund} disabled={!anyPaid}>Refund Payments</button>
+            <button onClick={p.onRefund} disabled={!anyPaid}>Return or Void</button>
             <button onClick={p.onClear}>Clear Split Bills</button>
             <button className="primary" onClick={p.onClose}>Order Screen</button>
           </div>

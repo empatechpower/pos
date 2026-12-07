@@ -165,7 +165,7 @@ export function returnSimulationDoc(sim: ReturnSimulation, ctx: { merchantName: 
 }
 
 /** Money already taken on the voided bill that stays in the till and is carried onto the new sale. */
-export interface CarriedPayment { paymentId: string; method: string; tender?: string; tenderName?: string; cents: number; shiftId?: string }
+export interface CarriedPayment { paymentId: string; method: string; tender?: string; tenderName?: string; cents: number; shiftId?: string; /** A gift card's code: a later refund of the new sale goes back onto that card. */ reference?: string; /** Keep the payment's own id on the new sale (a card payment the provider knows by it, so it can still be refunded there). */ sameId?: boolean }
 
 /**
  * The new sale for the items kept (handbook section 7, step 5), as the bodies of its events in order: the server stamps them when a return
@@ -183,7 +183,7 @@ export function replacementSaleBodies(order: OrderState, sim: ReturnSimulation, 
         ...sim.kept.map((k) => { const l = k.fromLineId ? lineOf.get(k.fromLineId) : undefined; return ({ type: "ItemAdded", lineId: idOf.get(k.key)!, productId: k.productId, name: k.name, unitCents: k.unitCents, qty: k.qty, carried: true, ...(k.promoGift ? { promoGift: k.promoGift, pointsExempt: true } : {}), ...(l ? { ...(l.sku ? { sku: l.sku } : {}), pointsExempt: l.pointsExempt, bcrs: l.bcrs, ...(l.bcrsUnits ? { bcrsUnits: l.bcrsUnits } : {}), ...(l.taxInclusive !== undefined ? { taxInclusive: l.taxInclusive } : {}), ...(l.taxGroup ? { taxGroup: l.taxGroup } : {}), ...(l.options ? { options: l.options } : {}), ...(l.build ? { build: l.build } : {}), ...(l.weight ? { weight: l.weight } : {}), ...(l.channelId ? { channelId: l.channelId, ...(l.channelName ? { channelName: l.channelName } : {}), ...(l.serviceCharge !== undefined ? { serviceCharge: l.serviceCharge } : {}) } : {}) } : {}) }); }),
         ...(sim.promos.length ? [({ type: "PromotionsApplied", applied: sim.promos.map((p) => ({ ...p, lines: p.lines.map((s) => ({ lineId: idOf.get(s.lineId) ?? s.lineId, cents: s.cents })), ...(p.setLineIds ? { setLineIds: p.setLineIds.map((x) => idOf.get(x) ?? x) } : {}) })) })] : []),
         ...(order.memberId ? [({ type: "MemberAttached", memberId: order.memberId })] : []),
-        ...carry.map((c) => ({ type: "PaymentRecorded", paymentId: `carry-${key}-${c.paymentId}`.replace(/[^A-Za-z0-9-]/g, "").slice(0, 80), method: c.method, ...(c.tender ? { tender: c.tender } : {}), ...(c.tenderName ? { tenderName: c.tenderName } : {}), amountCents: c.cents, confirmed: true, note: `Carried from voided bill ${order.queueNumber ?? order.orderId.slice(0, 8)}`, ...(c.shiftId ? { shiftId: c.shiftId } : {}) })),
+        ...carry.map((c) => ({ type: "PaymentRecorded", paymentId: c.sameId ? c.paymentId : `carry-${key}-${c.paymentId}`.replace(/[^A-Za-z0-9-]/g, "").slice(0, 80), method: c.method, ...(c.reference ? { reference: c.reference } : {}), ...(c.tender ? { tender: c.tender } : {}), ...(c.tenderName ? { tenderName: c.tenderName } : {}), amountCents: c.cents, confirmed: true, note: `Carried from voided bill ${order.queueNumber ?? order.orderId.slice(0, 8)}`, ...(c.shiftId ? { shiftId: c.shiftId } : {}) })),
         ...(order.stage !== "open" && order.stage !== "cancelled" ? [({ type: "StageSet", stage: order.stage })] : []),
   ];
 }

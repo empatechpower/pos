@@ -85,7 +85,7 @@ export type OrderEventBody =
    * Money given back against one payment. Always approved by a manager (their own sign-in, or their PIN entered on the cashier's till).
    * It is kept as a negative payment, so what the order has taken is always the net.
    */
-  | { type: "RefundRecorded"; refundId: string; /** the payment it gives back */ paymentId: string; method: PaymentMethod; amountCents: Cents; reason: string; approvedBy: string; approvedByName: string; /** part of voiding the whole order */ voided?: boolean; /** The shift whose drawer the money came out of. */ shiftId?: string }
+  | { type: "RefundRecorded"; refundId: string; /** the payment it gives back */ paymentId: string; method: PaymentMethod; amountCents: Cents; reason: string; approvedBy: string; approvedByName: string; /** part of voiding the whole order */ voided?: boolean; /** On a return: the part of this money that was not given back but carried onto the new sale for the items kept. */ carriedCents?: Cents; /** The shift whose drawer the money came out of. */ shiftId?: string }
   /** The whole order called off after it was sent or paid: every payment is refunded alongside and the order is closed as cancelled. */
   | { type: "OrderVoided"; reason: string; approvedBy: string; approvedByName: string; /** A return (void-and-re-ring): the new sale for the items kept, and the code of the simulation the customer signed. */ replacedBy?: string; simulation?: string }
   /** One item taken off an order the kitchen already has (Revel's Void Items): with a reason, and who allowed it. Not on a paid order (that is a refund). */
@@ -222,7 +222,7 @@ export interface OrderState {
   /** The actual commission recorded for this order, when one was entered. */
   commission?: { cents: Cents; note?: string; at: number };
   /** Money given back, oldest first. */
-  refunds?: Array<{ refundId: string; paymentId: string; method: PaymentMethod; amountCents: Cents; reason: string; approvedBy: string; approvedByName: string; at: number; voided?: boolean }>;
+  refunds?: Array<{ refundId: string; paymentId: string; method: PaymentMethod; amountCents: Cents; reason: string; approvedBy: string; approvedByName: string; at: number; voided?: boolean; carriedCents?: Cents }>;
   /** The note on the whole order (for the kitchen and the guest check). */
   note?: string;
   /** Discounts staff gave, oldest first. */
@@ -336,7 +336,7 @@ export function reduceOrder(orderId: string, events: readonly OrderEvent[]): Ord
       case "RefundRecorded": {
         if (state.refunds?.some((r) => r.refundId === e.refundId)) break;
         const amountCents = Math.max(0, Math.round(e.amountCents));
-        (state.refunds ??= []).push({ refundId: e.refundId, paymentId: e.paymentId, method: e.method, amountCents, reason: e.reason.slice(0, 200), approvedBy: e.approvedBy, approvedByName: e.approvedByName, at: e.ts, ...(e.voided ? { voided: true } : {}) });
+        (state.refunds ??= []).push({ refundId: e.refundId, paymentId: e.paymentId, method: e.method, amountCents, reason: e.reason.slice(0, 200), approvedBy: e.approvedBy, approvedByName: e.approvedByName, at: e.ts, ...(e.voided ? { voided: true } : {}), ...(e.carriedCents && e.carriedCents > 0 ? { carriedCents: Math.round(e.carriedCents) } : {}) });
         const orig = state.payments.find((x) => x.paymentId === e.paymentId);
         state.payments.push({ paymentId: `refund:${e.refundId}`, method: e.method, amountCents: -amountCents, confirmed: true, ...(orig?.checkId ? { checkId: orig.checkId } : {}) });
         break;

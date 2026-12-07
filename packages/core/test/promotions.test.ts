@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_PRICING, voucherWindow, priceOrder, totalsLines, allocate, promoSettlement, dividedSet, splitByItem, evaluatePromotions, recommendMechanic, promotionRuns, promotionStatus, validatePromotion, zonedToEpoch, type PromoLine, type PromoMechanic, type Promotion } from "../src/index.js";
+import { DEFAULT_PRICING, voucherWindow, priceOrder, totalsLines, allocate, promoSettlement, dividedSet, splitByItem, evaluatePromotions, recommendMechanic, proposeTarget, promotionRuns, promotionStatus, validatePromotion, zonedToEpoch, type PromoLine, type PromoMechanic, type Promotion } from "../src/index.js";
 
 // Rezein Promotion Engine handbook (6 Dec 2026), section 9: the test plan's cases, with its sample prices. Totals must be exact.
 const TZ = "Asia/Singapore";
@@ -242,6 +242,13 @@ describe("S4: a promotion described in words gets a suggested mechanism", () => 
     expect(recommendMechanic("10 percent off the whole bill")?.mechanic).toEqual({ kind: "discount", scope: "bill", percent: 10 });
     expect(recommendMechanic("nasi lemak at $6")?.mechanic).toEqual({ kind: "reprice", priceCents: 600 });
     expect(recommendMechanic("something nice for regulars")).toBeNull();
+  });
+  it("proposes the pool the words point at: the drinks categories, or a product named outright; nothing when unsure", () => {
+    const menu = [{ id: "c", name: "Coffee", category: "Specialty Drinks" }, { id: "k", name: "Coke", category: "Canned Beverages" }, { id: "n", name: "Nasi Lemak", category: "Rice" }, { id: "t", name: "Kaya Toast", category: "Toast" }];
+    expect(proposeTarget("buy 2 drinks get 1 free", menu)).toEqual({ target: { categories: ["Specialty Drinks", "Canned Beverages"] }, names: ["Specialty Drinks", "Canned Beverages"] });
+    expect(proposeTarget("nasi lemak at $6", menu)).toEqual({ target: { productIds: ["n"] }, names: ["Nasi Lemak"] });
+    expect(proposeTarget("20% off coffee from 3 to 7pm", menu)?.target).toEqual({ productIds: ["c"] });
+    expect(proposeTarget("10 percent off the whole bill", menu)).toBeNull();
   });
 });
 
