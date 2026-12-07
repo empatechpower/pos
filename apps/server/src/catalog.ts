@@ -87,7 +87,7 @@ export class PgCatalogStore implements CatalogStore {
 
   private async read(q: Pick<pg.Pool, "query">): Promise<Catalog> {
     const m = this.merchantId;
-    const [meta, products, books, prices, channels, assigns, offs, catNames, zoneRows, zoneOutlets, zoneBooks, overrideRows, changeRows, promoRows] = await Promise.all([
+    const [meta, products, books, prices, channels, assigns, offs, catNames, zoneRows, zoneOutlets, zoneBooks, overrideRows, changeRows, promoRows, outletDates] = await Promise.all([
       q.query("SELECT version, default_pricebook_id FROM catalog_meta WHERE merchant_id=$1", [m]),
       q.query("SELECT barcode,id,name,category,sold_out,points_exempt,description,alt_name,options,image_version,bcrs,bcrs_units,names,builder,tax_inclusive,tax_group,stock,by_weight,extract(epoch from sell_from)*1000 AS sell_from_ms,extract(epoch from sell_until)*1000 AS sell_until_ms FROM products WHERE merchant_id=$1 ORDER BY sort", [m]),
       q.query("SELECT id,name,missing FROM pricebooks WHERE merchant_id=$1 ORDER BY name", [m]),
@@ -102,6 +102,7 @@ export class PgCatalogStore implements CatalogStore {
       q.query("SELECT id, title, product_id, pricebook_id, price_cents, starts_at, ends_at FROM price_overrides WHERE merchant_id=$1 ORDER BY starts_at, id", [m]),
       q.query("SELECT id, product_id, pricebook_id, price_cents, extract(epoch from effective_at)*1000 AS from_ms FROM price_changes WHERE merchant_id=$1 ORDER BY effective_at, id", [m]),
       q.query("SELECT data FROM promotions WHERE merchant_id=$1 ORDER BY created_at, id", [m]),
+      q.query("SELECT product_id, outlet_id, extract(epoch from sell_from)*1000 AS from_ms, extract(epoch from sell_until)*1000 AS until_ms FROM product_outlet_dates WHERE merchant_id=$1", [m]),
     ]);
     const liveCategories = new Set(products.rows.map((p) => p.category as string));
     const categoryNames: Record<string, Record<string, string>> = {};
@@ -115,6 +116,12 @@ export class PgCatalogStore implements CatalogStore {
       const book = pb.get(r.pricebook_id as string);
       if (book) book[r.product_id as string] = Number(r.price_cents);
       if (book && r.member_price_cents !== null && r.member_price_cents !== undefined) { const mb = memberBy.get(r.pricebook_id as string) ?? {}; mb[r.product_id as string] = Number(r.member_price_cents); memberBy.set(r.pricebook_id as string, mb); }
+    }
+    const datesBy = new Map<string, Record<string, { from?: number; until?: number }>>();
+    for (const r of outletDates.rows) {
+      const m2 = datesBy.get(r.product_id as string) ?? {};
+      m2[r.outlet_id as string] = { ...(r.from_ms !== null ? { from: Number(r.from_ms) } : {}), ...(r.until_ms !== null ? { until: Number(r.until_ms) } : {}) };
+      datesBy.set(r.product_id as string, m2);
     }
     return {
       version: Number(meta.rows[0].version),
@@ -141,6 +148,7 @@ export class PgCatalogStore implements CatalogStore {
           ...(p.by_weight ? { byWeight: true } : {}),
           ...(p.sell_from_ms !== null && p.sell_from_ms !== undefined ? { sellFrom: Number(p.sell_from_ms) } : {}),
           ...(p.sell_until_ms !== null && p.sell_until_ms !== undefined ? { sellUntil: Number(p.sell_until_ms) } : {}),
+          ...(datesBy.get(p.id) ? { outletSell: datesBy.get(p.id)! } : {}),
         }),
       ),
       pricebooks: books.rows.map((b) => ({ id: b.id, name: b.name, missing: b.missing, prices: pb.get(b.id)!, ...(offBy.get(b.id)?.length ? { off: offBy.get(b.id)! } : {}), ...(memberBy.get(b.id) ? { memberPrices: memberBy.get(b.id)! } : {}) })),
@@ -659,6 +667,25 @@ export class PgCatalogStore implements CatalogStore {
    * price list), except what makes an item itself: its barcode or SKU (and its variants'), its names in other languages, its dated
    * promotions. The main price becomes `priceCents`; every other price list moves by the same amount, so a takeaway premium stays.
    */
+  /**
+   * One outlet's own sale dates for an item (ms; `until` excluded). They replace the brand's dates at that outlet. `null` for both puts the
+   * outlet back to following the brand; a start with no end means sold there with no end.
+   */
+  setOutletSellDates(productId: string, outletId: string, from: number | null, until: number | null) {
+    return this.change(async (c) => {
+      const m = this.merchantId;
+      if (!(await c.query("SELECT 1 FROM products WHERE merchant_id=$1 AND id=$2", [m, productId])).rowCount) throw new ChangeError("item not found");
+      if (from !== null && until !== null && until <= from) throw new ChangeError("the item's last day of sale must come after its first");
+      if (from === null && until === null) await c.query("DELETE FROM product_outlet_dates WHERE merchant_id=$1 AND product_id=$2 AND outlet_id=$3", [m, productId, outletId]);
+      else
+        await c.query(
+          "INSERT INTO product_outlet_dates (merchant_id,product_id,outlet_id,sell_from,sell_until) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (merchant_id,product_id,outlet_id) DO UPDATE SET sell_from=EXCLUDED.sell_from, sell_until=EXCLUDED.sell_until",
+          [m, productId, outletId, from === null ? null : new Date(from), until === null ? null : new Date(until)],
+        );
+      return { productId, outletId };
+    });
+  }
+
   cloneProduct(fromId: string, name: string, priceCents: number) {
     return this.change(async (c) => {
       const m = this.merchantId;
@@ -686,6 +713,7 @@ export class PgCatalogStore implements CatalogStore {
       }
       await c.query("INSERT INTO pricebook_off (merchant_id,pricebook_id,product_id) SELECT merchant_id,pricebook_id,$3 FROM pricebook_off WHERE merchant_id=$1 AND product_id=$2", [m, fromId, id]);
       await c.query("INSERT INTO product_costs (merchant_id,product_id,cost_cents) SELECT merchant_id,$3,cost_cents FROM product_costs WHERE merchant_id=$1 AND product_id=$2", [m, fromId, id]);
+      await c.query("INSERT INTO product_outlet_dates (merchant_id,product_id,outlet_id,sell_from,sell_until) SELECT merchant_id,$3,outlet_id,sell_from,sell_until FROM product_outlet_dates WHERE merchant_id=$1 AND product_id=$2", [m, fromId, id]);
       // Each outlet's switches for it (off there, sold out there...) and its own time windows.
       const touched = (await c.query("INSERT INTO outlet_menu_overrides (merchant_id,outlet_id,product_id,data) SELECT merchant_id,outlet_id,$3,data FROM outlet_menu_overrides WHERE merchant_id=$1 AND product_id=$2 RETURNING outlet_id", [m, fromId, id])).rows.map((r) => r.outlet_id as string);
       for (const o of (await c.query("SELECT id, windows FROM outlets WHERE merchant_id=$1 AND windows IS NOT NULL", [m])).rows) {

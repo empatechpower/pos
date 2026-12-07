@@ -1,5 +1,6 @@
 import { staffFetch } from "./auth";
 import { isTraining } from "./training";
+import { approveOffline, rememberApprover } from "./offlineApproval";
 
 /** What a cashier may do alone before a manager has to approve. Kept so the till still knows it offline. */
 export interface DiscountPolicy { cashierMaxPercent: number; cashierMaxAmountCents: number; overrideNeedsManager: boolean; /** The shop's own reasons for a discount; missing = the built-in list. */ reasons?: string[] }
@@ -22,14 +23,17 @@ const ERRORS: Record<string, string> = {
   approver_locked: "That manager is locked out for a few minutes after too many wrong PINs.",
   approver_cannot_approve: "That person may not allow this either.",
 };
-/** Check a manager's code and PIN with the server (needs a connection). */
+/** Check a manager's code and PIN with the server; with no connection, on this till itself for a manager it has seen before (offlineApproval.ts). */
 export async function askApproval(code: string, pin: string, purpose: string, permission = "discount.approve"): Promise<{ ok: true; approver: Approver } | { ok: false; error: string }> {
   // Practice: any code and PIN stand in for a manager, so the steps can be rehearsed; nothing is checked or recorded.
   if (isTraining()) return code.trim() && pin ? { ok: true, approver: { id: "practice", name: "Manager (practice)" } } : { ok: false, error: "Enter a manager code and PIN to practise." };
   const r = await staffFetch("/api/approvals", { method: "POST", body: { approverCode: code.trim(), approverPin: pin, purpose, permission } });
-  if (!("res" in r)) return { ok: false, error: r.problem };
+  if (!("res" in r)) return r.offline ? approveOffline(code, pin, permission, purpose) : { ok: false, error: r.problem };
+  // A server that is down or restarting is no answer either.
+  if (r.res.status >= 502 && r.res.status <= 504) return approveOffline(code, pin, permission, purpose);
   const j = (await r.res.json().catch(() => ({}))) as { approver?: Approver; error?: string };
-  return r.res.ok && j.approver ? { ok: true, approver: j.approver } : { ok: false, error: ERRORS[j.error ?? ""] ?? "Could not check that approval. Try again." };
+  if (r.res.ok && j.approver) { void rememberApprover(code, pin, j.approver, [permission]); return { ok: true, approver: j.approver }; }
+  return { ok: false, error: ERRORS[j.error ?? ""] ?? "Could not check that approval. Try again." };
 }
 
 /** Does a cashier need a manager for this? Managers and owners never do. */

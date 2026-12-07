@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { PRESETS } from "@pos/core";
+import { PRESETS, menuFor, type Catalog } from "@pos/core";
 import { buildApp } from "../src/app.js";
 import { createStaff } from "../src/auth.js";
 import { PgCatalogStore } from "../src/catalog.js";
@@ -168,3 +168,40 @@ describe("per-outlet menus on the server", () => {
     expect((await call(`/api/outlets/EV/menu/${teaId}`, { method: "PUT", body: { soldOut: true } })).status).toBe(401);
   });
 });
+
+describe("each outlet's own sale dates for an item (TengSern, 6 Dec 2026)", () => {
+  const day = 86_400_000;
+  /** What a phone shows: the outlet's menu as sent, run through the same lookup the phone uses. */
+  const names = async (outlet: string) => { const m = await menuOf(outlet); return menuFor((m.catalog ?? m) as Catalog, { outletId: outlet, channelId: "take-away" }).map((i) => i.name); };
+  const set = (outletId: string, sellFrom: number | null, sellUntil: number | null, staff = owner) => call(`/api/catalog/products/${dateId}/outlet-dates`, { method: "PUT", body: { outletId, sellFrom, sellUntil }, staff });
+
+  let dateId = "";
+  beforeAll(async () => {
+    expect((await call("/api/catalog/products", { body: { name: "Mooncake Tea", category: "Drinks", priceCents: 300 }, staff: owner })).status).toBe(200);
+    const c = (await call("/api/catalog")).json as Catalog;
+    dateId = c.products.find((x) => x.name === "Mooncake Tea")!.id;
+    // CBD has its own price list (an earlier test): the item needs a price there to be on CBD's menu at all.
+    for (const a of c.assignments.filter((x) => x.outletId === "CBD")) expect((await call(`/api/catalog/pricebooks/${a.pricebookId}/prices/${dateId}`, { method: "PUT", body: { priceCents: 320 }, staff: owner })).status).toBe(200);
+  });
+
+  it("an outlet's manager sets their own outlet's dates and nobody else's; the online menu and orders follow at that outlet only", async () => {
+    expect(await names("EV")).toContain("Mooncake Tea");
+    // Eve manages EV only: CBD is outside her scope, EV is hers.
+    expect((await set("CBD", Date.now() + day, null, evMgr)).status).toBe(403);
+    expect((await set("NOWHERE", Date.now() + day, null)).status).toBe(404);
+    expect((await set("EV", Date.now() + 2 * day, Date.now() + day, evMgr)).status).toBe(400); // the end before the start
+    expect((await set("EV", Date.now() + day, null, evMgr)).status).toBe(200); // on sale at EV from tomorrow, with no end
+    expect(await names("EV")).not.toContain("Mooncake Tea");
+    expect(await names("CBD")).toContain("Mooncake Tea");
+    expect((await order("EV", dateId)).status).not.toBe(200);
+    expect((await order("CBD", dateId)).status).toBe(200);
+    const product = ((await call("/api/catalog")).json.products as Array<{ id: string; outletSell?: object }>).find((x) => x.id === dateId)!;
+    expect(Object.keys(product.outletSell ?? {})).toEqual(["EV"]); // every till has it, so it also holds offline
+    // back to following the brand
+    expect((await set("EV", null, null, evMgr)).status).toBe(200);
+    expect(await names("EV")).toContain("Mooncake Tea");
+    const entries = (await call("/api/audit", { staff: owner })).json.entries as Array<{ action: string; detail?: { outlet?: string } }>;
+    expect(entries.some((e) => e.action === "catalog.outlet_dates" && e.detail?.outlet === "EV")).toBe(true);
+  });
+});
+

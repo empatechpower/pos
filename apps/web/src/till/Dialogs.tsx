@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { formatMoney } from "@pos/core";
+import { judgeOffline } from "../offlineVouchers";
+import { VOUCHER_MESSAGES, formatMoney } from "@pos/core";
 import { ProtoDialog } from "../proto/ProtoDialog";
 import { staffFetch } from "../auth";
 import type { HeldOrder } from "./types";
@@ -322,6 +323,17 @@ export function CouponDialog({ current, subtotalCents, memberId, onSet, onClose,
           setCode(""); return setMsg(`Voucher ${vj.code} added: ${formatMoney(vj.amountCents ?? 0)} off. Scan another, or close.`);
         }
         if (vj.reason && vj.reason !== "unknown") { setBusy(false); return setMsg(vj.message ?? "That voucher cannot be used."); }
+      } else if (v.offline) {
+        // No connection: the code is judged from the vouchers this till holds since its last sync, by the server's own rules.
+        setBusy(false);
+        const j = judgeOffline(code.trim(), vouchers.map((x) => x.code));
+        if (j.ok) {
+          if (vouchers.some((x) => x.code === j.voucher.code)) return setMsg("That voucher is already on this order.");
+          onVoucher({ code: j.voucher.code, amountCents: j.voucher.amountCents, title: j.voucher.name ?? "Voucher", promotionId: j.voucher.promotionId, ...(j.supplierCents ? { supplierCents: j.supplierCents } : {}), ...(j.voucher.funderName ? { funderName: j.voucher.funderName } : {}) });
+          setCode(""); return setMsg(`Voucher ${j.voucher.code} added: ${formatMoney(j.voucher.amountCents)} off (checked on this till: no connection). Scan another, or close.`);
+        }
+        if (j.reason === "unknown") return setMsg("No connection, and this till does not hold a voucher with that code. A voucher issued at another till since this one last synced, or a promo code, needs the connection.");
+        return setMsg(j.reason === "not_valid_yet" && j.validFrom ? `${VOUCHER_MESSAGES.not_valid_yet} It can be used from ${new Date(j.validFrom).toLocaleDateString("en-SG", { timeZone: "Asia/Singapore", day: "numeric", month: "short" })}.` : VOUCHER_MESSAGES[j.reason]);
       }
     }
     const r = await staffFetch("/api/promos/check", { body: { code: code.trim(), subtotalCents, memberId } });

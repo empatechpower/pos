@@ -2,7 +2,7 @@ import cors from "@fastify/cors";
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { mixProfit, outletCodeProblem, withTaxPack, isTaxCountry, TAX_PACKS, DEFAULT_COUNTRY, cleanTenderRounding, taxPackFor, type BuilderSpec, guestCheck, plainText, receipt, type OrderState, replacementSaleBodies, type PrintContext, commissionOf, tabPaymentReceipt, type ProductStock, validateProductStock, isTimeZone, validCoordinates, validateOutletOverride, validateWindows, type MenuWindows, confirmedPaid, hourly, isFullyPaid, productMix, summarize, menuFor, newId, orderTotals, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type ChannelKind, type OptionGroup, type OrderEvent, cleanPromotion, type Promotion, simulateReturn, simulationCode, returnSimulationDoc, promoSettlement } from "@pos/core";
+import { formatMoney, mixProfit, outletCodeProblem, withTaxPack, isTaxCountry, TAX_PACKS, DEFAULT_COUNTRY, cleanTenderRounding, taxPackFor, type BuilderSpec, guestCheck, plainText, receipt, type OrderState, replacementSaleBodies, type PrintContext, commissionOf, tabPaymentReceipt, type ProductStock, validateProductStock, isTimeZone, validCoordinates, validateOutletOverride, validateWindows, type MenuWindows, confirmedPaid, hourly, isFullyPaid, productMix, summarize, menuFor, newId, orderTotals, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type ChannelKind, type OptionGroup, type OrderEvent, cleanPromotion, type Promotion, simulateReturn, simulationCode, returnSimulationDoc, promoSettlement } from "@pos/core";
 import { canDo, permissionsOf, PERMISSION_OPTIONS, loadRolePermissions, rolePermissions, saveRolePermissions, setRolePermissions, CASHIER_TOPUP_LIMIT_CENTS, audit, checkStaffPin, authenticate, authenticateAgent, can, createAgent, createConnectCode, redeemConnectCode, createStaff, listAgents, login, loginByPhone, logout, normalisePhone, setStaffPhone, recentAudit, revokeAgent, type Permission, type Role, type Staff, checkStaffBy, customRoles, setCustomRoles } from "./auth.js";
 import type { CatalogStore, ChangeResult, PgCatalogStore } from "./catalog.js";
 import type { Db } from "./db/pool.js";
@@ -20,7 +20,7 @@ import { TabError, TabService } from "./tabs.js";
 import { registerTabRoutes } from "./tabRoutes.js";
 import { allPaynowConfigs, AmountNotAllowed, issueQr, loadPaynow, loadPaynowOverrides, savePaynow, savePaynowOverride } from "./paynow.js";
 import { alertVerified } from "./paynowMatcher.js";
-import { VOUCHER_MESSAGES, issueVouchers, judgeVoucher, redeemVouchers, voidVouchersOf } from "./vouchers.js";
+import { VOUCHER_MESSAGES, adoptTillVoucher, issueVouchers, judgeVoucher, knownVouchers, redeemVouchers, settleTillRedemption, voidVouchersOf } from "./vouchers.js";
 import { applyOption, cleanSignin, loadKiosk, loadSignin, saveSignin, OPTION_KEYS, optionsOf, saveKiosk, saveSetting , validServiceRatePct } from "./settings.js";
 import { openShiftOf, registerShifts } from "./shifts.js";
 import { registerFloor } from "./floor.js";
@@ -386,11 +386,36 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
         } catch (err) { app.log.error({ err }, "could not issue vouchers"); }
       }
     }
+    // Vouchers a till handled by itself while offline (handbook section 10). One it issued is written to the table if the order earned it;
+    // one it used is marked used, and if it had already been used elsewhere meanwhile the sale stands and the managers are told.
+    if (db) for (const a of added) {
+      const e = a.event as unknown as { type: string; deviceId: string; orderId: string; code?: string; promotionId?: string; validFrom?: number; validTo?: number; amountCents?: number };
+      if (e.deviceId === "server" || e.deviceId === "shop") continue;
+      try {
+        if (e.type === "VoucherIssued") {
+          const order = reduceOrder(e.orderId, await store.eventsForOrder(e.orderId));
+          const how = order && !order.voided && order.stage !== "cancelled" && isFullyPaid(order, configFor((await store.outletOfOrder?.(e.orderId)) ?? outletId)) ? await adoptTillVoucher(db, merchantId, order, e) : "not_earned";
+          await audit(db, merchantId, null, "voucher.issued_offline", { orderId: e.orderId, code: e.code, promotionId: e.promotionId, deviceId: e.deviceId, result: how });
+        } else if (e.type === "VoucherRedeemed") {
+          const r = await settleTillRedemption(db, merchantId, e.code, e.orderId);
+          if (!r.ok) {
+            await audit(db, merchantId, null, "voucher.conflict", { orderId: e.orderId, code: e.code, amountCents: e.amountCents ?? null, deviceId: e.deviceId, status: r.status, usedOrderId: r.usedOrderId ?? null });
+            const order = reduceOrder(e.orderId, await store.eventsForOrder(e.orderId));
+            await tellManagers(`Voucher ${String(e.code)} was taken on order ${order?.queueNumber ?? e.orderId.slice(0, 8)} by a till that was offline, but it ${r.status === "used" ? "had already been used on another order" : r.status === "voided" ? "had been voided" : "is not known"}. The sale stands${e.amountCents ? ` (${formatMoney(e.amountCents)} was taken off)` : ""}; please check it.`).catch(() => undefined);
+          }
+        }
+      } catch (err) { app.log.error({ err }, "could not settle a till's voucher"); }
+    }
     // Points spent at the till are remembered against the order, so cancelling it gives them back.
     if (db) for (const a of added) if (a.event.type === "PointsRedeemed" && a.event.points > 0) await db.query("UPDATE member_orders SET points_redeemed = GREATEST(points_redeemed, $3) WHERE order_id=$1 AND merchant_id=$2", [a.event.orderId, merchantId, Math.round(a.event.points)]).catch(() => undefined);
     const touched = [...new Set(added.map((a) => a.event.orderId))];
     // A cancelled order gives its promo code use back.
     for (const a of added) if (db && a.event.type === "StageSet" && a.event.stage === "cancelled") await releasePromo(db, merchantId, a.event.orderId).catch(() => undefined);
+    // A return a till carried out by itself while offline (web RefundPanel): the same audit entry the server writes for its own.
+    if (db) for (const a of added) {
+      const e = a.event as unknown as Record<string, unknown>;
+      if (e.type === "OrderVoided" && e.simulation && e.deviceId !== "server") await audit(db, merchantId, null, "order.return", { orderId: e.orderId, newOrderId: e.replacedBy ?? null, simulation: e.simulation, signed: e.signed === true, reason: e.reason, approvedBy: e.approvedBy, approvedByName: e.approvedByName, by: e.byName ?? null, offline: true, deviceId: e.deviceId }).catch(() => undefined);
+    }
     // Every discount and hand-changed price is written to the audit log: who gave it, who approved it, why.
     if (db) for (const a of added) {
       const e = a.event as unknown as Record<string, unknown>;
@@ -841,6 +866,12 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     await ingest(events, outlet);
     await audit(db, merchantId, req.staff!.id, "order.void", { orderId: order.orderId, reason, approvedBy: ap.id, refundedCents: events.length - 1 > 0 ? order.payments.filter((x) => x.confirmed && x.amountCents > 0).reduce((n, x) => n + x.amountCents, 0) : 0, manual });
     return { ok: true, manual };
+  });
+
+  /** The vouchers a till keeps so it can judge a code by itself while offline (fetched at each sync). */
+  app.get("/api/vouchers/known", { preHandler: needs("wallet.spend") }, async (_req, reply) => {
+    if (!db) return reply.code(503).send({ error: "needs_a_database" });
+    return { vouchers: await knownVouchers(db, merchantId, Date.now()), at: Date.now() };
   });
 
   /** Vouchers at the till: is this code good for this transaction (and why not), and use them on an order, all or none. */
@@ -1663,6 +1694,22 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       if (!r.ok) return reply.code(r.problems.some((x) => /not found/.test(x)) ? 404 : 409).send({ error: "not_cloned", problems: r.problems });
       await audit(db, merchantId, req.staff!.id, "catalog.clone", { from: req.params.id, to: r.detail.id, name, priceCents: price });
       return { ok: true, id: r.detail.id, version: r.version };
+    });
+    /**
+     * One outlet's own sale dates for an item: each outlet manages its own (TengSern, 6 Dec 2026). They replace the brand's dates there.
+     * Both null = follow the brand again. Staff tied to an outlet or franchise can only set their own outlets'.
+     */
+    app.put<{ Params: { id: string }; Body: { outletId?: string; sellFrom?: number | null; sellUntil?: number | null } }>("/api/catalog/products/:id/outlet-dates", manage, async (req, reply) => {
+      const b = req.body ?? {};
+      const outletId = String(b.outletId ?? "");
+      if (!outletAllowed(await visibleOutletIds(db, merchantId, req.staff!), outletId)) return reply.code(403).send({ error: "outside_your_scope" });
+      if (!(await listOutlets(db, merchantId)).some((o) => o.id === outletId)) return reply.code(404).send({ error: "outlet_not_found" });
+      const when = (v: unknown) => v === null || v === undefined || (typeof v === "number" && Number.isFinite(v) && v > 0);
+      if (!when(b.sellFrom) || !when(b.sellUntil)) return reply.code(400).send({ error: "sellFrom and sellUntil are moments in milliseconds, or null" });
+      const r = await catalogAdmin.setOutletSellDates(req.params.id, outletId, b.sellFrom ?? null, b.sellUntil ?? null);
+      if (!r.ok) return reply.code(r.problems.some((x) => /not found/.test(x)) ? 404 : 400).send({ error: "not_changed", problems: r.problems });
+      await audit(db, merchantId, req.staff!.id, "catalog.outlet_dates", { productId: req.params.id, outlet: outletId, sellFrom: b.sellFrom ?? null, sellUntil: b.sellUntil ?? null });
+      return { ok: true, version: r.version };
     });
     app.post<{ Body: { id?: string; name?: string; category?: string; soldOut?: boolean; pointsExempt?: boolean; bcrs?: boolean; priceCents?: number; description?: string; altName?: string; names?: Record<string, string>; builder?: BuilderSpec | null; taxInclusive?: boolean | null; taxGroup?: string | null; stock?: ProductStock | null; options?: OptionGroup[]; byWeight?: boolean; bcrsUnits?: number; sellFrom?: number | null; sellUntil?: number | null } }>(
       "/api/catalog/products",

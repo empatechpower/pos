@@ -63,6 +63,18 @@ export interface Product {
   /** Sold only from / until these moments (ms; until excluded): a seasonal item. Outside them it is not sold anywhere. */
   sellFrom?: number;
   sellUntil?: number;
+  /**
+   * An outlet's own dates for this item, by outlet id: each outlet manages its own. Where an outlet has an entry, it replaces the brand's
+   * dates above at that outlet (no `until` = sold there with no end). Outlets without one follow the brand's.
+   */
+  outletSell?: Record<string, { from?: number; until?: number }>;
+}
+
+/** The dates an item is sold between at one outlet: the outlet's own when it has set them, otherwise the brand's. */
+export function sellDatesAt(p: Pick<Product, "sellFrom" | "sellUntil" | "outletSell">, outletId: string | undefined): { from?: number; until?: number; own: boolean } {
+  const o = outletId !== undefined ? p.outletSell?.[outletId] : undefined;
+  if (o) return { ...(o.from !== undefined ? { from: o.from } : {}), ...(o.until !== undefined ? { until: o.until } : {}), own: true };
+  return { ...(p.sellFrom !== undefined ? { from: p.sellFrom } : {}), ...(p.sellUntil !== undefined ? { until: p.sellUntil } : {}), own: false };
 }
 
 export interface Pricebook {
@@ -205,9 +217,9 @@ export function resolvePrice(catalog: Catalog, productId: string, ctx: PriceCont
   if (!book || !Object.prototype.hasOwnProperty.call(book.prices, productId)) return null;
   if (book.off?.includes(productId)) return null;
   const at = ctx.at ?? Date.now();
-  // A seasonal item outside its dates is not sold.
+  // A seasonal item outside its dates is not sold. An outlet's own dates for it come before the brand's.
   const p = product ?? catalog.products.find((x) => x.id === productId);
-  if (p && ((p.sellFrom !== undefined && at < p.sellFrom) || (p.sellUntil !== undefined && at >= p.sellUntil))) return null;
+  if (p) { const d = sellDatesAt(p, ctx.outletId); if ((d.from !== undefined && at < d.from) || (d.until !== undefined && at >= d.until)) return null; }
   // The price list's price, or the latest price change for it that has taken effect.
   let base = book.prices[productId]!;
   let since = -Infinity;

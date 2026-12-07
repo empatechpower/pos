@@ -62,4 +62,29 @@ export function registerDiscountPolicy(app: FastifyInstance, d: { db: Db; mercha
     await audit(db, merchantId, req.staff!.id, "approval.given", { approvedBy: v.row.id, approverName: v.row.name, permission, purpose: String(req.body?.purpose ?? "").slice(0, 60) });
     return { ok: true, approver: { id: v.row.id, name: v.row.name } };
   });
+
+  /**
+   * Approvals a till gave while it was offline (it checked the manager's PIN itself: web offlineApproval.ts), reported at its next sync so
+   * they are in the audit log like any other, marked as given offline. The approver must still exist and still hold the permission;
+   * one that does not is recorded as such, so a manager sees it.
+   */
+  app.post<{ Body: { approvals?: Array<{ approvedBy?: string; approverName?: string; permission?: string; purpose?: string; at?: number }> } }>("/api/approvals/offline", { preHandler: needs("wallet.spend") }, async (req) => {
+    const list = Array.isArray(req.body?.approvals) ? req.body!.approvals!.slice(0, 200) : [];
+    const staff = await approversOf(db, merchantId);
+    for (const a of list) {
+      const who = staff.find((s) => s.id === a?.approvedBy || s.code.toLowerCase() === String(a?.approvedBy ?? "").toLowerCase());
+      const permission = String(a?.permission ?? "").slice(0, 40);
+      await audit(db, merchantId, req.staff!.id, "approval.given_offline", { approvedBy: String(a?.approvedBy ?? "").slice(0, 80), approverName: who?.name ?? String(a?.approverName ?? "").slice(0, 80), permission, purpose: String(a?.purpose ?? "").slice(0, 60), at: Number.isFinite(a?.at) ? a!.at : null, device: req.device?.name ?? null, stillAllowed: !!who && who.perms.includes(permission) });
+    }
+    return { ok: true, recorded: list.length };
+  });
+
+  /** Who may approve what (never a PIN, or anything a PIN could be worked out from): a till uses it to forget managers who have left or lost the permission. */
+  app.get("/api/approvers", { preHandler: needs("wallet.spend") }, async () => ({ approvers: (await approversOf(db, merchantId)).map((s) => ({ id: s.id, code: s.code, perms: s.perms })) }));
+}
+
+const APPROVALS = ["discount.approve", "tax.remove", "drawer.cash", "order.refund"] as const;
+async function approversOf(db: Db, merchantId: string): Promise<Array<{ id: string; code: string; name: string; perms: string[] }>> {
+  const rows = (await db.query("SELECT * FROM staff WHERE merchant_id=$1 AND active", [merchantId])).rows;
+  return rows.map((r) => ({ id: r.id as string, code: r.code as string, name: r.name as string, perms: APPROVALS.filter((p) => canDo(r, p)) })).filter((s) => s.perms.length);
 }

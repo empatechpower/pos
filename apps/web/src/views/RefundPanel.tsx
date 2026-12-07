@@ -1,6 +1,9 @@
 import { useState } from "react";
-import { formatMoney, newId, plainText, replacementSaleBodies, returnSimulationDoc, simulateReturn, simulationCode, type BusinessConfig, type Catalog, type OrderEventBody, type OrderState, type ReturnSimulation } from "@pos/core";
+import { formatMoney, newId, plainText, replacementSaleBodies, returnSimulationDoc, simulateReturn, simulationCode, type BusinessConfig, type CarriedPayment, type Catalog, type OrderEventBody, type OrderState, type ReturnSimulation } from "@pos/core";
 import { record } from "../db";
+import { cachedCatalog } from "../sync";
+import { askApproval } from "../discountPolicy";
+import { currentShiftId } from "../shift";
 import { hasPerm, staffFetch, useStaff } from "../auth";
 import { isTraining } from "../training";
 import { logView } from "../orderViews";
@@ -35,6 +38,19 @@ const ERRORS: Record<string, string> = {
  * Giving money back on an order: refund part or all of one payment, or void the whole order. A reason is always asked for, and a manager always
  * approves: a signed-in manager does it themselves, a cashier types a manager's code and PIN. Every refund records who approved and why.
  */
+/** With no connection the server cannot send the slip to the receipt printer: it goes to this device's own print dialog. */
+function printSlip(lines: string[]) {
+  const w = window.open("", "_blank", "width=420,height=640");
+  if (!w) return;
+  w.document.title = "Return simulation";
+  const pre = w.document.createElement("pre");
+  pre.style.cssText = "font: 12px/1.35 ui-monospace, Menlo, monospace; margin: 12px;";
+  pre.textContent = lines.join("\n");
+  w.document.body.appendChild(pre);
+  w.focus();
+  w.print();
+}
+
 export function RefundPanel({ order: o, onDone, startOpen, config }: { order: OrderState; onDone?: () => void; /** The shop's rules: needed to work a return out on the device in training mode. */ config?: BusinessConfig; /** Show the form at once (the till's Refund Payments dialog), not behind a "Refund or void" button. */ startOpen?: boolean }) {
   const staff = useStaff();
   const [open, setOpen] = useState(!!startOpen);
@@ -52,6 +68,12 @@ export function RefundPanel({ order: o, onDone, startOpen, config }: { order: Or
   /** Training mode: a return is worked out and carried out on this device only, in the practice store. Nothing reaches the server, no money moves, nothing prints. */
   const practice = isTraining();
   const [practiceSim, setPracticeSim] = useState<ReturnSimulation | null>(null);
+  /**
+   * No connection (handbook section 10: the refund cases must also pass offline after a sync): the till works the return out from the
+   * menu it holds and carries it through itself. The void, the new sale and the money go up at the next sync like any other order.
+   */
+  const [offline, setOffline] = useState(false);
+  const local = practice || offline;
   if (!staff || (practice && !config)) return null;
   const needsManager = !hasPerm(staff, "order.refund");
   const reason = why === "Other" ? other.trim() : why;
@@ -63,22 +85,33 @@ export function RefundPanel({ order: o, onDone, startOpen, config }: { order: Or
   /** Step 1: the simulation. Nothing is voided, refunded or charged. `print` sends the slip the customer signs to the receipt printer. */
   async function simulate(print: boolean) {
     setBusy(true); setMsg("");
-    if (practice) {
-      const catalog = (await fetch("/api/catalog").then((x) => (x.ok ? x.json() : null)).catch(() => null)) as Catalog | null;
+    const simulateHere = async (viaOffline: boolean) => {
+      const catalog = viaOffline ? cachedCatalog() : ((await fetch("/api/catalog").then((x) => (x.ok ? x.json() : null)).catch(() => null)) as Catalog | null) ?? cachedCatalog();
       setBusy(false);
-      if (!catalog) return setMsg("The menu could not be read. Check the connection and try again.");
+      if (!catalog || !config) return setMsg("The menu could not be read. Check the connection and try again.");
+      if (viaOffline) {
+        // Money this till cannot give back or keep by itself needs the server.
+        const stuck = o.payments.find((x) => x.confirmed && x.amountCents > 0 && (x.tender === "giftcard" || x.paymentId.startsWith("yeahpay:")));
+        if (stuck) return setMsg(`No connection. This bill was paid ${stuck.tender === "giftcard" ? "with a gift card" : "by card through YeahPay"}, which can only be returned when the till is online. Try again when the connection is back.`);
+      }
       const r = simulateReturn(o, returns, catalog, config!, { outletId: config!.outletName, at: Date.now() });
       if (!r.ok) return setMsg(ERRORS[r.error] ?? "Could not work that out. Try again.");
       const code = simulationCode(r.sim.fingerprint);
       setPracticeSim(r.sim);
       setSim({ simulation: r.sim, code, text: plainText(returnSimulationDoc(r.sim, { merchantName: config!.name, outletName: config!.outletName, now: Date.now(), billNo: o.queueNumber }), 42) });
       setSigned(false);
-      if (print) setMsg("Nothing prints in training mode. In real use this slip prints for the customer to read and sign.");
-      return;
-    }
+      if (viaOffline) {
+        setOffline(true);
+        if (print) printSlip(plainText(returnSimulationDoc(r.sim, { merchantName: config!.name, outletName: config!.outletName, now: Date.now(), billNo: o.queueNumber }), 42));
+        setMsg(print ? "No connection: the simulation was sent to this device's own print dialog. Ask the customer to read and sign it." : "No connection: this return is worked out on this till and will be sent up when it is back online. Print the simulation for the customer to sign.");
+      } else if (print) setMsg("Nothing prints in training mode. In real use this slip prints for the customer to read and sign.");
+    };
+    if (practice) return simulateHere(false);
+    if (offline) return simulateHere(true);
     const r = await staffFetch(`/api/orders/${o.orderId}/return/simulate`, { method: "POST", body: { returns, print } });
+    if (!("res" in r)) { if (r.offline) return simulateHere(true); setBusy(false); return setMsg(r.problem); }
+    if (r.res.status >= 502 && r.res.status <= 504) return simulateHere(true);
     setBusy(false);
-    if (!("res" in r)) return setMsg(r.problem);
     const j = (await r.res.json().catch(() => ({}))) as NonNullable<typeof sim> & { error?: string; queued?: number };
     if (!r.res.ok) return setMsg(ERRORS[j.error ?? ""] ?? "Could not work that out. Try again.");
     setSim(j); setSigned(false);
@@ -88,39 +121,48 @@ export function RefundPanel({ order: o, onDone, startOpen, config }: { order: Or
   async function execute() {
     if (!sim) return;
     setBusy(true); setMsg("");
-    if (practice) {
+    if (local) {
       // The same gates as the real thing: the signature, a reason, and a manager (their code and PIN are checked, as for a discount).
       let approver = { id: staff!.code, name: staff!.name };
-      if (needsManager) {
+      if (needsManager && practice) {
         const a = await staffFetch("/api/approvals", { method: "POST", body: { approverCode: code.trim(), approverPin: pin, permission: "order.refund", purpose: "Practice return (training mode)" } });
         if (!("res" in a)) { setBusy(false); return setMsg(a.problem); }
         const aj = (await a.res.json().catch(() => ({}))) as { error?: string; approver?: { id: string; name: string } };
         if (!a.res.ok || !aj.approver) { setBusy(false); return setMsg(ERRORS[aj.error ?? ""] ?? "A manager has to approve this."); }
         approver = aj.approver;
+      } else if (needsManager) {
+        // Offline (or the server just came back): the manager's PIN is checked by the server if it answers, otherwise on this till.
+        const a = await askApproval(code, pin, `Return ${sim.code}`, "order.refund");
+        if (!a.ok) { setBusy(false); return setMsg(a.error); }
+        approver = a.approver;
       }
+      const shiftId = currentShiftId();
       const s = practiceSim!;
       const key = newId();
       const newOrderId = s.kept.length ? newId() : undefined;
-      // Practice money is all "by hand": what the new sale needs is carried onto it, the rest is handed back.
+      // What the new sale needs is carried onto it from the money already taken; the rest goes back: by hand, except member credit, which
+      // the server returns to the member's wallet when this till's work reaches it.
       let room = s.newTotalCents;
-      const carry: Array<{ paymentId: string; method: string; tender?: string; tenderName?: string; cents: number }> = [];
+      const carry: CarriedPayment[] = [];
       const handBack: Array<{ method: string; amountCents: number }> = [];
+      let creditBack = 0;
       for (const p of o.payments.filter((x) => x.confirmed && x.amountCents > 0)) {
         const left = p.amountCents - (o.refunds ?? []).filter((r) => r.paymentId === p.paymentId).reduce((n, r) => n + r.amountCents, 0);
         if (left <= 0) continue;
         const kept = Math.min(left, room);
         room -= kept;
-        if (kept > 0) carry.push({ paymentId: p.paymentId, method: p.method, ...(p.tender ? { tender: p.tender } : {}), ...(p.tenderName ? { tenderName: p.tenderName } : {}), cents: kept });
-        if (left - kept > 0) handBack.push({ method: p.method, amountCents: left - kept });
-        await record(o.orderId, { type: "RefundRecorded", refundId: `${key}-${p.paymentId}`.replace(/[^A-Za-z0-9-]/g, "").slice(0, 64), paymentId: p.paymentId, method: p.method, amountCents: left, reason, approvedBy: approver.id, approvedByName: approver.name, voided: true } as unknown as OrderEventBody);
+        if (kept > 0) carry.push({ paymentId: p.paymentId, method: p.method, ...(p.tender ? { tender: p.tender } : {}), ...(p.tenderName ? { tenderName: p.tenderName } : {}), ...(p.reference ? { reference: p.reference } : {}), cents: kept, ...(shiftId ?? p.shiftId ? { shiftId: shiftId ?? p.shiftId } : {}) });
+        if (left - kept > 0) { if (p.method === "credit" && !practice) creditBack += left - kept; else handBack.push({ method: p.method, amountCents: left - kept }); }
+        await record(o.orderId, { type: "RefundRecorded", refundId: `${key}-${p.paymentId}`.replace(/[^A-Za-z0-9-]/g, "").slice(0, 64), paymentId: p.paymentId, method: p.method, amountCents: left, reason, approvedBy: approver.id, approvedByName: approver.name, voided: true, ...(kept > 0 ? { carriedCents: kept } : {}), ...(shiftId ?? p.shiftId ? { shiftId: shiftId ?? p.shiftId } : {}) } as unknown as OrderEventBody);
       }
-      await record(o.orderId, { type: "OrderVoided", reason, approvedBy: approver.id, approvedByName: approver.name, simulation: sim.code, ...(newOrderId ? { replacedBy: newOrderId } : {}) } as unknown as OrderEventBody);
+      await record(o.orderId, { type: "OrderVoided", reason, approvedBy: approver.id, approvedByName: approver.name, simulation: sim.code, ...(newOrderId ? { replacedBy: newOrderId } : {}), ...(offline ? { offline: true, signed: true, byName: staff!.name } : {}) } as unknown as OrderEventBody);
       if (newOrderId) for (const body of replacementSaleBodies(o, s, { key, gstOn: config!.pricing.gstOn, serviceRate: config!.pricing.serviceRate, carry })) await record(newOrderId, body as unknown as OrderEventBody);
       setBusy(false); setPin("");
       const due = Math.max(0, s.newTotalCents - carry.reduce((n, c) => n + c.cents, 0));
       const by = handBack.map((m) => `${formatMoney(m.amountCents)} ${METHOD[m.method]?.toLowerCase() ?? m.method}`).join(" and ");
-      setMsg(`Practice return done (${sim.code}). The old bill is voided${newOrderId ? " and a new bill was made for the items kept" : ""}.${by ? ` In real use you would give back ${by} by hand.` : ""}${due ? ` The customer would top up ${formatMoney(due)} on the new bill.` : ""} Nothing was recorded in the real system.`);
-      setOpen(false); setSim(null); setPracticeSim(null); setBack({});
+      if (practice) setMsg(`Practice return done (${sim.code}). The old bill is voided${newOrderId ? " and a new bill was made for the items kept" : ""}.${by ? ` In real use you would give back ${by} by hand.` : ""}${due ? ` The customer would top up ${formatMoney(due)} on the new bill.` : ""} Nothing was recorded in the real system.`);
+      else setMsg(`Return done on this till (${sim.code}); it will be sent up when the till is back online. The old bill is voided${newOrderId ? " and a new bill was made for the items kept" : ""}.${by ? ` Give back ${by} by hand.` : ""}${creditBack ? ` ${formatMoney(creditBack)} goes back to the member's credit once the till is online.` : ""}${due ? ` The customer tops up ${formatMoney(due)}: open the new bill in Orders and take the payment.` : ""}`);
+      setOpen(false); setSim(null); setPracticeSim(null); setBack({}); setOffline(false);
       onDone?.();
       return;
     }

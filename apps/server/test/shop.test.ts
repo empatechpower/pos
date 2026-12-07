@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 // The address limit for guests is set small here so the test can reach it (the real default is higher).
 process.env.ORDER_LIMIT_IP = "10";
 process.env.QUEUE_CACHE_MS = "0"; // the queue position is always fresh in these tests
-import { PRESETS, newId, orderTotals, plainText, receipt, reduceOrder, visibleToKitchen } from "@pos/core";
+import { PRESETS, newId, orderTotals, plainText, receipt, reduceOrder, replacementSaleBodies, simulateReturn, simulationCode, visibleToKitchen, type ReturnSimulation } from "@pos/core";
 import { eventTrail } from "../src/orderTrail.js";
 import { buildApp } from "../src/app.js";
 import { createStaff } from "../src/auth.js";
@@ -546,6 +546,47 @@ describe("returns: void-and-re-ring with a signed simulation (handbook section 7
     expect(await bal()).toBe(1000);
   });
 
+  it("an approval a till gave offline is written to the audit log at its next sync; a till learns who may still approve, never a PIN", async () => {
+    const who = (await call("/api/approvers", { device: till.token, staff: cashier })).json.approvers as Array<{ id: string; code: string; perms: string[]; pin?: string; pin_hash?: string }>;
+    const max = who.find((x) => x.code === "MGR")!;
+    expect(max.perms).toContain("order.refund");
+    expect(who.some((x) => x.code === "C1")).toBe(false); // a cashier approves nothing
+    expect(Object.keys(max).sort()).toEqual(["code", "id", "perms"]);
+    const r = await asCashier("/api/approvals/offline", { approvals: [{ approvedBy: max.id, approverName: "Max", permission: "order.refund", purpose: "Return (offline)", at: Date.now() - 60_000 }, { approvedBy: "someone-gone", approverName: "Gone", permission: "order.refund", purpose: "Return (offline)", at: Date.now() }] });
+    expect(r.json).toMatchObject({ ok: true, recorded: 2 });
+    const entries = ((await staffCall("/api/audit")).json.entries as Array<{ action: string; detail?: { approverName?: string; stillAllowed?: boolean } }>).filter((e) => e.action === "approval.given_offline");
+    expect(entries.find((e) => e.detail?.approverName === "Max")?.detail).toMatchObject({ stillAllowed: true });
+    expect(entries.find((e) => e.detail?.approverName === "Gone")?.detail).toMatchObject({ stillAllowed: false });
+  });
+
+  it("K1 offline: a return the till carried out by itself arrives at the next sync as a voided bill, a paid new sale and an audit entry", async () => {
+    const { id, returns } = await paid();
+    const old = await state(id);
+    // What the till does with no connection: the same simulation from the menu it holds, then the events written on the device.
+    const cat = (await call("/api/catalog")).json;
+    const r = simulateReturn(old, returns, cat, config, { outletId: config.outletName, at: Date.now() });
+    expect(r.ok).toBe(true);
+    const sim = (r as { sim: ReturnSimulation }).sim;
+    expect(sim).toMatchObject({ newTotalCents: 200, refundDueCents: 200 });
+    const code = simulationCode(sim.fingerprint);
+    const newOrderId = newId();
+    const p = old.payments.find((x) => x.confirmed)!;
+    await tillPush(id,
+      { type: "RefundRecorded", refundId: `off-${p.paymentId}`, paymentId: p.paymentId, method: "cash", amountCents: 400, reason: "Customer changed their mind", approvedBy: "MGR", approvedByName: "Max", voided: true, carriedCents: 200 },
+      { type: "OrderVoided", reason: "Customer changed their mind", approvedBy: "MGR", approvedByName: "Max", simulation: code, replacedBy: newOrderId, offline: true, signed: true, byName: "Cass" });
+    await tillPush(newOrderId, ...replacementSaleBodies(old, sim, { key: "off1", gstOn: config.pricing.gstOn, serviceRate: config.pricing.serviceRate, carry: [{ paymentId: p.paymentId, method: "cash", cents: 200 }] }));
+    const was = await state(id);
+    expect(was.stage).toBe("cancelled");
+    expect(was.voided).toMatchObject({ replacedBy: newOrderId, simulation: code });
+    const fresh = await state(newOrderId);
+    expect(fresh.replaces).toBe(id);
+    expect(orderTotals(fresh, config).total).toBe(200);
+    expect(fresh.payments.filter((x) => x.confirmed).reduce((n, x) => n + x.amountCents, 0)).toBe(200);
+    expect(fresh.promos![0]).toMatchObject({ promotionId: "test-ret", savingCents: 200 });
+    const entries = (await staffCall("/api/audit")).json.entries as Array<{ action: string; detail?: { orderId?: string; offline?: boolean; newOrderId?: string; signed?: boolean; approvedByName?: string } }>;
+    expect(entries.find((e) => e.action === "order.return" && e.detail?.orderId === id)?.detail).toMatchObject({ offline: true, newOrderId, signed: true, approvedByName: "Max" });
+  });
+
   it("refuses to execute a simulation whose figures have changed since it was signed (K5: never a surprise)", async () => {
     const { id, returns } = await paid();
     const sim = await asCashier(`/api/orders/${id}/return/simulate`, { returns });
@@ -709,6 +750,42 @@ describe("bounce-back vouchers (handbook tests I, and K2)", () => {
     expect((await staffCall("/api/vouchers/redeem", { body: { codes: [codes[0]], orderId: "order-i5" } })).status).toBe(200);
     expect((await check("NOSUCHCODE")).json).toMatchObject({ reason: "unknown" });
     expect((await call("/api/vouchers/check", { body: { code: codes[2] } })).status).toBe(401);
+  });
+
+  it("offline: a till issues a voucher itself with the payment, uses vouchers it holds, and a voucher used twice is flagged", async () => {
+    // I1 offline: the payment and the voucher the till made for it arrive together at the next sync.
+    const r = await order({ channelId: "take-away", items: [kaya(2)] });
+    const from = Date.now() + 86_400_000, to = from + 14 * 86_400_000;
+    await tillPush(r.json.orderId,
+      { type: "PaymentRecorded", paymentId: `v-off-${++n}`, method: "cash", amountCents: r.json.totalCents, confirmed: true },
+      { type: "VoucherIssued", code: "VTLLMADE22", promotionId: "test-voucher", name: promo.name, amountCents: 100, validFrom: from, validTo: to });
+    const o = reduceOrder(r.json.orderId, await events(r.json.orderId))!;
+    expect(o.vouchersIssued).toMatchObject([{ code: "VTLLMADE22" }]); // the server did not issue a second one
+    const row = (await db.query("SELECT amount_cents, max_redeem, status, order_id FROM promo_vouchers WHERE code='VTLLMADE22'")).rows[0];
+    expect(row).toMatchObject({ amount_cents: 100, max_redeem: 2, status: "issued", order_id: o.orderId });
+    expect((await check("VTLLMADE22")).json).toMatchObject({ reason: "not_valid_yet" }); // I2 holds for it too
+    // A till cannot make a voucher for an order that did not earn one.
+    const small = await order({ channelId: "take-away", items: [kaya(1)] });
+    await tillPush(small.json.orderId, { type: "PaymentRecorded", paymentId: `v-off-${++n}`, method: "cash", amountCents: small.json.totalCents, confirmed: true }, { type: "VoucherIssued", code: "VFAKE22222", promotionId: "test-voucher", amountCents: 100, validFrom: from, validTo: to });
+    expect((await db.query("SELECT 1 FROM promo_vouchers WHERE code='VFAKE22222'")).rowCount).toBe(0);
+
+    // What a till holds after a sync: enough to judge a code by itself.
+    const known = (await staffCall("/api/vouchers/known")).json.vouchers as Array<{ code: string; status: string; maxRedeem?: number }>;
+    expect(known.find((v) => v.code === "VTLLMADE22")).toMatchObject({ status: "issued", maxRedeem: 2 });
+
+    // I5 offline: the till takes the voucher on an order by itself; at the sync it is marked used for that order.
+    await db.query("UPDATE promo_vouchers SET valid_from = now() - interval '1 day' WHERE code='VTLLMADE22'");
+    const spend = await order({ channelId: "take-away", items: [kaya(1)] });
+    await tillPush(spend.json.orderId, { type: "VoucherRedeemed", code: "VTLLMADE22", amountCents: 100, promotionId: "test-voucher", name: promo.name });
+    expect((await db.query("SELECT status, used_order_id FROM promo_vouchers WHERE code='VTLLMADE22'")).rows[0]).toMatchObject({ status: "used", used_order_id: spend.json.orderId });
+    // A second till, also offline, took the same voucher: its sale stands, and the audit log says so.
+    const again = await order({ channelId: "take-away", items: [kaya(1)] });
+    await tillPush(again.json.orderId, { type: "VoucherRedeemed", code: "VTLLMADE22", amountCents: 100, promotionId: "test-voucher", name: promo.name });
+    expect((await db.query("SELECT used_order_id FROM promo_vouchers WHERE code='VTLLMADE22'")).rows[0].used_order_id).toBe(spend.json.orderId);
+    const entries = (await staffCall("/api/audit")).json.entries as Array<{ action: string; detail?: { orderId?: string; status?: string; result?: string; code?: string } }>;
+    expect(entries.find((e) => e.action === "voucher.conflict")?.detail).toMatchObject({ orderId: again.json.orderId, status: "used" });
+    expect(entries.find((e) => e.action === "voucher.issued_offline" && e.detail?.code === "VTLLMADE22")?.detail).toMatchObject({ result: "adopted" });
+    expect(entries.find((e) => e.action === "voucher.issued_offline" && e.detail?.code === "VFAKE22222")?.detail).toMatchObject({ result: "not_earned" });
   });
 
   it("online: a voucher code goes in the shop's code box, comes off the order, is used once, and is settled with its supplier", async () => {

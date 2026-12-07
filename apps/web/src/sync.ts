@@ -97,6 +97,8 @@ export async function syncNow(): Promise<void> {
     const body = (await res.json()) as { events: Array<{ serverSeq: number; event: never }>; latestSeq: number };
     if (body.events.length) await ingestRemote(body.events.map((s) => s.event));
     await setMeta("lastServerSeq", body.latestSeq);
+    void import("./offlineApproval").then((m) => m.syncApprovals()).catch(() => undefined);
+    void import("./offlineVouchers").then((m) => m.refreshVouchers()).catch(() => undefined);
     // A sync that worked is the proof that we are online, whatever the browser's own flag (navigator.onLine) says: on some computers
     // and networks that flag stays false while everything works.
     set({ online: true, reachable: true, lastSyncAt: Date.now(), error: null });

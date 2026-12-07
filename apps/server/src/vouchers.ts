@@ -1,5 +1,5 @@
 import { randomInt } from "node:crypto";
-import { voucherWindow, type OrderEvent, type OrderState } from "@pos/core";
+import { VOUCHER_MESSAGES, newVoucherCode, normVoucherCode, voucherWindow, type KnownVoucher, type OrderEvent, type OrderState, type VoucherReason } from "@pos/core";
 import type { Db } from "./db/pool.js";
 
 /**
@@ -7,21 +7,9 @@ import type { Db } from "./db/pool.js";
  * from a later day (never the same visit) for a set number of days, is used once, and is voided if the bill that earned it is voided.
  */
 
-export type VoucherReason = "unknown" | "voided" | "used" | "not_valid_yet" | "expired" | "limit";
-
-export const VOUCHER_MESSAGES: Record<VoucherReason, string> = {
-  unknown: "No voucher has that code.",
-  voided: "This voucher was voided: the bill that earned it was refunded.",
-  used: "This voucher has already been used.",
-  not_valid_yet: "This voucher is not valid yet.",
-  expired: "This voucher has expired.",
-  limit: "No more of these vouchers can be used on one transaction.",
-};
-
-/** No 0/O or 1/I: easy to read off a receipt and to type. */
-const ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
-const newCode = () => `V${Array.from({ length: 9 }, () => ALPHABET[randomInt(ALPHABET.length)]).join("")}`;
-export const normVoucher = (raw: unknown) => String(raw ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 24);
+export { VOUCHER_MESSAGES, type VoucherReason };
+const newCode = () => newVoucherCode((n) => randomInt(n));
+export const normVoucher = normVoucherCode;
 
 interface Row { code: string; promotion_id: string; name: string | null; order_id: string; amount_cents: number; valid_from: Date; valid_to: Date; max_redeem: number | null; status: string; used_order_id: string | null; supplier_pct: string | number | null; funder_name: string | null }
 
@@ -85,6 +73,46 @@ export async function redeemVouchers(db: Db, merchantId: string, codes: readonly
     done.push({ code, amountCents: Number(r.rows[0].amount_cents), promotionId: verdict.promotionId, name: verdict.title, ...(verdict.supplierCents ? { supplierCents: verdict.supplierCents } : {}), ...(verdict.funderName ? { funderName: verdict.funderName } : {}) });
   }
   return { ok: true, vouchers: done };
+}
+
+/** The vouchers a till needs to judge codes by itself while offline: every one that can still be used, and those that ended in the last week (so a used or voided one is refused with its reason). */
+export async function knownVouchers(db: Db, merchantId: string, now: number): Promise<KnownVoucher[]> {
+  const rows = (await db.query("SELECT * FROM promo_vouchers WHERE merchant_id=$1 AND valid_to > $2 ORDER BY valid_to DESC LIMIT 5000", [merchantId, new Date(now - 7 * 86_400_000)])).rows as Row[];
+  return rows.map((v) => ({ code: v.code, promotionId: v.promotion_id, ...(v.name ? { name: v.name } : {}), amountCents: Number(v.amount_cents), validFrom: v.valid_from.getTime(), validTo: v.valid_to.getTime(), ...(v.max_redeem ? { maxRedeem: Number(v.max_redeem) } : {}), status: v.status as KnownVoucher["status"], ...(v.used_order_id ? { usedOrderId: v.used_order_id } : {}), ...(v.supplier_pct ? { supplierPct: Number(v.supplier_pct) } : {}), ...(v.funder_name ? { funderName: v.funder_name } : {}) }));
+}
+
+/**
+ * A voucher a till issued by itself while offline (its receipt already carries the code). It is written to the table only if the order
+ * really earned it: the promotion on the order has voucher terms and nothing was issued for it yet. Says what happened.
+ */
+export async function adoptTillVoucher(db: Db, merchantId: string, order: OrderState, e: { code?: unknown; promotionId?: unknown; validFrom?: unknown; validTo?: unknown }): Promise<"adopted" | "already" | "replaced" | "not_earned"> {
+  const code = normVoucherCode(e.code);
+  const p = (order.promos ?? []).find((x) => x.promotionId === e.promotionId && x.voucher);
+  if (!p?.voucher || !/^V[A-Z0-9]{9}$/.test(code) || !Number.isFinite(e.validFrom) || !Number.isFinite(e.validTo) || (e.validTo as number) <= (e.validFrom as number)) return "not_earned";
+  const r = await db.query(
+    `INSERT INTO promo_vouchers (merchant_id,code,promotion_id,name,order_id,amount_cents,valid_from,valid_to,max_redeem,supplier_pct,funder_name) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+     ON CONFLICT DO NOTHING RETURNING code`,
+    [merchantId, code, p.promotionId, p.name, order.orderId, p.voucher.amountCents, new Date(e.validFrom as number), new Date(e.validTo as number), p.voucher.maxRedeem ?? null, p.voucher.supplierPct ?? null, p.voucher.funderName ?? null],
+  );
+  if (r.rowCount) return "adopted";
+  const was = (await db.query("SELECT code, status FROM promo_vouchers WHERE merchant_id=$1 AND order_id=$2 AND promotion_id=$3", [merchantId, order.orderId, p.promotionId])).rows[0] as { code: string; status: string } | undefined;
+  if (!was || was.code === code) return was ? "already" : "not_earned";
+  // The server issued one for this order before the till's own arrived. The customer holds the till's receipt, so its code is the one that counts.
+  if (was.status !== "issued") return "already";
+  const moved = await db.query("UPDATE promo_vouchers SET code=$4 WHERE merchant_id=$1 AND order_id=$2 AND promotion_id=$3 AND status='issued' AND NOT EXISTS (SELECT 1 FROM promo_vouchers x WHERE x.merchant_id=$1 AND x.code=$4)", [merchantId, order.orderId, p.promotionId, code]);
+  return moved.rowCount ? "replaced" : "already";
+}
+
+/**
+ * A voucher a till used on an order while offline (it judged the code from the vouchers it held). Marked used for that order if it still
+ * can be. False = it could not: used on another order meanwhile, voided, or unknown. The sale stands; a manager is told.
+ */
+export async function settleTillRedemption(db: Db, merchantId: string, rawCode: unknown, orderId: string): Promise<{ ok: boolean; status?: string; usedOrderId?: string | null }> {
+  const code = normVoucherCode(rawCode);
+  const r = await db.query("UPDATE promo_vouchers SET status='used', used_order_id=$3, used_at=now() WHERE merchant_id=$1 AND code=$2 AND (status='issued' OR (status='used' AND used_order_id=$3)) RETURNING code", [merchantId, code, orderId]);
+  if (r.rowCount) return { ok: true };
+  const was = (await db.query("SELECT status, used_order_id FROM promo_vouchers WHERE merchant_id=$1 AND code=$2", [merchantId, code])).rows[0] as { status: string; used_order_id: string | null } | undefined;
+  return { ok: false, status: was?.status ?? "unknown", usedOrderId: was?.used_order_id ?? null };
 }
 
 export type { OrderEvent };

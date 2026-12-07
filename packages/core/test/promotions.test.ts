@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_PRICING, voucherWindow, priceOrder, totalsLines, allocate, promoSettlement, dividedSet, splitByItem, evaluatePromotions, toOrderPromos, cleanPromotion, recommendMechanic, proposeTarget, promotionRuns, promotionStatus, validatePromotion, zonedToEpoch, type PromoLine, type PromoMechanic, type Promotion } from "../src/index.js";
+import { DEFAULT_PRICING, voucherWindow, priceOrder, totalsLines, allocate, promoSettlement, dividedSet, splitByItem, evaluatePromotions, judgeKnownVoucher, newVoucherCode, VOUCHER_MESSAGES, toOrderPromos, cleanPromotion, recommendMechanic, proposeTarget, promotionRuns, promotionStatus, validatePromotion, zonedToEpoch, type KnownVoucher, type PromoLine, type PromoMechanic, type Promotion } from "../src/index.js";
 
 // Rezein Promotion Engine handbook (6 Dec 2026), section 9: the test plan's cases, with its sample prices. Totals must be exact.
 const TZ = "Asia/Singapore";
@@ -449,3 +449,36 @@ describe("buy X get Y with several sets", () => {
     expect(run(basket(["a", 4, 1650], ["b", 8, 1400]), [promo({ kind: "bxgy", buy: 2, get: 1, percentOff: 100, freeRule: "cheapest" }, { maxPerOrder: 1 })]).savingCents).toBe(1650);
   });
 });
+
+describe("I offline. a till judges vouchers by itself from the ones it holds (handbook section 10)", () => {
+  const day = 86_400_000;
+  const v = (code: string, extra: Partial<KnownVoucher> = {}): KnownVoucher => ({ code, promotionId: "p-i", name: "Spend 50 get $5", amountCents: 500, validFrom: NOW - day, validTo: NOW + 13 * day, maxRedeem: 2, status: "issued", ...extra });
+  const held = [v("VAAAAAAAA2"), v("VBBBBBBBB2"), v("VCCCCCCCC2"), v("VTOMORROW2", { validFrom: NOW + day }), v("VEXPIRED22", { validTo: NOW }), v("VUSED22222", { status: "used", usedOrderId: "o1" }), v("VVOIDED222", { status: "voided" }), v("VSHARED222", { supplierPct: 50, funderName: "Kaya Co", maxRedeem: undefined, promotionId: "p-j" })];
+  const judge = (code: string, have: string[] = [], orderId?: string) => judgeKnownVoucher(held, code, { now: NOW, have, ...(orderId ? { orderId } : {}) });
+
+  it("I2 and I3: not valid on the same visit; good on its last day, expired the day after", () => {
+    expect(judge("VTOMORROW2")).toEqual({ ok: false, reason: "not_valid_yet", validFrom: NOW + day });
+    expect(judgeKnownVoucher(held, "VAAAAAAAA2", { now: NOW + 13 * day - 1 })).toMatchObject({ ok: true });
+    expect(judgeKnownVoucher(held, "VAAAAAAAA2", { now: NOW + 13 * day })).toEqual({ ok: false, reason: "expired" });
+    expect(judge("VEXPIRED22")).toEqual({ ok: false, reason: "expired" });
+  });
+  it("I4: two accepted, the third is refused with the limit, not ignored", () => {
+    expect(judge("VAAAAAAAA2")).toMatchObject({ ok: true });
+    expect(judge("VBBBBBBBB2", ["VAAAAAAAA2"])).toMatchObject({ ok: true });
+    expect(judge("VCCCCCCCC2", ["VAAAAAAAA2", "VBBBBBBBB2"])).toEqual({ ok: false, reason: "limit" });
+    expect(judge("VSHARED222", ["VAAAAAAAA2", "VBBBBBBBB2"])).toMatchObject({ ok: true, supplierCents: 250 }); // another promotion's voucher is not counted
+  });
+  it("I5 and K2: typed in any case with spaces; used, voided and unknown codes are refused, each with its reason", () => {
+    expect(judge(" vaaa aaaa a2 ")).toMatchObject({ ok: true, voucher: { code: "VAAAAAAAA2" } });
+    expect(judge("VUSED22222")).toEqual({ ok: false, reason: "used" });
+    expect(judge("VUSED22222", [], "o1")).toMatchObject({ ok: true }); // the same order asking again
+    expect(judge("VVOIDED222")).toEqual({ ok: false, reason: "voided" });
+    expect(judge("VNOSUCH222")).toEqual({ ok: false, reason: "unknown" });
+    expect(VOUCHER_MESSAGES.voided).toContain("voided");
+  });
+  it("a code a till makes offline has the receipt's shape", () => {
+    let i = 0;
+    expect(newVoucherCode((n) => i++ % n)).toMatch(/^V[2-9A-HJ-NP-Z]{9}$/);
+  });
+});
+

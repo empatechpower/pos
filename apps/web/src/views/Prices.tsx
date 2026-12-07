@@ -1,7 +1,7 @@
 import { LANGS } from "../shopI18n";
 import { askConfirm, askText } from "../proto/confirm";
 import { useEffect, useState } from "react";
-import { brandColoursFromPixels, formatMoney, isCombo, type Catalog, type ChannelKind, type OptionGroup } from "@pos/core";
+import { brandColoursFromPixels, formatMoney, isCombo, sellDatesAt, type Catalog, type Product, type ChannelKind, type OptionGroup } from "@pos/core";
 import { OptionsEditor } from "./OptionsEditor";
 import { StockPanel } from "./StockPanel";
 import { ImportPanel } from "./ImportPanel";
@@ -50,9 +50,20 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
   const [find, setFind] = useState("");
   const [renaming, setRenaming] = useState<{ id: string; name: string; names: Record<string, string> } | null>(null);
   const [editingOptions, setEditingOptions] = useState<string | null>(null);
+  /** Sale dates: for every outlet (the brand's), or one outlet's own. Staff tied to an outlet or franchise only see theirs. */
+  const [outlets, setOutlets] = useState<{ list: Array<{ id: string; name: string }>; brandWide: boolean }>({ list: [], brandWide: true });
+  const [datesFor, setDatesFor] = useState("");
   useEffect(() => {
     void fetch("/api/brand").then(async (r) => r.ok && setBrand((await r.json()) as Brand));
-  }, []);
+    void staffFetch("/api/outlets").then(async (r) => {
+      if (!("res" in r) || !r.res.ok) return;
+      const j = (await r.res.json()) as { scope?: { brandWide?: boolean }; outlets?: Array<{ id: string; name: string; active?: boolean }> };
+      const list = (j.outlets ?? []).filter((o) => o.active !== false).map((o) => ({ id: o.id, name: o.name }));
+      const brandWide = j.scope?.brandWide !== false;
+      setOutlets({ list, brandWide });
+      if (!brandWide && list.length) setDatesFor(list.some((o) => o.id === outletId) ? outletId : list[0]!.id);
+    });
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!staff || !hasPerm(staff, "catalog.manage"))
     return (
@@ -67,14 +78,20 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
   /** One call for every change: sends it, reports problems in plain words, asks the POS to reload. */
   /** Seasonal dates: the first and last day of sale (Singapore days). Both empty = sold all year. */
   const day = (ms: number) => new Date(ms + 8 * 3600_000).toISOString().slice(0, 10);
-  const sellLabel = (p: { sellFrom?: number; sellUntil?: number }) => `${p.sellFrom ? day(p.sellFrom) : "…"} to ${p.sellUntil ? day(p.sellUntil - 1) : "…"}`;
-  async function sellDates(p: { id: string; name: string; category: string; sellFrom?: number; sellUntil?: number }) {
-    const first = await askText({ title: `${p.name}: first day of sale`, message: "Year-month-day, e.g. 2026-09-01. Leave empty for no start.", label: "First day", initial: p.sellFrom ? day(p.sellFrom) : "", ok: "Next" });
-    const last = await askText({ title: `${p.name}: last day of sale`, message: "Year-month-day, e.g. 2026-09-30 (sold all that day). Leave empty for no end.", label: "Last day", initial: p.sellUntil ? day(p.sellUntil - 1) : "", ok: "Save" });
-    const ok = (d: string | null) => d === null || /^\d{4}-\d{2}-\d{2}$/.test(d);
+  const datesOutlet = outlets.list.find((o) => o.id === datesFor);
+  /** The dates in force where the picker points: one outlet's own (or the brand's it follows), or the brand's. */
+  const datesOf = (p: Product) => (datesOutlet ? sellDatesAt(p, datesOutlet.id) : { ...(p.sellFrom !== undefined ? { from: p.sellFrom } : {}), ...(p.sellUntil !== undefined ? { until: p.sellUntil } : {}), own: true });
+  const sellLabel = (d: { from?: number; until?: number }) => `${d.from ? day(d.from) : "…"} to ${d.until ? day(d.until - 1) : "…"}`;
+  async function sellDates(p: Product) {
+    const d = datesOf(p);
+    const where = datesOutlet ? ` at ${datesOutlet.name}` : "";
+    const first = await askText({ title: `${p.name}: first day of sale${where}`, message: `Year-month-day, e.g. 2026-09-01. Leave empty for no start.${datesOutlet ? ` These dates are ${datesOutlet.name}'s own; other outlets are not changed.${d.own ? "" : " It follows the brand's dates today."}` : outlets.list.length > 1 ? " These are the brand's dates: every outlet without its own dates follows them." : ""}`, label: "First day", initial: d.from ? day(d.from) : "", ok: "Next" });
+    const last = await askText({ title: `${p.name}: last day of sale${where}`, message: `Year-month-day, e.g. 2026-09-30 (sold all that day). Leave empty for no end: it sells with no end date.${datesOutlet ? " Leave both empty to follow the brand's dates again." : ""}`, label: "Last day", initial: d.until ? day(d.until - 1) : "", ok: "Save" });
+    const ok = (x: string | null) => x === null || /^\d{4}-\d{2}-\d{2}$/.test(x);
     if (!ok(first) || !ok(last)) return setMsg("Dates are written year-month-day, like 2026-09-01. Nothing was changed.");
     const sellFrom = first ? Date.parse(`${first}T00:00:00+08:00`) : null;
     const sellUntil = last ? Date.parse(`${last}T00:00:00+08:00`) + 86_400_000 : null;
+    if (datesOutlet) return void send("PUT", `products/${p.id}/outlet-dates`, { outletId: datesOutlet.id, sellFrom, sellUntil }, sellFrom || sellUntil ? `${p.name} is sold at ${datesOutlet.name} ${first ?? "…"} to ${last ?? "…"}.` : `${p.name} follows the brand's dates at ${datesOutlet.name} again.`);
     void send("POST", "products", { id: p.id, name: p.name, category: p.category, sellFrom, sellUntil }, sellFrom || sellUntil ? `${p.name} is sold ${first ?? "…"} to ${last ?? "…"}.` : `${p.name} is sold all year.`);
   }
   /** Clone: ask the new item's name and its main price; everything else is copied (the other price lists move by the same amount). */
@@ -155,6 +172,15 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
           ))}
         </select>
       </label>
+      {(outlets.list.length > 1 || !outlets.brandWide) && (
+        <label className="field">
+          Sale dates (the Dates button on each item) are for
+          <select value={datesFor} onChange={(e) => setDatesFor(e.target.value)}>
+            {outlets.brandWide && <option value="">Every outlet (the brand's dates)</option>}
+            {outlets.list.map((o) => <option key={o.id} value={o.id}>{o.name} only</option>)}
+          </select>
+        </label>
+      )}
       <p><a href="/pricebook/all"><b>Price table: every item in every price list →</b></a> · <a href={`/pricebook/${book.id}`}>Edit {book.name} only (with member prices and on/off) →</a></p>
       <div className="row">
         {book.id !== catalog.defaultPricebookId && (
@@ -225,7 +251,7 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
               <button className="secondary sm" title="Variants, modifiers and combo parts for this item" onClick={() => setEditingOptions(p.id)}>
                 {isCombo(p.options) ? "Combo" : p.options?.length ? `Options (${p.options.length})` : "Options"}
               </button>
-              <button className={p.sellFrom || p.sellUntil ? "primary sm" : "secondary sm"} title="Seasonal: the first and last day this item is sold" onClick={() => void sellDates(p)}>{p.sellFrom || p.sellUntil ? `Sold ${sellLabel(p)}` : "Dates"}</button>
+              {(() => { const d = datesOf(p); const set = d.from !== undefined || d.until !== undefined; return <button className={set && d.own ? "primary sm" : "secondary sm"} title={datesOutlet ? `The first and last day this item is sold at ${datesOutlet.name}${d.own ? " (its own dates)" : set ? " (following the brand's dates)" : ""}` : "Seasonal: the first and last day this item is sold"} onClick={() => void sellDates(p)}>{set ? `Sold ${sellLabel(d)}${datesOutlet && !d.own ? " (brand)" : ""}` : "Dates"}</button>; })()}
               <button className="secondary sm" title="A copy of this item with everything (options, modifiers, photo, prices in every price list), except its barcode/SKU. You give the new name and price." onClick={() => void clone(p)}>Clone</button>
               <button className={p.byWeight ? "primary sm" : "secondary sm"} aria-pressed={!!p.byWeight} title="Sold by weight: its prices are per kg and the till weighs each sale. Not sold online or at the kiosk." onClick={() => void send("POST", "products", { id: p.id, name: p.name, category: p.category, byWeight: !p.byWeight }, p.byWeight ? `${p.name} is sold by the piece again.` : `${p.name} is now sold by weight: its prices are per kg.`)}>
                 {p.byWeight ? "By weight (per kg)" : "By weight"}

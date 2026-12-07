@@ -16,6 +16,8 @@ export interface StaffInfo {
   permissions?: string[];
 }
 
+/** The things a manager can be asked to allow at the till. */
+const APPROVALS = ["discount.approve", "tax.remove", "drawer.cash", "order.refund"];
 const LS_TOKEN = "pos.token";
 const LS_STAFF = "pos.staff";
 let staff: StaffInfo | null = JSON.parse(localStorage.getItem(LS_STAFF) ?? "null");
@@ -79,6 +81,9 @@ export async function signIn(who: string | { phone: string }, pin: string): Prom
     localStorage.setItem(LS_STAFF, JSON.stringify(j.staff));
     staff = j.staff;
     emit();
+    // Someone who may approve has just proved their PIN on this till: it can now check that PIN when it is offline (offlineApproval.ts).
+    const approves = APPROVALS.filter((p) => hasPerm(j.staff, p));
+    if (approves.length) void import("./offlineApproval").then((m) => m.rememberApprover(j.staff.code, pin, { id: (j.staff as { id?: string }).id ?? j.staff.code, name: j.staff.name }, approves)).catch(() => undefined);
     return { ok: true };
   } catch {
     return { ok: false, reason: "unavailable", why: "server", status: res.status };
@@ -103,7 +108,7 @@ export async function signOut() {
  * A request that needs a signed-in staff member on an enrolled device. Returns the response, or a
  * plain-words reason when it could not be made or the session/device is no longer good.
  */
-export async function staffFetch(path: string, init: { method?: string; body?: object } = {}): Promise<{ res: Response } | { problem: string }> {
+export async function staffFetch(path: string, init: { method?: string; body?: object } = {}): Promise<{ res: Response } | { problem: string; /** The request never got an answer: no network, or the server is out of reach. */ offline?: boolean }> {
   // In practice mode nothing is sent to the shop's systems: reading is fine, changing anything is not.
   if (isTraining() && (init.method ?? (init.body ? "POST" : "GET")) !== "GET") return { problem: "Training mode: this is not sent to the shop's systems. Leave training mode to do it for real." };
   let res: Response;
@@ -114,7 +119,7 @@ export async function staffFetch(path: string, init: { method?: string; body?: o
       body: init.body ? JSON.stringify(init.body) : undefined,
     });
   } catch {
-    return { problem: "Could not reach the server. Nothing was changed." };
+    return { problem: "Could not reach the server. Nothing was changed.", offline: true };
   }
   if (res.status === 401) {
     const code = ((await res.clone().json().catch(() => ({}))) as { error?: string }).error;

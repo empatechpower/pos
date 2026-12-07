@@ -1,9 +1,11 @@
 import { cloneElement, isValidElement, useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
+import { issueOffline, judgeOffline, markUsedOffline } from "../offlineVouchers";
+import { getSyncStatus } from "../sync";
 import { askConfirm, askText } from "../proto/confirm";
 import { ProtoDialog, ProtoModal } from "../proto/ProtoDialog";
 import { lookOf } from "../looks";
 import QRCode from "qrcode";
-import { promotionsForBasket, toOrderPromos, weighedPrice, confirmedPaid, formatMoney, formatQueueNumber, newId, nextQueueCounter, orderTotals, splitEqual, priceOrder, fulfilmentOf, checkStanding, paymentKey, paymentLabel, nextCourse, reduceOrder, COURSE_NAMES, menuFor, optionLines, findByBarcode, roundTotal, findOrderByCode, totalsLines, basePriceFor, RECORDED_TENDERS, recordedTender, comboSaving, isCombo, priceRange, resolveOptions, staffDiscountCents, feeCentsOf, type StaffDiscount, type BusinessConfig, type ChosenOption, type ChosenOptionInput, type Catalog, type MenuEntry, type PaymentMethod, type OrderState,  } from "@pos/core";
+import { promotionsForBasket, toOrderPromos, weighedPrice, confirmedPaid, formatMoney, formatQueueNumber, newId, nextQueueCounter, orderTotals, splitEqual, priceOrder, fulfilmentOf, checkStanding, paymentKey, paymentLabel, nextCourse, reduceOrder, COURSE_NAMES, menuFor, optionLines, findByBarcode, roundTotal, findOrderByCode, totalsLines, basePriceFor, RECORDED_TENDERS, recordedTender, comboSaving, isCombo, priceRange, resolveOptions, staffDiscountCents, feeCentsOf, type StaffDiscount, type BusinessConfig, type ChosenOption, type ChosenOptionInput, type Catalog, type MenuEntry, type PaymentMethod, type OrderState, type OrderEventBody, VOUCHER_MESSAGES } from "@pos/core";
 import { hasPerm, staffFetch, useStaff } from "../auth";
 import { allEvents, deviceId, getDeviceCode, record } from "../db";
 import { useOrders } from "../hooks";
@@ -643,6 +645,11 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     // Vouchers (already marked used by payDone) are written onto the order.
     if (paying) for (const v of vouchers) await record(id, { type: "VoucherRedeemed", code: v.code, amountCents: v.amountCents, name: v.title, ...(v.promotionId ? { promotionId: v.promotionId } : {}), ...(v.supplierCents ? { supplierCents: v.supplierCents } : {}), ...(v.funderName ? { funderName: v.funderName } : {}), ...(staff ? { byName: staff.name } : {}) });
     if (payment?.roundingCents) await record(id, { type: "RoundingApplied", cents: payment.roundingCents, tender: payment.tender ?? payment.method, ...(staff ? { byName: staff.name } : {}) });
+    // No connection, and this payment settles a bill that earned a voucher: the till issues it itself, before the payment, so the receipt
+    // it prints carries the code. Online, the server issues it when the payment reaches it.
+    if (payment && payment.confirmed && !training && !getSyncStatus().reachable && (payment.amountCents ?? due) >= due) {
+      for (const p of promosNow) if (p.voucher && !linked?.vouchersIssued?.some((v) => v.promotionId === p.promotionId)) await record(id, issueOffline({ promotionId: p.promotionId, name: p.name, voucher: p.voucher }, Date.now()) as unknown as OrderEventBody);
+    }
     if (payment) {
       const paymentId = newId();
       await record(id, { type: "PaymentRecorded", paymentId, method: payment.method, ...(payment.tender ? { tender: payment.tender } : {}), ...(payment.tenderName ? { tenderName: payment.tenderName } : {}), ...(payment.reference ? { reference: payment.reference } : {}), amountCents: payment.amountCents ?? due, confirmed: payment.confirmed, ...(payment.checkId ? { checkId: payment.checkId } : {}), ...(payment.tenderedCents ? { tenderedCents: payment.tenderedCents } : {}) });
@@ -1050,8 +1057,16 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     // Vouchers are marked used for this order first, all or none. If one is no longer good, nothing is recorded and it is taken off.
     if (vouchers.length && !training) {
       const r = await staffFetch("/api/vouchers/redeem", { body: { codes: vouchers.map((v) => v.code), orderId: orderId ?? pendingId.current } });
-      if (!("res" in r)) return notify(r.problem);
-      if (!r.res.ok) { const j = (await r.res.json().catch(() => ({}))) as { message?: string; code?: string }; setVouchers((cur) => cur.filter((v) => v.code !== j.code)); return notify(`${j.message ?? "A voucher can no longer be used."} It was taken off the order. Check the total and pay again.`); }
+      if (!("res" in r)) {
+        if (!r.offline) return notify(r.problem);
+        // No connection: each voucher is judged again from the ones this till holds, and marked used here. The server settles it at the next sync.
+        const oidNow = orderId ?? pendingId.current;
+        for (const v of vouchers) {
+          const j = judgeOffline(v.code, vouchers.filter((x) => x !== v && vouchers.indexOf(x) < vouchers.indexOf(v)).map((x) => x.code), oidNow);
+          if (!j.ok) { setVouchers((cur) => cur.filter((x) => x.code !== v.code)); return notify(`${VOUCHER_MESSAGES[j.reason]} Voucher ${v.code} was taken off the order. Check the total and pay again.`); }
+        }
+        markUsedOffline(vouchers.map((v) => v.code), oidNow);
+      } else if (!r.res.ok) { const j = (await r.res.json().catch(() => ({}))) as { message?: string; code?: string }; setVouchers((cur) => cur.filter((v) => v.code !== j.code)); return notify(`${j.message ?? "A voucher can no longer be used."} It was taken off the order. Check the total and pay again.`); }
     }
     // Points are taken from the member first. If that fails, nothing is recorded and the order stays as it is.
     const oid = orderId ?? pendingId.current;
@@ -1099,7 +1114,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     { id: "held", label: "Held Orders", icon: "☰", onClick: () => setDialog("held"), badge: held.length || undefined },
     { id: "member", label: "Loyalty", icon: "★", onClick: () => setDialog("customer") },
     { id: "barcode", label: "Enter Barcode", icon: "▥", onClick: () => setDialog("barcode"), disabled: !!linked?.split },
-    { id: "coupon", label: "Scan Coupon", icon: "⌗", onClick: () => setDialog("coupon"), disabled: !staff || !bag.length || !online || !!linked?.split || !!linked?.coupon, title: !online ? "A coupon needs a connection" : linked?.coupon ? "This order already has a coupon" : undefined },
+    { id: "coupon", label: "Scan Coupon", icon: "⌗", onClick: () => setDialog("coupon"), disabled: !staff || !bag.length || !!linked?.split || !!linked?.coupon, title: linked?.coupon ? "This order already has a coupon" : !online ? "No connection: a voucher this till knows can still be used; a promo code needs the connection" : undefined },
     { id: "invoice", label: "Print Invoice", icon: "⎙", onClick: () => setDialog("invoice"), disabled: !bag.length },
     { id: "handover", label: "Hand Over", icon: "⇪", onClick: () => setDialog("handover"), disabled: !staff, title: !staff ? "Sign in first" : undefined },
     { id: "giftcards", label: "Gift Cards", icon: "🎁", onClick: () => setDialog("giftcards"), disabled: !staff || !online, title: !staff ? "Sign in first" : !online ? "Gift cards need a connection" : undefined },

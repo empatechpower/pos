@@ -681,3 +681,36 @@ export function voucherWindow(paidAt: number, terms: Pick<VoucherTerms, "validAf
   const f = localParts(validFrom, timeZone);
   return { validFrom, validTo: zonedToEpoch(f.y, f.m, f.d + Math.max(1, terms.validDays), 0, timeZone) };
 }
+
+// ---- vouchers a till can judge by itself (handbook section 10: the voucher cases must also pass offline after a sync) ----
+
+/** A voucher as a till knows it from its last sync (or because it issued it itself while offline). */
+export interface KnownVoucher { code: string; promotionId: string; name?: string; amountCents: Cents; validFrom: number; validTo: number; maxRedeem?: number; status: "issued" | "used" | "voided"; usedOrderId?: string; supplierPct?: number; funderName?: string }
+export type VoucherReason = "unknown" | "voided" | "used" | "not_valid_yet" | "expired" | "limit";
+export const VOUCHER_MESSAGES: Record<VoucherReason, string> = {
+  unknown: "No voucher has that code.",
+  voided: "This voucher was voided: the bill that earned it was refunded.",
+  used: "This voucher has already been used.",
+  not_valid_yet: "This voucher is not valid yet.",
+  expired: "This voucher has expired.",
+  limit: "No more of these vouchers can be used on one transaction.",
+};
+export const normVoucherCode = (raw: unknown) => String(raw ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 24);
+/** No 0/O or 1/I: easy to read off a receipt and to type. */
+const VOUCHER_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+/** A new voucher code: V and nine characters. `random` gives whole numbers below its argument (a cryptographic source where there is one). */
+export const newVoucherCode = (random: (below: number) => number): string => `V${Array.from({ length: 9 }, () => VOUCHER_ALPHABET[random(VOUCHER_ALPHABET.length)]).join("")}`;
+
+/** The same judgement the server makes (vouchers.ts), over the vouchers a till holds: can this one go on a transaction that carries `have`? */
+export function judgeKnownVoucher(known: readonly KnownVoucher[], raw: unknown, ctx: { now: number; have?: readonly string[]; orderId?: string }): { ok: true; voucher: KnownVoucher; supplierCents: number } | { ok: false; reason: VoucherReason; validFrom?: number } {
+  const code = normVoucherCode(raw);
+  const v = code ? known.find((x) => x.code === code) : undefined;
+  if (!v) return { ok: false, reason: "unknown" };
+  if (v.status === "voided") return { ok: false, reason: "voided" };
+  if (v.status === "used" && (!ctx.orderId || v.usedOrderId !== ctx.orderId)) return { ok: false, reason: "used" };
+  if (ctx.now < v.validFrom) return { ok: false, reason: "not_valid_yet", validFrom: v.validFrom };
+  if (ctx.now >= v.validTo) return { ok: false, reason: "expired" };
+  const others = [...new Set((ctx.have ?? []).map(normVoucherCode).filter((c) => c && c !== code))];
+  if (v.maxRedeem && others.filter((c) => known.find((x) => x.code === c)?.promotionId === v.promotionId).length >= v.maxRedeem) return { ok: false, reason: "limit" };
+  return { ok: true, voucher: v, supplierCents: Math.round((v.amountCents * Math.min(100, Math.max(0, v.supplierPct ?? 0))) / 100) };
+}

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { menuFor, resolvePrice, type Catalog } from "../src/index.js";
+import { menuFor, resolvePrice, sellDatesAt, type Catalog } from "../src/index.js";
 
 /** Effective dates (TengSern, 5 Dec 2026): a price change from a later date, and an item sold only between two dates. */
 const at = (d: string) => Date.parse(`${d}T00:00:00+08:00`);
@@ -29,5 +29,22 @@ describe("effective dates", () => {
     expect(names("2026-08-31")).toEqual(["Kopi O"]);
     expect(names("2026-09-15")).toEqual(["Kopi O", "Mooncake"]);
     expect(names("2026-10-01")).toEqual(["Kopi O"]); // the end is not included
+  });
+  it("an outlet's own dates replace the brand's at that outlet only; no end date means it sells there with no end", () => {
+    const c = catalog();
+    // MBER sells the mooncake from 15 August with no end; EV follows the brand (September only).
+    c.products[1]!.outletSell = { MBER: { from: at("2026-08-15") } };
+    // Kopi O has no brand dates, but Metropolis stops selling it at the end of the year.
+    c.products[0]!.outletSell = { METROPOLIS: { until: at("2027-01-01") } };
+    const names = (outletId: string, d: string) => menuFor(c, { outletId, channelId: "dine-in", at: at(d) }).map((m) => m.name);
+    expect(names("EV", "2026-08-20")).toEqual(["Kopi O"]);
+    expect(names("MBER", "2026-08-14")).toEqual(["Kopi O"]);
+    expect(names("MBER", "2026-08-20")).toEqual(["Kopi O", "Mooncake"]);
+    expect(names("MBER", "2027-03-01")).toEqual(["Kopi O", "Mooncake"]); // long after the brand's end
+    expect(names("EV", "2027-03-01")).toEqual(["Kopi O"]);
+    expect(names("METROPOLIS", "2026-12-31")).toEqual(["Kopi O"]);
+    expect(names("METROPOLIS", "2027-01-01")).toEqual([]);
+    expect(sellDatesAt(c.products[1]!, "MBER")).toEqual({ from: at("2026-08-15"), own: true });
+    expect(sellDatesAt(c.products[1]!, "EV")).toEqual({ from: at("2026-09-01"), until: at("2026-10-01"), own: false });
   });
 });

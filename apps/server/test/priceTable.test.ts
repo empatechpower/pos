@@ -102,5 +102,23 @@ describe("effective dates", () => {
     const p = (await cat.load()).products.find((x) => x.id === item.id)!;
     expect([p.sellFrom, p.sellUntil]).toEqual([undefined, undefined]);
   });
+
+  it("an outlet keeps its own dates for an item; an end before the start is refused; clearing them follows the brand again; a clone keeps them", async () => {
+    const item = (await cat.load()).products[5]!;
+    const from = Date.parse("2026-08-15T00:00:00+08:00"), until = Date.parse("2026-10-01T00:00:00+08:00");
+    const v0 = (await cat.load()).version;
+    expect(await cat.setOutletSellDates(item.id, "MBER", from, null)).toMatchObject({ ok: true });
+    expect(await cat.setOutletSellDates(item.id, "METRO", from, until)).toMatchObject({ ok: true });
+    const now = await cat.load();
+    expect(now.version).toBeGreaterThan(v0); // so every till fetches the menu again
+    expect(now.products.find((p) => p.id === item.id)!.outletSell).toEqual({ MBER: { from }, METRO: { from, until } });
+    expect(await cat.setOutletSellDates(item.id, "METRO", until, from)).toMatchObject({ ok: false });
+    expect(await cat.setOutletSellDates("no-such-item", "MBER", from, null)).toMatchObject({ ok: false });
+    const copy = await cat.cloneProduct(item.id, `${item.name} (festive)`, 500);
+    expect((await cat.load()).products.find((p) => p.id === (copy as { detail: { id: string } }).detail.id)!.outletSell).toEqual({ MBER: { from }, METRO: { from, until } });
+    expect(await cat.setOutletSellDates(item.id, "MBER", null, null)).toMatchObject({ ok: true });
+    expect(await cat.setOutletSellDates(item.id, "METRO", null, null)).toMatchObject({ ok: true });
+    expect((await cat.load()).products.find((p) => p.id === item.id)!.outletSell).toBeUndefined();
+  });
 });
 
