@@ -1,6 +1,6 @@
 import { apiUrl } from "./base";
 import { isTraining } from "./training";
-import type { BusinessConfig, Catalog } from "@pos/core";
+import type { BusinessConfig, Catalog, OutletMenu } from "@pos/core";
 import { deviceHeader, getDeviceState, markDeviceRejected, needsEnrollment, refreshDeviceMode } from "./device";
 import { getMeta, ingestRemote, markSynced, setMeta, unsynced } from "./db";
 import { learnRelay, relayPass } from "./relay";
@@ -36,17 +36,22 @@ const LS_CONFIG = "pos.config";
 const LS_CATALOG = "pos.catalog";
 export const cachedConfig = (): BusinessConfig | null => JSON.parse(localStorage.getItem(LS_CONFIG) ?? "null");
 export const cachedCatalog = (): Catalog | null => JSON.parse(localStorage.getItem(LS_CATALOG) ?? "null");
+/** What this till's outlet changes of the brand's menu (items off or sold out there). Kept, so it also holds with no connection. */
+const LS_OUTLET_MENU = "pos.outletMenu";
+export interface TillOutletMenu { menu: OutletMenu; version: number }
+export const cachedOutletMenu = (): TillOutletMenu | null => { try { return JSON.parse(localStorage.getItem(LS_OUTLET_MENU) ?? "null") as TillOutletMenu | null; } catch { return null; } };
 
 /**
  * Config + the whole catalog (every pricebook and channel, so any channel can be priced offline).
  * The catalog's version is its ETag: an unchanged catalog costs one tiny 304.
  */
-export async function refreshReference(): Promise<{ config: BusinessConfig; catalog: Catalog } | null> {
+export async function refreshReference(): Promise<{ config: BusinessConfig; catalog: Catalog; outletMenu: TillOutletMenu | null } | null> {
   try {
     const cached = cachedCatalog();
-    const [c, k] = await Promise.all([
+    const [c, k, m] = await Promise.all([
       fetch("/api/config", { headers: deviceHeader() }), // with the device's token, so a till gets its own outlet's tax
       fetch("/api/catalog", { headers: cached ? { "if-none-match": `"v${cached.version}"` } : {} }),
+      fetch("/api/outlet-menu", { headers: deviceHeader() }).catch(() => null), // a screen that is not a paired device has none
     ]);
     if (!c.ok) return null;
     const config = (await c.json()) as BusinessConfig;
@@ -54,7 +59,9 @@ export async function refreshReference(): Promise<{ config: BusinessConfig; cata
     if (!catalog) return null;
     localStorage.setItem(LS_CONFIG, JSON.stringify(config));
     localStorage.setItem(LS_CATALOG, JSON.stringify(catalog));
-    return { config, catalog };
+    const fresh = m?.ok ? ((await m.json().catch(() => null)) as TillOutletMenu | null) : null;
+    if (fresh && typeof fresh.menu === "object") localStorage.setItem(LS_OUTLET_MENU, JSON.stringify(fresh));
+    return { config, catalog, outletMenu: fresh ?? cachedOutletMenu() };
   } catch {
     return null;
   }

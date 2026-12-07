@@ -305,7 +305,14 @@ export function Soundbox() {
   ));
 }
 
-/** Pair with a till: this screen shows a six-digit code for ten minutes; a cashier types it on the till. Nobody signs in here. */
+/** The pairing code as a QR (handbook 5.1 step 1). It holds the six digits and nothing else, so a till's camera or a hand scanner both read it. */
+function PairQr({ code }: { code: string }) {
+  const [img, setImg] = useState("");
+  useEffect(() => { void QRCode.toDataURL(code, { margin: 3, width: 260, errorCorrectionLevel: "M" }).then(setImg).catch(() => setImg("")); }, [code]);
+  return img ? <img src={img} alt="Pairing QR" width={220} height={220} style={{ background: "#fff", borderRadius: 12, margin: "8px auto", display: "block" }} /> : null;
+}
+
+/** Pair with a till: this screen shows a six-digit code for ten minutes; a cashier scans or types it on the till. Nobody signs in here. */
 function Pairing({ known, onDone, onBack }: { known: boolean; onDone: () => void; onBack?: () => void }) {
   const [sess, setSess] = useState<{ id: string; secret: string; code: string; expiresAt: number } | null>(null);
   const [state, setState] = useState<"asking" | "waiting" | "expired" | "failed">("asking");
@@ -345,7 +352,8 @@ function Pairing({ known, onDone, onBack }: { known: boolean; onDone: () => void
       <h1>Pair with a till</h1>
       {state === "waiting" && sess && (
         <>
-          <p>On the till, open Settings, Devices, Add Soundbox, and type this code.</p>
+          <p>On the till, open Settings, Devices, Add Soundbox. Scan this with the till's camera, or type the code.</p>
+          <PairQr code={sess.code} />
           <div className="sb-paircode" aria-label={`Pairing code ${sess.code.split("").join(" ")}`}>{sess.code.slice(0, 3)} {sess.code.slice(3)}</div>
           <p className="sb-hint">Good for {mins} more minute{mins === 1 ? "" : "s"}, and for one use.</p>
         </>
@@ -384,7 +392,7 @@ function PinGate({ onOk, onBack }: { onOk: () => void; onBack: () => void }) {
 
 function SettingsPanel({ s, onPair, onBack }: { s: ServerState; onPair: () => void; onBack: () => void }) {
   const [msg, setMsg] = useState("");
-  const test = () => { unlockSound(); const ok = announcePayment(1250, { volume: s.config.volume, twice: s.config.announceTwice }); setMsg(ok ? "You should hear: PayNow received. Twelve dollars and fifty cents." : "This device has no voice. Payments will show on screen with three chimes."); };
+  const test = () => { unlockSound(); const ok = announcePayment(1250, { volume: s.config.volume, twice: s.config.announceTwice, lang: s.config.language }); setMsg(ok ? (s.config.language === "zh" ? "You should hear: PayNow 收款，十二元五角。 (In English if this device has no Chinese voice.)" : "You should hear: PayNow received. Twelve dollars and fifty cents.") : "This device has no voice. Payments will show on screen with three chimes."); };
   const unpair = async () => { const r = await post("/api/terminal/unpair").catch(() => null); setMsg(r?.ok ? "Unpaired. The keypad still works." : "Could not unpair."); };
   return (
     <div className="sb-center sb-settings">

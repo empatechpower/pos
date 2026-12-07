@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { formatMoney, type Catalog } from "@pos/core";
 import { hasPerm, authHeader, useStaff } from "../auth";
+import { priceRefusal, priceScopeNote, usePriceScope } from "../priceScope";
 import { markDeviceRejected } from "../device";
 import { PriceTable } from "./PriceTable";
 
@@ -24,6 +25,7 @@ export function PricebookEditor({ catalog, bookId }: { catalog: Catalog; bookId:
 
 function OneBook({ catalog, bookId }: { catalog: Catalog; bookId: string }) {
   const staff = useStaff();
+  const scope = usePriceScope(catalog);
   const book = catalog.pricebooks.find((b) => b.id === bookId);
   const [price, setPrice] = useState<Record<string, string>>({});
   /** Member prices as typed. Empty = members pay the normal price. */
@@ -74,7 +76,7 @@ function OneBook({ catalog, bookId }: { catalog: Catalog; bookId: string }) {
     }
     if (!res.ok) {
       const j = (await res.json().catch(() => ({}))) as { problems?: string[]; error?: string };
-      return setMsg({ ok: false, text: `Nothing was saved: ${j.problems?.join("; ") ?? j.error ?? res.status}` });
+      return setMsg({ ok: false, text: `Nothing was saved: ${j.problems?.join("; ") ?? priceRefusal(j.error) ?? j.error ?? res.status}` });
     }
     setMsg({ ok: true, text: `Saved ${changedIds.length} change${changedIds.length === 1 ? "" : "s"} in ${book!.name}. It is live now.` });
     setPrice({});
@@ -86,6 +88,7 @@ function OneBook({ catalog, bookId }: { catalog: Catalog; bookId: string }) {
   return (
     <div className="credit prices wide editor">
       <h2>Edit {book.name}</h2>
+      {scope.scoped && <p className="flash" role="note">{scope.own?.includes(book.id) ? priceScopeNote(scope, catalog) : `${priceScopeNote(scope, catalog)} This list (${book.name}) is not one of them, so changes here will not be saved.`}</p>}
       <p className="muted">Change prices or switch items off, then press <b>Save changes</b>. A <b>Member</b> price is what an attached member pays at the till; leave it empty for the normal price, and it can never be above the price. A price of 0 sells the item for free. An empty price means it isn't sold in this pricebook. <b>Off</b> hides it from online ordering and greys it out on the till; the price is kept.</p>
       {msg && <div className={`flash ${msg.ok ? "" : "warn"}`}>{msg.text}</div>}
       <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>

@@ -2,7 +2,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { reduceAll, type BusinessConfig, type Catalog, type OrderState } from "@pos/core";
 import { hasPerm, staffFetch, useStaff } from "./auth";
 import { allEvents, pendingCount, subscribe } from "./db";
-import { cachedCatalog, cachedConfig, getSyncStatus, refreshReference, subscribeSync } from "./sync";
+import { cachedCatalog, cachedConfig, cachedOutletMenu, getSyncStatus, refreshReference, subscribeSync, type TillOutletMenu } from "./sync";
 
 /** All orders, rebuilt from the local event log whenever it changes. */
 export function useOrders(): OrderState[] {
@@ -46,16 +46,17 @@ export function usePending(): number {
 export const useSyncStatus = () => useSyncExternalStore(subscribeSync, getSyncStatus);
 
 /** Business config + catalog: cached copy first (works offline), refreshed while the server answers. */
-export function useReference(): { config: BusinessConfig | null; catalog: Catalog | null } {
-  const [ref, setRef] = useState<{ config: BusinessConfig | null; catalog: Catalog | null }>({
+export function useReference(): { config: BusinessConfig | null; catalog: Catalog | null; outletMenu: TillOutletMenu | null } {
+  const [ref, setRef] = useState<{ config: BusinessConfig | null; catalog: Catalog | null; outletMenu: TillOutletMenu | null }>({
     config: cachedConfig(),
     catalog: cachedCatalog(),
+    outletMenu: cachedOutletMenu(),
   });
   const status = useSyncStatus();
   useEffect(() => {
     if (!status.reachable) return;
     const load = () =>
-      void refreshReference().then((r) => r && setRef((cur) => (cur.catalog?.version === r.catalog.version && cur.config && JSON.stringify(cur.config) === JSON.stringify(r.config) ? cur : r)));
+      void refreshReference().then((r) => r && setRef((cur) => (cur.catalog?.version === r.catalog.version && cur.config && JSON.stringify(cur.config) === JSON.stringify(r.config) && JSON.stringify(cur.outletMenu?.menu ?? {}) === JSON.stringify(r.outletMenu?.menu ?? {}) ? cur : r)));
     load();
     window.addEventListener("pos:catalog-refresh", load); // a manager just changed something on this device
     const t = window.setInterval(load, 30_000); // a manager's price change reaches the tills within half a minute

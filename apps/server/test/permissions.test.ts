@@ -227,5 +227,23 @@ describe("one person different from their role", () => {
     const view = (await call("/api/settings/permissions", { staff: owner })).json;
     expect(view.options.filter((o: any) => ["tax.remove", "drawer.cash", "session.stay"].includes(o.id)).map((o: any) => o.family)).toEqual(["till", "till", "till"]);
   });
-});
 
+  it("voiding one item is its own permission; whoever may refund may always do it", async () => {
+    resetRolePermissions("bp");
+    const cat = { role: "cashier" as const, merchantId: "bp" };
+    expect(canDo(cat, "item.void")).toBe(false); // a cashier asks a manager by default
+    expect(canDo({ role: "manager", merchantId: "bp" }, "item.void")).toBe(true);
+    // given on its own, it does not bring refunds with it
+    setRolePermissions("cashier", [...rolePermissions("cashier", "bp"), "item.void"], "bp");
+    expect(canDo(cat, "item.void")).toBe(true);
+    expect(canDo(cat, "order.refund")).toBe(false);
+    // a shop that gave its cashiers refunds before this permission existed loses nothing, and one person given refunds can void an item
+    setRolePermissions("cashier", [...rolePermissions("cashier", "bp").filter((x) => x !== "item.void"), "order.refund"], "bp");
+    expect(canDo(cat, "item.void")).toBe(true);
+    resetRolePermissions("bp");
+    expect(canDo({ ...cat, permAllow: ["order.refund"] }, "item.void")).toBe(true);
+    // on the till: a manager's PIN allows it; another cashier's does not
+    expect((await call("/api/approvals", { staff: cashier, body: { approverCode: "MGR", approverPin: "222222", purpose: "void an item", permission: "item.void" } })).json).toMatchObject({ ok: true, approver: { name: "Max" } });
+    expect((await call("/api/approvals", { staff: cashier, body: { approverCode: "CAT", approverPin: "3333", permission: "item.void" } })).json.error).toBe("approver_cannot_approve");
+  });
+});

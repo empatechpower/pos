@@ -2,6 +2,7 @@ import { useState } from "react";
 import { formatMoney, newId, plainText, replacementSaleBodies, returnSimulationDoc, simulateReturn, simulationCode, type BusinessConfig, type CarriedPayment, type Catalog, type OrderEventBody, type OrderState, type ReturnSimulation } from "@pos/core";
 import { record } from "../db";
 import { cachedCatalog } from "../sync";
+import { issueOffline } from "../offlineVouchers";
 import { askApproval } from "../discountPolicy";
 import { currentShiftId } from "../shift";
 import { hasPerm, staffFetch, useStaff } from "../auth";
@@ -157,8 +158,11 @@ export function RefundPanel({ order: o, onDone, startOpen, config }: { order: Or
       }
       await record(o.orderId, { type: "OrderVoided", reason, approvedBy: approver.id, approvedByName: approver.name, simulation: sim.code, ...(newOrderId ? { replacedBy: newOrderId } : {}), ...(offline ? { offline: true, signed: true, byName: staff!.name } : {}) } as unknown as OrderEventBody);
       if (newOrderId) for (const body of replacementSaleBodies(o, s, { key, gstOn: config!.pricing.gstOn, serviceRate: config!.pricing.serviceRate, carry })) await record(newOrderId, body as unknown as OrderEventBody);
-      setBusy(false); setPin("");
       const due = Math.max(0, s.newTotalCents - carry.reduce((n, c) => n + c.cents, 0));
+      // No connection: a new bill that is already paid in full and earned a voucher gets it from this till, so its receipt carries the code
+      // (the server would only issue it at the next sync). With a top-up still due, the voucher comes when that is paid.
+      if (offline && !practice && newOrderId && due === 0) for (const p of s.promos) if (p.voucher) await record(newOrderId, issueOffline({ promotionId: p.promotionId, name: p.name, voucher: p.voucher }, Date.now()) as unknown as OrderEventBody);
+      setBusy(false); setPin("");
       const by = handBack.map((m) => `${formatMoney(m.amountCents)} ${METHOD[m.method]?.toLowerCase() ?? m.method}`).join(" and ");
       if (practice) setMsg(`Practice return done (${sim.code}). The old bill is voided${newOrderId ? " and a new bill was made for the items kept" : ""}.${by ? ` In real use you would give back ${by} by hand.` : ""}${due ? ` The customer would top up ${formatMoney(due)} on the new bill.` : ""} Nothing was recorded in the real system.`);
       else setMsg(`Return done on this till (${sim.code}); it will be sent up when the till is back online. The old bill is voided${newOrderId ? " and a new bill was made for the items kept" : ""}.${by ? ` Give back ${by} by hand.` : ""}${creditBack ? ` ${formatMoney(creditBack)} goes back to the member's credit once the till is online.` : ""}${due ? ` The customer tops up ${formatMoney(due)}: open the new bill in Orders and take the payment.` : ""}`);

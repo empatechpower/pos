@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { applyOutletMenu } from "@pos/core";
 import { tellNotice } from "./proto/confirm";
 import { ConfirmHost } from "./proto/confirm";
 import "./backoffice.css";
@@ -106,7 +107,10 @@ export function App() {
   const device = useDevice();
   const failedJobs = useFailedPrintJobs();
   const newOnline = useNewOnlineOrders();
-  const { config, catalog } = useReference();
+  const { config, catalog: brandCatalog, outletMenu } = useReference();
+  /** The till sells what its own outlet sells: the brand's menu less what this outlet switched off, with its sold-out marks. The back-office screens keep the brand's menu. */
+  const tillCatalog = useMemo(() => (brandCatalog ? applyOutletMenu(brandCatalog, outletMenu?.menu) : null), [brandCatalog, outletMenu]);
+  const catalog = brandCatalog;
   const status = useSyncStatus();
   const pending = usePending();
   const prefs = usePrefs();
@@ -263,7 +267,7 @@ export function App() {
         ) : route === "credit" ? (
           <Credit customerId={customerId} setCustomerId={setCustomerId} online={connected} />
         ) : (
-          <Pos config={config} catalog={catalog} online={connected} customerId={customerId} setCustomerId={setCustomerId} header={<TillHeader bare route={route} config={config ?? null} connected={connected} pending={pending} newOnline={newOnline} hasTables={hasTables} onSync={() => void syncNow()} syncError={status.error} />} />
+          <Pos config={config} catalog={tillCatalog ?? catalog} online={connected} customerId={customerId} setCustomerId={setCustomerId} header={<TillHeader bare route={route} config={config ?? null} connected={connected} pending={pending} newOnline={newOnline} hasTables={hasTables} onSync={() => void syncNow()} syncError={status.error} />} />
         )}
       </main>
     </div>

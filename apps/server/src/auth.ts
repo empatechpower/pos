@@ -9,12 +9,16 @@ export type Permission = "print.manage" | "print.reprint" | "catalog.manage" | "
   /** Approving on the spot what a cashier otherwise needs a manager's PIN for: refunds and voids, discounts above the cashier's limit, closing a shift whose cash does not match. */
   | "order.refund" | "discount.approve" | "shift.approve"
   /** The finer till permissions (Revel's list): take the tax off an order, put cash in or take it out of the drawer, stay signed in. */
-  | "tax.remove" | "drawer.cash" | "session.stay";
+  | "tax.remove" | "drawer.cash" | "session.stay"
+  /** A login tied to an outlet or franchise changing prices in the price lists only its own outlets use. Off unless the brand turns it on. */
+  | "prices.outlet"
+  /** Voiding one item the kitchen already has, without being able to refund or void whole orders. Anyone who may refund may also do this. */
+  | "item.void";
 
 const DEFAULTS: Record<Role, Permission[]> = {
   cashier: ["wallet.read", "wallet.topup", "wallet.spend", "print.reprint"],
-  manager: ["wallet.read", "wallet.topup", "wallet.spend", "wallet.refund", "audit.read", "device.manage", "catalog.manage", "print.manage", "print.reprint", "order.refund", "discount.approve", "shift.approve", "tax.remove", "drawer.cash"],
-  owner: ["wallet.read", "wallet.topup", "wallet.spend", "wallet.refund", "audit.read", "device.manage", "catalog.manage", "print.manage", "print.reprint", "staff.manage", "order.refund", "discount.approve", "shift.approve", "tax.remove", "drawer.cash", "session.stay"],
+  manager: ["wallet.read", "wallet.topup", "wallet.spend", "wallet.refund", "audit.read", "device.manage", "catalog.manage", "print.manage", "print.reprint", "order.refund", "discount.approve", "shift.approve", "tax.remove", "drawer.cash", "item.void"],
+  owner: ["wallet.read", "wallet.topup", "wallet.spend", "wallet.refund", "audit.read", "device.manage", "catalog.manage", "print.manage", "print.reprint", "staff.manage", "order.refund", "discount.approve", "shift.approve", "tax.remove", "drawer.cash", "session.stay", "item.void"],
   // An AI helper or script: change the menu and prices, read reports and credit, reprint tickets. It can never move money,
   // freeze credit, manage devices or printers, or create staff.
   agent: ["wallet.read", "audit.read", "catalog.manage", "print.reprint"],
@@ -35,6 +39,7 @@ export const rolePermissions = (role: Role, merchantId?: string | null): Permiss
 /** `family`: on the till, or in the back office. Revel keeps the two apart (POS role permissions, console permission sets); so do we. */
 export const PERMISSION_OPTIONS: Array<{ id: Permission; label: string; help: string; roles: Array<"cashier" | "manager">; family: "till" | "office" }> = [
   { id: "order.refund", label: "Refund and void orders, and void an item already sent", help: "Without it, a manager's code and PIN is asked for each time.", roles: ["cashier", "manager"], family: "till" },
+  { id: "item.void", label: "Void an item already sent to the kitchen", help: "For someone who should void items but not refund or void whole orders. Anyone who can refund can already do this. Without it, a manager's code and PIN is asked for each time.", roles: ["cashier", "manager"], family: "till" },
   { id: "discount.approve", label: "Give any discount or change a price", help: "Without it, discounts above the cashier's limit need a manager's code and PIN.", roles: ["cashier", "manager"], family: "till" },
   { id: "shift.approve", label: "Close a shift whose cash does not match, and close other people's shifts", help: "Without it, a manager approves the difference.", roles: ["cashier", "manager"], family: "till" },
   { id: "tax.remove", label: "Take the tax off an order", help: "Only where the country's tax rules allow it. Without it, a manager's code and PIN is asked for.", roles: ["cashier", "manager"], family: "till" },
@@ -44,6 +49,7 @@ export const PERMISSION_OPTIONS: Array<{ id: Permission; label: string; help: st
   { id: "print.reprint", label: "Reprint receipts and kitchen tickets, open the cash drawer", help: "", roles: ["cashier", "manager"], family: "till" },
   { id: "audit.read", label: "See the back-office reports and the audit log", help: "", roles: ["cashier", "manager"], family: "office" },
   { id: "catalog.manage", label: "Change the menu and prices", help: "", roles: ["cashier", "manager"], family: "office" },
+  { id: "prices.outlet", label: "Change their own outlet's prices", help: "For people whose login is tied to an outlet or franchise: they may change prices only in a price list that no other outlet uses. Without it, only brand-wide logins change prices.", roles: ["cashier", "manager"], family: "office" },
   { id: "wallet.refund", label: "Adjust member credit and points, freeze credit", help: "", roles: ["manager"], family: "office" },
   { id: "device.manage", label: "Set up tills, outlets and the floor plan", help: "", roles: ["manager"], family: "office" },
   { id: "print.manage", label: "Set up printers", help: "", roles: ["manager"], family: "office" },
@@ -93,9 +99,11 @@ export function permissionsOf(s: Who): Permission[] {
   const named = m && (s.roleId ?? s.role_id) ? (CUSTOM.get(m) ?? []).find((r) => r.id === (s.roleId ?? s.role_id) && r.base === s.role) : undefined;
   const base = named ? [...ALWAYS, ...named.perms] : rolePermissions(s.role, m);
   if (s.role === "owner" || s.role === "agent") return base;
+  // Voiding one item is the smaller part of refunding: whoever may refund may void an item, whatever else is set.
+  const implied = (list: Permission[]): Permission[] => (list.includes("order.refund") && !list.includes("item.void") ? [...list, "item.void"] : list);
   const allow = (s.permAllow ?? s.perm_allow ?? []).filter((p): p is Permission => GIVABLE().includes(p as Permission));
   const deny = new Set((s.permDeny ?? s.perm_deny ?? []).filter((p) => !ALWAYS.includes(p as Permission)));
-  return [...new Set([...base, ...allow])].filter((p) => !deny.has(p));
+  return implied([...new Set([...base, ...allow])].filter((p) => !deny.has(p)));
 }
 export const canDo = (s: Who, p: Permission): boolean => permissionsOf(s).includes(p);
 /** Tidy a person's own differences: only permissions that can be given or taken, and never the same one in both lists (taking away wins). */

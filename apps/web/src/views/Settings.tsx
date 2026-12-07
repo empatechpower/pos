@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { askConfirm } from "../proto/confirm";
 import { scaleSource, setPretendScale } from "../scale";
 import type { Catalog } from "@pos/core";
@@ -84,15 +84,46 @@ function Arrange({ title, help, pool, pref, onChange }: { title: string; help: s
  * Station: payment terminals paired with this till. The first kind is the Rezein Soundbox, a spare phone or tablet at the counter that
  * shows the customer the PayNow QR and says the amount when the money arrives. Pairing: the Soundbox shows a six-digit code, typed here.
  */
+/**
+ * The till's camera reading the Soundbox's pairing QR (handbook 5.1 step 2). It uses the browser's own QR reader; where a browser has
+ * none, or the camera is refused, it says so and the six digits are typed as before. The picture never leaves the device.
+ */
+function PairScanner({ onCode, onProblem }: { onCode: (code: string) => void; onProblem: (msg: string) => void }) {
+  const video = useRef<HTMLVideoElement | null>(null);
+  useEffect(() => {
+    let stream: MediaStream | null = null, timer = 0, done = false;
+    const Detector = (window as unknown as { BarcodeDetector?: new (o: { formats: string[] }) => { detect: (v: HTMLVideoElement) => Promise<Array<{ rawValue: string }>> } }).BarcodeDetector;
+    if (!Detector || !navigator.mediaDevices?.getUserMedia) { onProblem("This browser cannot read a QR with the camera. Type the six digits shown on the Soundbox."); return; }
+    void (async () => {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+        if (done) { stream.getTracks().forEach((t) => t.stop()); return; }
+        const v = video.current!;
+        v.srcObject = stream; await v.play();
+        const reader = new Detector({ formats: ["qr_code"] });
+        timer = window.setInterval(async () => {
+          try {
+            const digits = (await reader.detect(v)).map((x) => x.rawValue.replace(/\D/g, "")).find((x) => x.length === 6);
+            if (digits && !done) { done = true; onCode(digits); }
+          } catch { /* a frame that could not be read: the next one is tried */ }
+        }, 300);
+      } catch { if (!done) onProblem("The camera could not be used (it may need to be allowed for this page). Type the six digits shown on the Soundbox."); }
+    })();
+    return () => { done = true; window.clearInterval(timer); stream?.getTracks().forEach((t) => t.stop()); };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  return <div className="settingsgroup"><video ref={video} muted playsInline aria-label="Camera: point it at the Soundbox's QR" style={{ width: 280, maxWidth: "100%", borderRadius: 12, background: "#000" }} /><span className="muted">Point the camera at the QR on the Soundbox.</span></div>;
+}
+
 function Terminals({ onMsg }: { onMsg: (m: string) => void }) {
   const [list, setList] = useState<Array<{ id: string; name: string; kind: string; online: boolean }>>([]);
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const load = async () => { const r = await staffFetch("/api/terminals"); if ("res" in r && r.res.ok) setList(((await r.res.json()) as { terminals: Array<{ id: string; name: string; kind: string; online: boolean }> }).terminals); };
   useEffect(() => { void load(); const t = window.setInterval(() => void load(), 5000); return () => window.clearInterval(t); }, []);
-  const pair = async () => {
+  const [scanning, setScanning] = useState(false);
+  const pair = async (scanned?: string) => {
     setBusy(true);
-    const r = await staffFetch("/api/terminals/pair", { body: { code } });
+    const r = await staffFetch("/api/terminals/pair", { body: { code: scanned ?? code } });
     setBusy(false);
     if (!("res" in r)) return onMsg(r.problem);
     const j = (await r.res.json().catch(() => ({}))) as { name?: string; error?: string };
@@ -103,7 +134,7 @@ function Terminals({ onMsg }: { onMsg: (m: string) => void }) {
   return (
     <>
       <h3>Soundbox</h3>
-      <p className="muted">A spare phone or tablet at the counter that shows the customer the PayNow QR and says the amount aloud when the money arrives. On that device, open <b>{location.origin}/soundbox</b>. It shows a six-digit code: type it here.</p>
+      <p className="muted">A spare phone or tablet at the counter that shows the customer the PayNow QR and says the amount aloud when the money arrives. On that device, open <b>{location.origin}/soundbox</b>. It shows a QR and a six-digit code: scan the QR with this till's camera, or type the code here.</p>
       {list.map((t) => (
         <div className="settingsgroup" key={t.id}>
           <span><b>{t.name}</b> · {t.online ? "connected" : "not connected (PayNow QRs show on this till only)"}</span>
@@ -113,7 +144,9 @@ function Terminals({ onMsg }: { onMsg: (m: string) => void }) {
       <div className="settingsgroup">
         <input aria-label="Soundbox pairing code" inputMode="numeric" placeholder="6-digit code" maxLength={7} value={code} onChange={(e) => setCode(e.target.value.replace(/[^0-9 ]/g, ""))} style={{ width: 150 }} />
         <button className="primary" disabled={busy || code.replace(/\D/g, "").length !== 6} onClick={() => void pair()}>{list.length ? "Pair another Soundbox" : "Add Soundbox"}</button>
+        <button disabled={busy} onClick={() => setScanning(!scanning)}>{scanning ? "Stop camera" : "Scan its QR"}</button>
       </div>
+      {scanning && <PairScanner onCode={(c) => { setScanning(false); setCode(c); void pair(c); }} onProblem={(m) => { setScanning(false); onMsg(m); }} />}
     </>
   );
 }

@@ -12,6 +12,7 @@ import { PriceChangesPanel } from "./PriceChangesPanel";
 import { PromotionsPanel } from "./PromotionsPanel";
 import { hasPerm, authHeader, staffFetch, useStaff } from "../auth";
 import { markDeviceRejected } from "../device";
+import { priceRefusal, priceScopeNote, usePriceScope } from "../priceScope";
 
 const KINDS: Array<[ChannelKind, string]> = [
   ["dine_in", "Dine in"],
@@ -52,6 +53,9 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
   const [editingOptions, setEditingOptions] = useState<string | null>(null);
   /** Sale dates: for every outlet (the brand's), or one outlet's own. Staff tied to an outlet or franchise only see theirs. */
   const [outlets, setOutlets] = useState<{ list: Array<{ id: string; name: string }>; brandWide: boolean }>({ list: [], brandWide: true });
+  const scope = usePriceScope(catalog);
+  // A login tied to an outlet starts on a price list it may change.
+  useEffect(() => { if (scope.own?.length && !scope.own.includes(bookId)) setBookId(scope.own[0]!); }, [scope.own?.join(",")]); // eslint-disable-line react-hooks/exhaustive-deps
   const [datesFor, setDatesFor] = useState("");
   useEffect(() => {
     void fetch("/api/brand").then(async (r) => r.ok && setBrand((await r.json()) as Brand));
@@ -114,7 +118,7 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
     if (res.status === 403) return setMsg("This account isn't allowed to change prices.");
     if (!res.ok) {
       const j = (await res.json().catch(() => ({}))) as { problems?: string[]; error?: string };
-      return setMsg(`Not changed: ${j.problems?.join("; ") ?? j.error ?? res.status}`);
+      return setMsg(`Not changed: ${j.problems?.join("; ") ?? priceRefusal(j.error) ?? j.error ?? res.status}`);
     }
     setMsg(done);
     window.dispatchEvent(new Event("pos:catalog-refresh"));
@@ -129,7 +133,7 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
     if (res.status === 401) return "Your session has ended. Sign in again. Nothing was changed.";
     if (!res.ok) {
       const j = (await res.json().catch(() => ({}))) as { problems?: string[]; error?: string };
-      return `Not saved: ${j.problems?.join("; ") ?? j.error ?? res.status}`;
+      return `Not saved: ${j.problems?.join("; ") ?? priceRefusal(j.error) ?? j.error ?? res.status}`;
     }
     setEditingOptions(null);
     setMsg(options.length ? `Options saved for ${p.name}.` : `Options cleared for ${p.name}.`);
@@ -163,6 +167,7 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
     <div className="credit prices">
       <h2>Prices</h2>
       {msg && <div className="flash">{msg}</div>}
+      {priceScopeNote(scope, catalog) && <p className="flash" role="note">{priceScopeNote(scope, catalog)}</p>}
 
       <label className="field">
         Pricebook

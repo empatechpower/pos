@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { spokenAmount } from "@pos/core";
+import { spokenAmount, spokenAmountZh } from "@pos/core";
 
 /**
  * Every sound the app makes about a payment goes through here (Virtual Soundbox handbook 4.1: one announcer, never speech calls
@@ -84,6 +84,16 @@ export function paymentSentence(amountCents: number): string {
   const a = spokenAmount(amountCents);
   return `PayNow received. ${a.charAt(0).toUpperCase()}${a.slice(1)}.`;
 }
+/** The same in Mandarin ("PayNow 收款，十二元五角。"), or null when it must be said in English: an amount the wording is not written for. */
+export function paymentSentenceZh(amountCents: number): string | null {
+  const a = spokenAmountZh(amountCents);
+  return a ? `PayNow 收款，${a}。` : null;
+}
+/** Can this device speak Mandarin? The Rezein app's voice is asked to; a browser must have a Chinese voice installed. */
+function hasZhVoice(): boolean {
+  if (hasNativeVoice()) return true;
+  try { const v = window.speechSynthesis.getVoices(); return v.some((x) => /^(zh|cmn)/i.test(x.lang)); } catch { return false; }
+}
 
 // One after another: a second payment waits for the first to finish being said.
 let busyUntil = 0;
@@ -94,8 +104,10 @@ let busyUntil = 0;
 export function announcePayment(amountCents: number, o: { volume?: number; twice?: boolean; lang?: "en" | "zh" } = {}): boolean {
   if (!state.unlocked && !hasNativeVoice()) return false;
   const volume = (o.volume ?? 100) / 100;
-  // Mandarin wording is not signed off (handbook 15.2): until it is, every amount is said in English rather than said wrong.
-  const text = paymentSentence(amountCents);
+  // Mandarin only when the shop chose it, the amount has wording, and this device has a Chinese voice; otherwise English, never wrong.
+  const zh = o.lang === "zh" && hasZhVoice() ? paymentSentenceZh(amountCents) : null;
+  const text = zh ?? paymentSentence(amountCents);
+  const lang = zh ? "zh-CN" : "en-SG";
   const wait = Math.max(0, busyUntil - Date.now());
   const each = 4500;
   busyUntil = Date.now() + wait + each * (o.twice ? 2 : 1);
@@ -103,8 +115,8 @@ export function announcePayment(amountCents: number, o: { volume?: number; twice
   window.setTimeout(() => {
     chime("success", volume);
     window.setTimeout(() => {
-      if (!speak(text, { volume })) { chime("success", volume); window.setTimeout(() => chime("success", volume), 700); }
-      else if (o.twice) window.setTimeout(() => speak(text.replace(/^PayNow received\. /, ""), { volume }), each - 600);
+      if (!speak(text, { volume, lang })) { chime("success", volume); window.setTimeout(() => chime("success", volume), 700); }
+      else if (o.twice) window.setTimeout(() => speak(text.replace(/^PayNow received\. |^PayNow 收款，/, ""), { volume, lang }), each - 600);
     }, 600);
   }, wait);
   if (!hasNativeVoice() && !("speechSynthesis" in window)) spoke = false;

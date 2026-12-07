@@ -177,6 +177,21 @@ export interface PriceContext {
 /** The old three-way fulfilment an order still records, for anything that predates channels. */
 export const fulfilmentOf = (kind: ChannelKind): Fulfilment => (kind === "other" ? "takeaway" : kind);
 
+/**
+ * The price lists that belong to these outlets alone: used by at least one of them, by no other outlet, and never as a brand-wide list
+ * (the default, or one a dining option uses at every outlet). These are the lists a login tied to those outlets may change prices in.
+ */
+export function outletPricebookIds(catalog: Catalog, outletIds: readonly string[]): string[] {
+  const mine = new Set(outletIds);
+  const used = new Set<string>(), shared = new Set<string>([catalog.defaultPricebookId]);
+  for (const a of catalog.assignments) (a.outletId && mine.has(a.outletId) ? used : shared).add(a.pricebookId);
+  for (const z of catalog.zones ?? []) {
+    const all = z.outletIds.length > 0 && z.outletIds.every((o) => mine.has(o));
+    for (const b of z.books) (all ? used : shared).add(b.pricebookId);
+  }
+  return catalog.pricebooks.map((b) => b.id).filter((id) => used.has(id) && !shared.has(id));
+}
+
 /** Pricebooks that apply in this context, most specific first, without repeats. */
 export function pricebookChain(catalog: Catalog, ctx: PriceContext): Pricebook[] {
   const a = catalog.assignments;

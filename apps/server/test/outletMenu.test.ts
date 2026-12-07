@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { PRESETS, menuFor, type Catalog } from "@pos/core";
+import { PRESETS, applyOutletMenu, menuFor, type Catalog } from "@pos/core";
 import { buildApp } from "../src/app.js";
-import { createStaff } from "../src/auth.js";
+import { PERMISSION_OPTIONS, createStaff, rolePermissions, setRolePermissions } from "../src/auth.js";
 import { PgCatalogStore } from "../src/catalog.js";
 import { seedCatalog } from "../src/catalogSeed.js";
 import { createEnrollmentCode, enroll } from "../src/devices.js";
@@ -205,3 +205,79 @@ describe("each outlet's own sale dates for an item (TengSern, 6 Dec 2026)", () =
   });
 });
 
+
+describe("an outlet's own prices are a permission (handout section 5 rule 2: off unless the brand allows it)", () => {
+  const price = (book: string, cents: number, staff: string) => call(`/api/catalog/pricebooks/${book}/prices/${teaId}`, { method: "PUT", body: { priceCents: cents }, staff });
+  const priceOf = async (book: string) => ((await call("/api/catalog")).json as Catalog).pricebooks.find((b) => b.id === book)?.prices[teaId];
+  let evBook = "", cbdBook = "", main = "";
+
+  beforeAll(async () => {
+    expect((await call("/api/catalog/pricebooks", { body: { name: "EV own prices" }, staff: owner })).status).toBe(200);
+    expect((await call("/api/catalog/pricebooks", { body: { name: "CBD own prices 2" }, staff: owner })).status).toBe(200);
+    const c = (await call("/api/catalog")).json as Catalog;
+    main = c.defaultPricebookId;
+    evBook = c.pricebooks.find((b) => b.name === "EV own prices")!.id;
+    cbdBook = c.pricebooks.find((b) => b.name === "CBD own prices 2")!.id;
+    expect((await call("/api/catalog/assignments", { method: "PUT", body: { pricebookId: evBook, outletId: "EV", channelId: "take-away" }, staff: owner })).status).toBe(200);
+    expect((await call("/api/catalog/assignments", { method: "PUT", body: { pricebookId: cbdBook, outletId: "CBD", channelId: "take-away" }, staff: owner })).status).toBe(200);
+    expect((await price(evBook, 260, owner)).status).toBe(200);
+  });
+  afterAll(() => { setRolePermissions("manager", rolePermissions("manager", "bp").filter((p) => p !== "prices.outlet"), "bp"); });
+
+  it("without the permission an outlet's manager changes no price anywhere, by any route", async () => {
+    expect((await price(evBook, 999, evMgr)).json).toMatchObject({ error: "brand_only" });
+    expect((await call("/api/catalog/prices", { body: { books: { [evBook]: { [teaId]: 999 } } }, staff: evMgr })).status).toBe(403);
+    expect((await call(`/api/catalog/pricebooks/${evBook}/bulk`, { body: { prices: { [teaId]: 999 } }, staff: evMgr })).status).toBe(403);
+    expect((await call("/api/catalog/price-changes", { method: "PUT", body: { productId: teaId, pricebookId: evBook, priceCents: 999, from: Date.now() + 86_400_000 }, staff: evMgr })).status).toBe(403);
+    expect(await priceOf(evBook)).toBe(260);
+  });
+
+  it("with it they change prices in the list only their outlet uses, and in no other", async () => {
+    expect(PERMISSION_OPTIONS.some((o) => o.id === "prices.outlet")).toBe(true);
+    expect(rolePermissions("manager", "bp")).not.toContain("prices.outlet"); // off by default
+    setRolePermissions("manager", [...rolePermissions("manager", "bp"), "prices.outlet"], "bp");
+    expect((await price(evBook, 270, evMgr)).status).toBe(200);
+    expect(await priceOf(evBook)).toBe(270);
+    // the brand's main list and another outlet's list stay closed to her
+    expect((await price(main, 999, evMgr)).json).toMatchObject({ error: "not_your_price_list" });
+    expect((await price(cbdBook, 999, evMgr)).json).toMatchObject({ error: "not_your_price_list" });
+    // the price table: one list that is not hers refuses the whole save
+    expect((await call("/api/catalog/prices", { body: { books: { [evBook]: { [teaId]: 280 }, [main]: { [teaId]: 999 } } }, staff: evMgr })).status).toBe(403);
+    expect(await priceOf(evBook)).toBe(270);
+    expect((await call("/api/catalog/prices", { body: { books: { [evBook]: { [teaId]: 280 } } }, staff: evMgr })).status).toBe(200);
+    expect(await priceOf(evBook)).toBe(280);
+    expect((await call(`/api/catalog/pricebooks/${evBook}/bulk`, { body: { prices: { [teaId]: 285 } }, staff: evMgr })).status).toBe(200);
+    // a price from a later date, and cancelling it: her own list only
+    const later = await call("/api/catalog/price-changes", { method: "PUT", body: { productId: teaId, pricebookId: evBook, priceCents: 300, from: Date.now() + 86_400_000 }, staff: evMgr });
+    expect(later.status).toBe(200);
+    expect((await call("/api/catalog/price-changes", { method: "PUT", body: { productId: teaId, pricebookId: main, priceCents: 300, from: Date.now() + 86_400_000 }, staff: evMgr })).status).toBe(403);
+    expect((await call(`/api/catalog/price-changes/${later.json.id}`, { method: "DELETE", staff: evMgr })).status).toBe(200);
+    // everything else about the menu is still the brand's
+    expect((await call("/api/catalog/pricebooks", { body: { name: "Eve's list" }, staff: evMgr })).json).toMatchObject({ error: "brand_only" });
+    expect((await call("/api/catalog/assignments", { method: "PUT", body: { pricebookId: evBook, outletId: "CBD", channelId: "take-away" }, staff: evMgr })).status).toBe(403);
+  });
+
+  it("a list that another outlet starts to use is no longer hers", async () => {
+    expect((await call("/api/catalog/assignments", { method: "PUT", body: { pricebookId: evBook, outletId: "CBD", channelId: "dine-in" }, staff: owner })).status).toBe(200);
+    expect((await price(evBook, 999, evMgr)).json).toMatchObject({ error: "not_your_price_list" });
+    expect((await price(evBook, 290, owner)).status).toBe(200); // a brand-wide login is not limited
+  });
+});
+
+describe("a till is sent what its own outlet switches off or marks sold out", () => {
+  it("the device's outlet decides, and a screen that is not a paired device gets nothing", async () => {
+    expect((await call(`/api/outlets/EV/menu/${teaId}`, { method: "PUT", body: { soldOut: true }, staff: owner })).status).toBe(200);
+    expect((await call(`/api/outlets/CBD/menu/${bowlId}`, { method: "PUT", body: { off: true }, staff: owner })).status).toBe(200);
+    const mine = await call("/api/outlet-menu"); // this till is at EV
+    expect(mine.status).toBe(200);
+    expect(mine.json.menu[teaId]).toMatchObject({ soldOut: true });
+    expect(mine.json.menu[bowlId]?.off).toBeUndefined(); // CBD's switch is not EV's
+    const till = applyOutletMenu((await call("/api/catalog")).json as Catalog, mine.json.menu);
+    expect(till.products.find((p) => p.id === teaId)?.soldOut).toBe(true);
+    const kept = device; device = "";
+    expect((await call("/api/outlet-menu")).status).toBeGreaterThanOrEqual(400);
+    device = kept;
+    expect((await call(`/api/outlets/EV/menu/${teaId}`, { method: "PUT", body: { soldOut: null }, staff: owner })).status).toBe(200);
+    expect((await call("/api/outlet-menu")).json.menu[teaId]).toBeUndefined();
+  });
+});

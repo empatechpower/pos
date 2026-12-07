@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { menuFor, resolvePrice, sellDatesAt, type Catalog } from "../src/index.js";
+import { menuFor, outletPricebookIds, resolvePrice, sellDatesAt, type Catalog } from "../src/index.js";
 
 /** Effective dates (TengSern, 5 Dec 2026): a price change from a later date, and an item sold only between two dates. */
 const at = (d: string) => Date.parse(`${d}T00:00:00+08:00`);
@@ -46,5 +46,28 @@ describe("effective dates", () => {
     expect(names("METROPOLIS", "2027-01-01")).toEqual([]);
     expect(sellDatesAt(c.products[1]!, "MBER")).toEqual({ from: at("2026-08-15"), own: true });
     expect(sellDatesAt(c.products[1]!, "EV")).toEqual({ from: at("2026-09-01"), until: at("2026-10-01"), own: false });
+  });
+});
+
+describe("the price lists that are an outlet's own", () => {
+  const book = (id: string) => ({ id, name: id, prices: {} });
+  const base = { version: 1, defaultPricebookId: "main", products: [], channels: [], pricebooks: ["main", "a", "b", "c", "z1", "z2"].map(book) } as unknown as Catalog;
+  it("only lists used by those outlets and by nobody else; never the default or a brand-wide list", () => {
+    const c: Catalog = { ...base,
+      assignments: [
+        { pricebookId: "a", outletId: "MBER", channelId: "dine-in" }, // MBER's alone
+        { pricebookId: "b", outletId: "MBER" }, { pricebookId: "b", outletId: "METRO" }, // shared by two outlets
+        { pricebookId: "c", channelId: "take-away" }, // every outlet's take-away
+        { pricebookId: "main", outletId: "MBER", channelId: "grab" }, // the default stays the brand's even when assigned
+      ],
+      zones: [
+        { id: "north", name: "North", outletIds: ["MBER"], books: [{ pricebookId: "z1" }] },
+        { id: "south", name: "South", outletIds: ["MBER", "METRO"], books: [{ pricebookId: "z2" }] },
+      ],
+    } as Catalog;
+    expect(outletPricebookIds(c, ["MBER"])).toEqual(["a", "z1"]);
+    expect(outletPricebookIds(c, ["METRO"])).toEqual([]);
+    expect(outletPricebookIds(c, ["MBER", "METRO"])).toEqual(["a", "b", "z1", "z2"]); // a franchise holding both
+    expect(outletPricebookIds(c, [])).toEqual([]);
   });
 });

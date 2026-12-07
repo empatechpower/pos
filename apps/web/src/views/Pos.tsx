@@ -757,7 +757,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     if (o && o.payments.some((p) => p.confirmed)) return notify("This order has payments. Refund the item from Orders instead.");
     const reason = await askText({ title: `Void ${l.qty}× ${l.item.name}?`, message: "It is taken off the order and off the kitchen screen. Say why.", label: "Reason", ok: "Void it" });
     if (!reason) return;
-    const approver = hasPerm(staff, "order.refund") ? { id: staff!.code, name: staff!.name } : await askManager("order.refund", "void an item", `Voiding ${l.item.name}`);
+    const approver = hasPerm(staff, "item.void") || hasPerm(staff, "order.refund") ? { id: staff!.code, name: staff!.name } : await askManager("item.void", "void an item", `Voiding ${l.item.name}`);
     if (!approver) return;
     await record(orderId, { type: "LineVoided", lineId: l.sent.lineId, reason, approvedBy: approver.id, approvedByName: approver.name, ...(staff ? { byName: staff.name } : {}) });
     setBag((cur) => cur.filter((x) => x.key !== key));

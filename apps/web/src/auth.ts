@@ -17,7 +17,7 @@ export interface StaffInfo {
 }
 
 /** The things a manager can be asked to allow at the till. */
-const APPROVALS = ["discount.approve", "tax.remove", "drawer.cash", "order.refund"];
+const APPROVALS = ["discount.approve", "tax.remove", "drawer.cash", "order.refund", "item.void"];
 const LS_TOKEN = "pos.token";
 const LS_STAFF = "pos.staff";
 let staff: StaffInfo | null = JSON.parse(localStorage.getItem(LS_STAFF) ?? "null");

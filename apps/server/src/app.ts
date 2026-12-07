@@ -2,7 +2,7 @@ import cors from "@fastify/cors";
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { formatMoney, mixProfit, outletCodeProblem, withTaxPack, isTaxCountry, TAX_PACKS, DEFAULT_COUNTRY, cleanTenderRounding, taxPackFor, type BuilderSpec, guestCheck, plainText, receipt, type OrderState, replacementSaleBodies, type PrintContext, commissionOf, tabPaymentReceipt, type ProductStock, validateProductStock, isTimeZone, validCoordinates, validateOutletOverride, validateWindows, type MenuWindows, confirmedPaid, hourly, isFullyPaid, productMix, summarize, menuFor, newId, orderTotals, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type ChannelKind, type OptionGroup, type OrderEvent, cleanPromotion, type Promotion, simulateReturn, simulationCode, returnSimulationDoc, promoSettlement } from "@pos/core";
+import { formatMoney, outletPricebookIds, mixProfit, outletCodeProblem, withTaxPack, isTaxCountry, TAX_PACKS, DEFAULT_COUNTRY, cleanTenderRounding, taxPackFor, type BuilderSpec, guestCheck, plainText, receipt, type OrderState, replacementSaleBodies, type PrintContext, commissionOf, tabPaymentReceipt, type ProductStock, validateProductStock, isTimeZone, validCoordinates, validateOutletOverride, validateWindows, type MenuWindows, confirmedPaid, hourly, isFullyPaid, productMix, summarize, menuFor, newId, orderTotals, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type ChannelKind, type OptionGroup, type OrderEvent, cleanPromotion, type Promotion, simulateReturn, simulationCode, returnSimulationDoc, promoSettlement } from "@pos/core";
 import { canDo, permissionsOf, PERMISSION_OPTIONS, loadRolePermissions, rolePermissions, saveRolePermissions, setRolePermissions, CASHIER_TOPUP_LIMIT_CENTS, audit, checkStaffPin, authenticate, authenticateAgent, can, createAgent, createConnectCode, redeemConnectCode, createStaff, listAgents, login, loginByPhone, logout, normalisePhone, setStaffPhone, recentAudit, revokeAgent, type Permission, type Role, type Staff, checkStaffBy, customRoles, setCustomRoles } from "./auth.js";
 import type { CatalogStore, ChangeResult, PgCatalogStore } from "./catalog.js";
 import type { Db } from "./db/pool.js";
@@ -176,6 +176,12 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     if (req.headers["if-none-match"] === etag) return reply.code(304).send();
     return reply.header("etag", etag).header("cache-control", "no-cache").send(c);
   });
+
+  /**
+   * What this device's outlet changes of the brand's menu (items off or sold out there, its own build rules, sold-out options), so a till
+   * sells what its outlet sells, also with no connection. The customer screens get the same from the shop routes.
+   */
+  app.get("/api/outlet-menu", { preHandler: needsDevice }, async (req) => loadOutletMenu(db, merchantId, req.device!.outletId));
 
   /** A few bytes: the menu's version. A phone compares it with its own and downloads the menu only when it differs. */
   app.get("/api/catalog/version", async (_req, reply) => reply.header("cache-control", "no-store").send({ version: await catalog.version() }));
@@ -1506,9 +1512,24 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   if (catalogAdmin) {
     const cat = catalogAdmin;
     /** Run a change, audit it with who/what/old→new, and answer with the new catalog version. */
-    const changed = async (req: FastifyRequest, reply: FastifyReply, action: string, run: () => Promise<ChangeResult>) => {
-      // The menu and prices belong to the brand: a franchise or outlet login can read them but not change them.
-      if ((await visibleOutletIds(db, merchantId, req.staff!)) !== null) return reply.code(403).send({ error: "brand_only" });
+    /**
+     * May this login change prices in these price lists? A brand-wide login may, in any. A login tied to an outlet or franchise may only
+     * with the "prices.outlet" permission, and only in price lists that its own outlets alone use (handout section 5 rule 2: a merchant
+     * setting, off by default). Answers the refusal itself and returns false.
+     */
+    const mayPrice = async (req: FastifyRequest, reply: FastifyReply, books: readonly string[]): Promise<boolean> => {
+      const visible = await visibleOutletIds(db, merchantId, req.staff!);
+      if (visible === null) return true;
+      if (!canDo(req.staff!, "prices.outlet")) { await reply.code(403).send({ error: "brand_only", needs: "prices.outlet" }); return false; }
+      const own = new Set(outletPricebookIds(await cat.load(), visible));
+      if (!books.length || books.some((b) => !own.has(b))) { await reply.code(403).send({ error: "not_your_price_list" }); return false; }
+      return true;
+    };
+    const changed = async (req: FastifyRequest, reply: FastifyReply, action: string, run: () => Promise<ChangeResult>, priceLists?: readonly string[]) => {
+      // The menu and prices belong to the brand: a franchise or outlet login can read them but not change them, except prices in its own
+      // outlets' price lists when it has been allowed to (mayPrice).
+      if (priceLists) { if (!(await mayPrice(req, reply, priceLists))) return reply; }
+      else if ((await visibleOutletIds(db, merchantId, req.staff!)) !== null) return reply.code(403).send({ error: "brand_only" });
       const r = await run();
       if (!r.ok) return reply.code(400).send({ error: "invalid_change", problems: r.problems });
       await audit(db, merchantId, req.staff!.id, `catalog.${action}`, r.detail);
@@ -1525,7 +1546,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       async (req, reply) => {
         const p = req.body?.priceCents;
         if (p !== null && !isCents(p)) return bad(reply, "priceCents must be a whole number of cents, 0 or more, or null to remove");
-        return changed(req, reply, "price", () => cat.setPrice(req.params.id, req.params.productId, p as number | null));
+        return changed(req, reply, "price", () => cat.setPrice(req.params.id, req.params.productId, p as number | null), [req.params.id]);
       },
     );
 
@@ -1555,7 +1576,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     /** Switch an item off (or back on) in one pricebook: hidden from online ordering, greyed out on a till. It keeps its price. */
     app.put<{ Params: { id: string; productId: string }; Body: { off?: boolean } }>("/api/catalog/pricebooks/:id/off/:productId", manage, async (req, reply) => {
       if (typeof req.body?.off !== "boolean") return bad(reply, "off must be true or false");
-      return changed(req, reply, "pricebook.off", () => cat.setOff(req.params.id, req.params.productId, req.body!.off!));
+      return changed(req, reply, "pricebook.off", () => cat.setOff(req.params.id, req.params.productId, req.body!.off!), [req.params.id]);
     });
 
     /** Edit many items in one pricebook at once: { prices: { itemId: cents | null }, off: { itemId: true | false } }. All or nothing. */
@@ -1564,6 +1585,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       const books = req.body?.books;
       if (!books || typeof books !== "object" || Array.isArray(books) || Object.values(books).some((b) => !b || typeof b !== "object" || Array.isArray(b))) return reply.code(400).send({ error: "send { books: { pricebookId: { productId: cents or null } } }" });
       if (Object.values(books).reduce((n, b) => n + Object.keys(b).length, 0) > 20_000) return reply.code(400).send({ error: "too many prices in one go" });
+      if (!(await mayPrice(req, reply, Object.keys(books)))) return reply;
       const r = await catalogAdmin.bulkPrices(books);
       if (!r.ok) return reply.code(409).send({ error: "not_saved", problems: r.problems });
       await audit(db, merchantId, req.staff!.id, "catalog.prices_table", { books: Object.fromEntries(Object.entries(books).map(([k, v]) => [k, Object.keys(v).length])) });
@@ -1575,7 +1597,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       for (const v of Object.values(memberPrices ?? {})) if (v !== null && !isCents(v)) return bad(reply, "every member price must be a whole number of cents, 0 or more, or null to remove");
       for (const v of Object.values(prices ?? {})) if (v !== null && !isCents(v)) return bad(reply, "every price must be a whole number of cents, 0 or more, or null to remove");
       for (const v of Object.values(off ?? {})) if (typeof v !== "boolean") return bad(reply, "off values must be true or false");
-      return changed(req, reply, "pricebook.bulk", () => cat.bulkUpdate(req.params.id, { prices, off, memberPrices }));
+      return changed(req, reply, "pricebook.bulk", () => cat.bulkUpdate(req.params.id, { prices, off, memberPrices }), [req.params.id]);
     });
 
     /** A new pricebook that copies this one (every price and switch), with a new channel of the same name pointed at it. */
@@ -1638,12 +1660,15 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     app.put<{ Body: { productId?: string; pricebookId?: string; priceCents?: number; from?: number | string } }>("/api/catalog/price-changes", manage, async (req, reply) => {
       const b = req.body ?? {};
       const from = typeof b.from === "string" ? Date.parse(b.from) : Number(b.from);
+      if (!(await mayPrice(req, reply, [String(b.pricebookId ?? "")]))) return reply;
       const r = await catalogAdmin.schedulePriceChange({ productId: String(b.productId ?? ""), pricebookId: String(b.pricebookId ?? ""), priceCents: Number(b.priceCents), from, by: req.staff!.id });
       if (!r.ok) return reply.code(400).send({ error: "not_saved", problems: r.problems });
       await audit(db, merchantId, req.staff!.id, "catalog.price_change", { productId: b.productId, pricebookId: b.pricebookId, priceCents: b.priceCents, from: new Date(from).toISOString() });
       return { ok: true, id: r.detail.id, version: r.version };
     });
     app.delete<{ Params: { id: string } }>("/api/catalog/price-changes/:id", manage, async (req, reply) => {
+      const pending = ((await cat.load()).priceChanges ?? []).find((x) => x.id === req.params.id);
+      if (pending && !(await mayPrice(req, reply, [pending.pricebookId]))) return reply;
       const r = await catalogAdmin.cancelPriceChange(req.params.id);
       if (!r.ok) return reply.code(404).send({ error: "not_found" });
       await audit(db, merchantId, req.staff!.id, "catalog.price_change_cancelled", { id: req.params.id });

@@ -52,7 +52,7 @@ export function registerDiscountPolicy(app: FastifyInstance, d: { db: Db; mercha
 
   // The approver must hold the permission the action needs (a discount by default; taking the tax off, cash in or out, voiding an item...).
   app.post<{ Body: { approverCode?: string; approverPin?: string; purpose?: string; permission?: string } }>("/api/approvals", { preHandler: needs("wallet.spend") }, async (req, reply) => {
-    const permission = (["discount.approve", "tax.remove", "drawer.cash", "order.refund"] as const).find((p) => p === (req.body?.permission ?? "discount.approve"));
+    const permission = (["discount.approve", "tax.remove", "drawer.cash", "order.refund", "item.void"] as const).find((p) => p === (req.body?.permission ?? "discount.approve"));
     if (!permission) return reply.code(400).send({ error: "unknown_permission" });
     const code = String(req.body?.approverCode ?? "").trim(), pin = String(req.body?.approverPin ?? "");
     if (!code || !pin) return reply.code(428).send({ error: "manager_approval_needed" });
@@ -83,7 +83,7 @@ export function registerDiscountPolicy(app: FastifyInstance, d: { db: Db; mercha
   app.get("/api/approvers", { preHandler: needs("wallet.spend") }, async () => ({ approvers: (await approversOf(db, merchantId)).map((s) => ({ id: s.id, code: s.code, perms: s.perms })) }));
 }
 
-const APPROVALS = ["discount.approve", "tax.remove", "drawer.cash", "order.refund"] as const;
+const APPROVALS = ["discount.approve", "tax.remove", "drawer.cash", "order.refund", "item.void"] as const;
 async function approversOf(db: Db, merchantId: string): Promise<Array<{ id: string; code: string; name: string; perms: string[] }>> {
   const rows = (await db.query("SELECT * FROM staff WHERE merchant_id=$1 AND active", [merchantId])).rows;
   return rows.map((r) => ({ id: r.id as string, code: r.code as string, name: r.name as string, perms: APPROVALS.filter((p) => canDo(r, p)) })).filter((s) => s.perms.length);

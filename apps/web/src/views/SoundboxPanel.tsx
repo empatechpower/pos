@@ -67,7 +67,13 @@ export function SoundboxPanel() {
         <label className="inline"><input type="checkbox" checked={c.announceTwice} onChange={(e) => set({ announceTwice: e.target.checked })} /> Say the amount twice (for a noisy shop)</label>
         <label className="inline"><input type="checkbox" checked={c.newQrChime} onChange={(e) => set({ newQrChime: e.target.checked })} /> A short tone when a new QR appears</label>
         <label className="inline"><input type="checkbox" checked={c.standaloneWhenPaired} onChange={(e) => set({ standaloneWhenPaired: e.target.checked })} /> The keypad stays usable while the Soundbox is paired with a till</label>
-        <p className="muted">Announcements are in English. Mandarin is not offered until its wording has been checked by a native speaker.</p>
+        <label className="field">Announcement language
+          <select value={c.language} onChange={(e) => set({ language: e.target.value === "zh" ? "zh" : "en" })}>
+            <option value="en">English: "PayNow received. Twelve dollars and fifty cents."</option>
+            <option value="zh">Mandarin (draft wording): "PayNow 收款，十二元五角。"</option>
+          </select>
+          <span className="muted" style={{ fontSize: 12 }}>The Mandarin wording is a draft: have a native speaker listen to it (Test on the Soundbox) before using it in a shop. A Soundbox with no Chinese voice says the amount in English.</span>
+        </label>
         {owner && <div className="row"><button className="primary sm" disabled={!ok || busy} onClick={() => void save()}>Save</button></div>}
       </fieldset>
       {!owner && <p className="muted">Only an owner can change these.</p>}

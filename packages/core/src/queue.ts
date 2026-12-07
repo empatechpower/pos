@@ -69,3 +69,42 @@ export function spokenAmount(cents: number): string {
   const small = r ? `${wholeNumber(r)} cent${r === 1 ? "" : "s"}` : "";
   return dollars && small ? `${dollars} and ${small}` : dollars || small || "zero dollars";
 }
+
+// ---- the same amount in Mandarin (Virtual Soundbox handbook 8.3). DRAFT wording: the handbook's open item 2 asks for a native speaker's
+// check before a live merchant uses it. ----
+const ZH = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+/** 1 to 9999 in Chinese numerals. `lead` = it starts the whole number, where 10 to 19 are said 十, 十一... and not 一十. */
+const zhSection = (n: number, lead: boolean): string => {
+  const d = [Math.floor(n / 1000), Math.floor(n / 100) % 10, Math.floor(n / 10) % 10, n % 10];
+  const unit = ["千", "百", "十", ""];
+  let out = "", gap = false;
+  d.forEach((x, i) => {
+    if (!x) { gap = out !== ""; return; }
+    if (gap) out += "零";
+    gap = false;
+    out += i === 2 && x === 1 && out === "" && lead ? "十" : `${i === 0 && x === 2 ? "两" : ZH[x]}${unit[i]}`;
+  });
+  return out;
+};
+/** A whole number up to 99,999,999 in Chinese numerals: 1250 is 一千二百五十, 10100 is 一万零一百, 20000 is 两万. */
+const zhWhole = (n: number): string => {
+  if (n === 0) return ZH[0]!;
+  const wan = Math.floor(n / 10_000), rest = n % 10_000;
+  if (!wan) return zhSection(rest, true);
+  return `${wan === 2 ? "两" : zhSection(wan, true)}万${rest ? `${rest < 1000 ? "零" : ""}${zhSection(rest, false)}` : ""}`;
+};
+/** The largest amount the Mandarin wording is written for; above it the announcement is in English. */
+export const SPOKEN_ZH_MAX_CENTS = 9_999_999_999;
+/**
+ * A money amount as it is said aloud in Mandarin, in 元, 角 and 分: 1250 is 十二元五角, 1205 is 十二元零五分, 50 is 五角, 200 is 两元,
+ * 125000 is 一千二百五十元. Null for an amount it is not written for: the caller then says it in English, never wrong.
+ */
+export function spokenAmountZh(cents: number): string | null {
+  if (!Number.isFinite(cents) || cents < 0 || Math.round(cents) > SPOKEN_ZH_MAX_CENTS) return null;
+  const c = Math.round(cents);
+  const d = Math.floor(c / 100), jiao = Math.floor((c % 100) / 10), fen = c % 10;
+  const two = (x: number) => (x === 2 ? "两" : ZH[x]!);
+  const dollars = d ? `${d === 2 ? "两" : zhWhole(d)}元` : "";
+  const small = `${jiao ? `${two(jiao)}角` : ""}${fen ? `${!jiao && d ? "零" : ""}${two(fen)}分` : ""}`;
+  return dollars + small || "零元";
+}

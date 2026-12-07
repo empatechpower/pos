@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { PRESETS, queueView, type OrderState } from "../src/index.js";
+import { PRESETS, queueView, spokenAmountZh, type OrderState } from "../src/index.js";
 
 const config = PRESETS.fastServe("bp", "Bailey & Patch", "EV");
 const NOW = 10_000_000_000;
@@ -117,5 +117,40 @@ describe("the amount a Soundbox says (Virtual Soundbox handbook 8.3 and its acce
     ];
     for (const [cents, words] of said) expect(spokenAmount(cents)).toBe(words);
     for (const [cents] of said) expect(spokenAmount(cents)).not.toMatch(/[0-9,]/);
+  });
+});
+
+describe("an amount said in Mandarin (Virtual Soundbox handbook 8.3; draft wording until a native speaker signs it off)", () => {
+  it("follows the same rules as the English: dollars, dollars and cents, cents only, thousands", () => {
+    const say = (c: number) => spokenAmountZh(c);
+    expect(say(1250)).toBe("十二元五角"); // the handbook's own example
+    expect(say(1200)).toBe("十二元");
+    expect(say(1205)).toBe("十二元零五分");
+    expect(say(1255)).toBe("十二元五角五分");
+    expect(say(50)).toBe("五角");
+    expect(say(5)).toBe("五分");
+    expect(say(55)).toBe("五角五分");
+    expect(say(100)).toBe("一元");
+    expect(say(101)).toBe("一元零一分");
+    expect(say(200)).toBe("两元");
+    expect(say(220)).toBe("两元两角");
+    expect(say(1000)).toBe("十元");
+    expect(say(2000)).toBe("二十元");
+    expect(say(2200)).toBe("二十二元");
+    expect(say(10100)).toBe("一百零一元");
+    expect(say(11000)).toBe("一百一十元");
+    expect(say(125000)).toBe("一千二百五十元");
+    expect(say(100100)).toBe("一千零一元");
+    expect(say(200000)).toBe("两千元");
+    expect(say(1000000)).toBe("一万元");
+    expect(say(1010000)).toBe("一万零一百元");
+    expect(say(2000000)).toBe("两万元");
+    expect(say(12345678)).toBe("十二万三千四百五十六元七角八分");
+    expect(say(0)).toBe("零元");
+  });
+  it("gives nothing for an amount it is not written for, so the caller says it in English", () => {
+    expect(spokenAmountZh(-1)).toBeNull();
+    expect(spokenAmountZh(Number.NaN)).toBeNull();
+    expect(spokenAmountZh(10_000_000_000)).toBeNull();
   });
 });

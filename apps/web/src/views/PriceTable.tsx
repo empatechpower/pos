@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import type { Catalog } from "@pos/core";
 import { hasPerm, staffFetch, useStaff } from "../auth";
+import { priceRefusal, priceScopeNote, usePriceScope } from "../priceScope";
 
 /** "2.2" -> 220, "0" -> 0 (free is a real price), "" -> null (no price). Anything else is not valid. */
 export function parsePrice(text: string): number | null | "bad" {
@@ -19,7 +20,9 @@ const show = (c: number | undefined) => (c === undefined ? "" : (c / 100).toFixe
  */
 export function PriceTable({ catalog }: { catalog: Catalog }) {
   const staff = useStaff();
-  const books = useMemo(() => [...catalog.pricebooks].sort((a, b) => (a.id === catalog.defaultPricebookId ? -1 : b.id === catalog.defaultPricebookId ? 1 : 0)), [catalog]);
+  const scope = usePriceScope(catalog);
+  // A login tied to an outlet sees only the price lists it may change (its own outlets' lists).
+  const books = useMemo(() => [...catalog.pricebooks].filter((b) => !scope.own || scope.own.includes(b.id)).sort((a, b) => (a.id === catalog.defaultPricebookId ? -1 : b.id === catalog.defaultPricebookId ? 1 : 0)), [catalog, scope]);
   /** The dining options that use a price list: those pointed at it, and for the default list every one pointed at none. */
   const usedBy = (id: string) => catalog.channels.filter((c) => c.active && (catalog.assignments.some((a) => a.channelId === c.id && !a.outletId && a.pricebookId === id) || (id === catalog.defaultPricebookId && !catalog.assignments.some((a) => a.channelId === c.id && !a.outletId)))).map((c) => c.name);
   const [draft, setDraft] = useState<Record<string, Record<string, string>>>({}); // book -> product -> typed text
@@ -71,7 +74,7 @@ export function PriceTable({ catalog }: { catalog: Catalog }) {
     const r = await staffFetch("/api/catalog/prices", { body: { books: body } });
     setBusy(false);
     if (!("res" in r)) return setMsg({ ok: false, text: `${r.problem} Nothing was saved.` });
-    if (!r.res.ok) { const j = (await r.res.json().catch(() => ({}))) as { problems?: string[]; error?: string }; return setMsg({ ok: false, text: `Nothing was saved: ${j.problems?.join("; ") ?? j.error ?? r.res.status}` }); }
+    if (!r.res.ok) { const j = (await r.res.json().catch(() => ({}))) as { problems?: string[]; error?: string }; return setMsg({ ok: false, text: `Nothing was saved: ${j.problems?.join("; ") ?? priceRefusal(j.error) ?? j.error ?? r.res.status}` }); }
     setMsg({ ok: true, text: `Saved ${changes.length} price${changes.length === 1 ? "" : "s"}. They are live now.` });
     setDraft({});
     window.dispatchEvent(new Event("pos:catalog-refresh"));
@@ -80,6 +83,7 @@ export function PriceTable({ catalog }: { catalog: Catalog }) {
   return (
     <div className="credit prices wide editor pricetable">
       <h2>Price table</h2>
+      {priceScopeNote(scope, catalog) && <p className="flash" role="note">{priceScopeNote(scope, catalog)}</p>}
       <p className="muted">Every item's price in every price list. Change any price, then press <b>Save changes</b>: everything goes in together. An empty box means the item has no price in that list ({books.filter((b) => b.id !== catalog.defaultPricebookId).map((b) => `${b.name}: ${b.missing === "hide" ? "not sold there" : "shown but cannot be ordered"}`).join("; ") || "not sold"}). 0 is a real price: free.</p>
       {msg && <div className={`flash ${msg.ok ? "" : "warn"}`} role="status">{msg.text}</div>}
       <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
