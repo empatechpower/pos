@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- The Rezein Soundbox edition: a spare phone or tablet at the counter that shows a PayNow QR and says the amount aloud.
-     It is only a screen and a voice for the shop's web app at /soundbox. It does not run the hub, read texts or start at boot,
+     It is only a screen and a voice for the shop's web app at /soundbox. It does not run the hub or read texts,
      so everything of the hub's is taken out here, with the permissions that go with it. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.RECEIVE_SMS" tools:node="remove" />
@@ -25,6 +25,13 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- A counter device: it can be chosen as the device's Home app. Android then opens the Soundbox by itself when the device is
+                 switched on, and the Home button comes back to it. Nothing changes until the shop chooses it (Android asks). -->
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.HOME" />
+                <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
     </application>

@@ -18,6 +18,13 @@ restarts, and shows whether it is connected and what it printed.
 
 Keep the tablet plugged in and on the same Wi-Fi as the printers.
 
+## It comes back by itself
+
+Nobody at the shop restarts anything. The hub starts again after the tablet restarts or the app is updated; inside the app a watchdog looks once a
+minute and replaces a worker that has died or hung (the hub's own screen then shows "The hub's worker was started again"); and Android is asked to wake
+the app every quarter of an hour in case the whole app was ended, which needs step 5 above to be allowed. Tickets wait on the shop's server meanwhile,
+and the till tells the cashier when nothing has collected them for half a minute.
+
 ## Three editions
 
 The same app builds in three editions (Gradle "flavors"):
@@ -33,8 +40,10 @@ The same app builds in three editions (Gradle "flavors"):
   says the amount aloud when the money arrives (Virtual Soundbox handbook v1.0). It is only a full-screen shell around the shop's web app at `/soundbox`:
   on first start it asks for the shop's web address, then opens that page. It gives the page `soundboxNative` (speak, chime, setVolumeToMax, keepAwake,
   getDeviceInfo), so the announcement needs no tap and the screen stays on. It does not run the hub and asks for no permission beyond the internet and
-  keeping the device awake. Pairing with a till is done on the page itself (it shows a six-digit code). Not in it yet: starting by itself after the
-  device restarts, and locking the device to the app.
+  keeping the device awake. Pairing with a till is done on the page itself (it shows a six-digit code). To make it start by itself when
+  the device is switched on, and to make the Home button come back to it, choose **Rezein Soundbox** as the device's Home app: press the Home button once after
+  installing and pick it with **Always**, or Android Settings > Apps > Default apps > Home app (the same place puts the usual home screen back). Not in it yet:
+  locking the device to the app so that nothing else can be opened.
 
 ## Building it
 

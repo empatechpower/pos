@@ -21,6 +21,33 @@ class HubService : Service() {
     private val refresh: () -> Unit = { updateNotification() }
     private var relay: Relay? = null
     private var announcedAt = 0L
+    private val heartbeat = Heartbeat()
+    private var watchdog: java.util.Timer? = null
+
+    private fun startWorker(config: Config) {
+        heartbeat.beat()
+        worker = Thread({ loop(config.baseUrl!!, config.token!!) }, "hub-loop").also { it.isDaemon = true; it.start() }
+    }
+
+    /** Once a minute: is the worker still going round? A dead or hung one is replaced, and the hub's log says so. Tickets wait on the server meanwhile. */
+    private fun startWatchdog() {
+        watchdog?.cancel()
+        watchdog = java.util.Timer("hub-watchdog", true).also {
+            it.schedule(object : java.util.TimerTask() {
+                override fun run() {
+                    if (stopping) return
+                    val why = heartbeat.verdict(worker?.isAlive == true) ?: return
+                    try {
+                        val config = Config(this@HubService)
+                        if (!config.isLinked) return
+                        HubState.log("!! The hub's worker was started again: $why. Nothing is lost; waiting tickets print now.")
+                        worker?.interrupt()
+                        startWorker(config)
+                    } catch (_: Throwable) { /* tried again in a minute */ }
+                }
+            }, 60_000, 60_000)
+        }
+    }
 
     /**
      * The relay for the shop's own devices (Relay.kt). While the internet works, the hub tells the server where the relay is, once a
@@ -63,17 +90,22 @@ class HubService : Service() {
             HubState.onChange(refresh)
             HubState.log("Hub started for ${config.baseUrl}")
             if (config.smsNumber.isNotEmpty()) Thread { try { HubClient(config.baseUrl!!, config.token!!).setSmsNumber(config.smsNumber) } catch (_: Exception) {} }.start()
-            worker = Thread({ loop(config.baseUrl!!, config.token!!) }, "hub-loop").also { it.isDaemon = true; it.start() }
+            startWorker(config)
+            startWatchdog()
         }
+        scheduleRevival(this)
         return START_STICKY
     }
 
     private fun loop(baseUrl: String, token: String) {
-        val client = HubClient(baseUrl, token, log = { HubState.log(it) })
+        val client = HubClient(baseUrl, token, log = { heartbeat.beat(); HubState.log(it) })
         var wait = 0L
-        while (!stopping) {
-            relayUp(client)
+        val me = Thread.currentThread()
+        // `worker === me`: a worker the watchdog has replaced stops going round as soon as it comes back from what it was stuck on.
+        while (!stopping && (worker == null || worker === me)) {
+            heartbeat.beat()
             try {
+                relayUp(client)
                 val r = client.runOnce()
                 if (HubState.online != true) HubState.log("Connected to the shop")
                 HubState.online = true
@@ -93,6 +125,11 @@ class HubService : Service() {
                 updateNotification()
                 wait = if (e is NotLinked) 60_000 else minOf(if (wait == 0L) 2000 else wait * 2, 30_000)
                 sleep(wait)
+            } catch (e: Throwable) {
+                // Anything else (out of memory, a fault in the device's own code): the worker must not die of it in silence.
+                HubState.log("!! The hub hit a problem (${e.javaClass.simpleName}). Carrying on.")
+                HubState.lastProblem = e.message ?: e.javaClass.simpleName
+                sleep(5000)
             }
         }
     }
@@ -103,6 +140,7 @@ class HubService : Service() {
 
     override fun onDestroy() {
         stopping = true
+        watchdog?.cancel(); watchdog = null
         worker?.interrupt()
         HubState.running = false
         HubState.removeListener(refresh)
@@ -152,6 +190,7 @@ class HubService : Service() {
         const val CHANNEL = "hub"
         const val NOTIFICATION_ID = 1
         const val ACTION_STOP = "com.rezein.hub.STOP"
+        const val ACTION_REVIVE = "com.rezein.hub.REVIVE"
 
         fun start(context: Context) {
             val i = Intent(context, HubService::class.java)
@@ -159,7 +198,27 @@ class HubService : Service() {
         }
 
         fun stop(context: Context) {
+            cancelRevival(context)
             context.startService(Intent(context, HubService::class.java).setAction(ACTION_STOP))
+        }
+
+        /**
+         * If Android (or a phone maker's battery saver) ends the whole app, nothing inside it can bring it back. So Android itself is asked
+         * to wake the app about every quarter of an hour; BootReceiver then starts the hub again if it should be running. It needs
+         * "Keep it running in the background" to be allowed (step 5 of setting up), which the app already asks for.
+         */
+        private fun revival(context: Context): PendingIntent =
+            PendingIntent.getBroadcast(context, 1, Intent(context, BootReceiver::class.java).setAction(ACTION_REVIVE), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+
+        fun scheduleRevival(context: Context) {
+            try {
+                val am = context.getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager
+                am.setInexactRepeating(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, android.os.SystemClock.elapsedRealtime() + android.app.AlarmManager.INTERVAL_FIFTEEN_MINUTES, android.app.AlarmManager.INTERVAL_FIFTEEN_MINUTES, revival(context))
+            } catch (_: Exception) { /* the device refuses alarms: the hub still restarts with the tablet and when the app is opened */ }
+        }
+
+        fun cancelRevival(context: Context) {
+            try { (context.getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager).cancel(revival(context)) } catch (_: Exception) {}
         }
     }
 }

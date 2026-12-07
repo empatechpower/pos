@@ -4,7 +4,10 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 
-/** Starts the hub again after the tablet restarts, or after the app is updated, if it was running. */
+/**
+ * Starts the hub again after the tablet restarts, after the app is updated, and when Android wakes the app every quarter of an hour
+ * (HubService.scheduleRevival), if it was running. Starting a hub that is already running changes nothing.
+ */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val config = Config(context)
