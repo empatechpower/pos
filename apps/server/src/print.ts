@@ -1,5 +1,5 @@
 import {
-  encodeEpl, encodeEscPos, encodeEscPosRaster, encodeZpl, kitchenCuts, kitchenTicket, planOrderPrints, receipt, splitComboLine, visibleToKitchen,
+  encodeEpl, encodeEscPos, encodeEscPosRaster, encodeStarRaster, encodeZpl, kitchenCuts, kitchenTicket, planOrderPrints, receipt, splitComboLine, visibleToKitchen,
   type BusinessConfig, type Catalog, type CutMode, type Doc, type Label, type OrderLine, type OrderState, type PrintContext, type PrinterLanguage,
   lineFired,
 } from "@pos/core";
@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import type pg from "pg";
 import type { Db } from "./db/pool.js";
 import { canvasRenderer } from "./rasterFont.js";
+import { connectionProblems, tidyConnection } from "./printerFinds.js";
 
 export type DocType = "receipt" | "kitchen" | "label" | "test";
 export type Role = "receipt" | "kitchen" | "label";
@@ -25,7 +26,12 @@ export interface Printer {
   labelWidthMm: number | null;
   labelHeightMm: number | null;
   dpi: 203 | 300;
-  connection: { host: string; port: number };
+  /**
+   * Where the printer is. `network` (the default): an address and port on the shop's network, and its hardware address when known
+   * (the printer is then followed if the network gives it another address). `usb`: plugged into the hub, named by its maker and model
+   * numbers ("04b8:0e15"). `bluetooth`: paired with the hub, named by its Bluetooth address. USB and Bluetooth have no port (0).
+   */
+  connection: { kind?: "network" | "usb" | "bluetooth"; host: string; port: number; mac?: string };
   agentDeviceId: string | null;
   active: boolean;
   /** How a kitchen printer cuts tickets: one per different item (default), one per single item, or one per category. */
@@ -69,15 +75,16 @@ export function validatePrinter(p: Partial<Printer>): string[] {
   const problems: string[] = [];
   if (!p.id || !/^[a-z0-9-]{1,40}$/.test(p.id)) problems.push("id must be lowercase letters, digits and dashes");
   if (!p.name?.trim()) problems.push("name is required");
-  if (!p.language || !["escpos", "zpl", "epl"].includes(p.language)) problems.push("language must be escpos, zpl or epl");
+  if (!p.language || !["escpos", "star", "zpl", "epl"].includes(p.language)) problems.push("language must be escpos, star, zpl or epl");
   if (!p.roles?.length || p.roles.some((r) => !["receipt", "kitchen", "label"].includes(r))) problems.push("roles must be receipt, kitchen and/or label");
   const text = p.roles?.some((r) => r === "receipt" || r === "kitchen");
   const lab = p.roles?.includes("label");
-  if (text && p.language !== "escpos") problems.push("receipt and kitchen printers must use escpos");
-  if (lab && p.language === "escpos") problems.push("label printers must use zpl or epl");
+  if (text && p.language !== "escpos" && p.language !== "star") problems.push("receipt and kitchen printers must use escpos or star");
+  if (lab && (p.language === "escpos" || p.language === "star")) problems.push("label printers must use zpl or epl");
   if (text && lab) problems.push("a printer is either for paper tickets or for labels, not both");
   if (lab && !(p.labelWidthMm && p.labelHeightMm)) problems.push("label printers need a label width and height in mm");
-  if (!p.connection?.host || !Number.isInteger(p.connection.port) || p.connection.port < 1 || p.connection.port > 65535) problems.push("connection needs a host and a port");
+  problems.push(...connectionProblems(p.connection));
+  if ((p.connection?.kind === "usb" || p.connection?.kind === "bluetooth") && !p.agentDeviceId) problems.push("a USB or Bluetooth printer belongs to one hub: say which hub it is plugged into or paired with");
   if (p.widthChars !== undefined && ![32, 42, 48].includes(p.widthChars)) problems.push("widthChars must be 32, 42 or 48");
   if (p.cutMode !== undefined && !["grouped", "unit", "category"].includes(p.cutMode)) problems.push("cutMode must be grouped, unit or category");
   return problems;
@@ -107,7 +114,8 @@ interface EnqueueCtx {
 /** Printable dots across: 58 mm paper is 384 at 203 dpi, 80 mm is 576. */
 export const rasterWidthPx = (widthChars: number) => (widthChars <= 32 ? 384 : 576);
 const enc = (p: Printer, doc: Doc): Buffer =>
-  Buffer.from(p.raster ? encodeEscPosRaster(doc, { widthPx: rasterWidthPx(p.widthChars), render: canvasRenderer, drawer: p.drawer }) : encodeEscPos(doc, { widthChars: p.widthChars, drawer: p.drawer }));
+  // A Star-compatible printer always gets a picture: it does not speak ESC/POS text.
+  Buffer.from(p.language === "star" ? encodeStarRaster(doc, { widthPx: rasterWidthPx(p.widthChars), render: canvasRenderer, drawer: p.drawer }) : p.raster ? encodeEscPosRaster(doc, { widthPx: rasterWidthPx(p.widthChars), render: canvasRenderer, drawer: p.drawer }) : encodeEscPos(doc, { widthChars: p.widthChars, drawer: p.drawer }));
 const encLabel = (p: Printer, l: Label): Buffer =>
   Buffer.from(p.language === "zpl" ? encodeZpl(l, { dpi: p.dpi }) : encodeEpl(l, { dpi: p.dpi }), "ascii");
 
@@ -168,7 +176,7 @@ export class PrintStore {
        ON CONFLICT (merchant_id,id) DO UPDATE SET name=EXCLUDED.name, outlet_id=EXCLUDED.outlet_id, language=EXCLUDED.language, roles=EXCLUDED.roles,
          categories=EXCLUDED.categories, width_chars=EXCLUDED.width_chars, drawer=EXCLUDED.drawer, raster=EXCLUDED.raster, label_width_mm=EXCLUDED.label_width_mm,
          label_height_mm=EXCLUDED.label_height_mm, dpi=EXCLUDED.dpi, connection=EXCLUDED.connection, agent_device_id=EXCLUDED.agent_device_id, active=EXCLUDED.active, cut_mode=EXCLUDED.cut_mode, show_queue=EXCLUDED.show_queue, backup_printer_id=EXCLUDED.backup_printer_id, handshake=EXCLUDED.handshake`,
-      [this.merchantId, p.id, p.name, p.outletId, p.language, p.roles, p.categories, p.widthChars, p.drawer, !!p.raster, p.labelWidthMm, p.labelHeightMm, p.dpi, JSON.stringify(p.connection), p.agentDeviceId, p.active, p.cutMode ?? "grouped", p.showQueue === true, p.backupPrinterId ?? null, p.handshake !== false],
+      [this.merchantId, p.id, p.name, p.outletId, p.language, p.roles, p.categories, p.widthChars, p.drawer, !!p.raster, p.labelWidthMm, p.labelHeightMm, p.dpi, JSON.stringify(tidyConnection(p.connection)), p.agentDeviceId, p.active, p.cutMode ?? "grouped", p.showQueue === true, p.backupPrinterId ?? null, p.handshake !== false],
     );
   }
 
@@ -372,9 +380,9 @@ export class PrintStore {
   }
 
   /** Which order and kind of ticket a job is for. */
-  async jobInfo(jobId: string): Promise<{ orderId: string | null; docType: string } | null> {
-    const r = await this.db.query("SELECT order_id, doc_type FROM print_jobs WHERE merchant_id=$1 AND id=$2", [this.merchantId, jobId]);
-    return r.rows[0] ? { orderId: (r.rows[0].order_id as string | null) ?? null, docType: r.rows[0].doc_type as string } : null;
+  async jobInfo(jobId: string): Promise<{ orderId: string | null; docType: string; printerId: string | null } | null> {
+    const r = await this.db.query("SELECT order_id, doc_type, printer_id FROM print_jobs WHERE merchant_id=$1 AND id=$2", [this.merchantId, jobId]);
+    return r.rows[0] ? { orderId: (r.rows[0].order_id as string | null) ?? null, docType: r.rows[0].doc_type as string, printerId: (r.rows[0].printer_id as string | null) ?? null } : null;
   }
 
   /** True when an order has kitchen tickets and every one of them has been delivered: none waiting, retrying, failed or unconfirmed. */

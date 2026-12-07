@@ -6,6 +6,8 @@ import type { PaynowConfig } from "./paynowQr.js";
 /** Where bank alerts come from. Gmail in production, a plain list in tests. */
 export interface AlertMailbox {
   fetch(o: { sender: string; afterMs: number }): Promise<RawAlert[]>;
+  /** Where the provider can do it: ask to be told of new mail at once (paynowPush.ts). Gives the mailbox's address and when the asking runs out (ms). */
+  watch?(topic: string): Promise<{ address: string; expiresAt: number }>;
 }
 
 /** Records the payment against the order. False when it cannot be applied (order gone, already paid, cancelled, or the amount is no longer what is owed). */
@@ -216,7 +218,7 @@ export function startAlertWatchMulti(o: { db: Db; merchantId: string; targets: (
   /** Each read of each mailbox, worked or not (mailboxHealth.ts). */
   onLook?: (key: string, result: { ok: true } | { ok: false; error: string }) => Promise<void>;
   /** While nothing is read, each mailbox is still signed in to this often (reading no mail), so a broken one is known before a customer pays. */
-  checkEveryMs?: number }): () => void {
+  checkEveryMs?: number }): (() => void) & { lookNow: () => void } {
   const liveMs = o.liveMs ?? 5_000;
   // Nothing is read while no QR is live: the mailbox is looked at from the moment a QR is made until a short while after it runs out (the bank's email can be a few seconds behind).
   const idleMs = o.idleMs ?? Number.POSITIVE_INFINITY;
@@ -267,12 +269,17 @@ export function startAlertWatchMulti(o: { db: Db; merchantId: string; targets: (
       }
     }
   };
-  const timer = setInterval(() => {
-    if (busy || stopped) return;
+  // A look asked for while one is running is not lost: it runs straight after (the mail it was asked for may have landed mid-look).
+  let again = false;
+  const run = (asked = false) => {
+    if (stopped) return;
+    if (busy) { if (asked) again = true; return; }
     busy = true;
-    look().catch((e) => console.error("[paynow] mailbox look failed:", e?.message ?? e)).finally(() => { busy = false; });
-  }, liveMs);
-  return () => { stopped = true; clearInterval(timer); };
+    look().catch((e) => console.error("[paynow] mailbox look failed:", e?.message ?? e)).finally(() => { busy = false; if (again) { again = false; run(); } });
+  };
+  const timer = setInterval(run, liveMs);
+  /** Look now, not at the next tick: the provider said new mail has arrived. Reads only what a timed look would (nothing while no QR is live). */
+  return Object.assign(() => { stopped = true; clearInterval(timer); }, { lookNow: () => run(true) });
 }
 
 /** A mailbox that holds what it is given. For tests and for trying the screens with no bank. */
@@ -304,6 +311,18 @@ export class GmailMailbox implements AlertMailbox {
     const j = (await r.json()) as { access_token: string; expires_in: number };
     this.token = { value: j.access_token, until: Date.now() + j.expires_in * 1000 };
     return j.access_token;
+  }
+
+  /** Ask Gmail to post to the Pub/Sub topic whenever mail lands in the inbox. Lasts seven days; asking again renews it. */
+  async watch(topic: string): Promise<{ address: string; expiresAt: number }> {
+    const t = await this.access();
+    const headers = { authorization: `Bearer ${t}`, "content-type": "application/json" };
+    const w = await this.doFetch("https://gmail.googleapis.com/gmail/v1/users/me/watch", { method: "POST", headers, body: JSON.stringify({ topicName: topic, labelIds: ["INBOX"], labelFilterBehavior: "include" }) });
+    if (!w.ok) throw new Error(`gmail refused to watch (${w.status})`);
+    const expiresAt = Number(((await w.json()) as { expiration?: string }).expiration ?? 0);
+    const p = await this.doFetch("https://gmail.googleapis.com/gmail/v1/users/me/profile", { headers });
+    if (!p.ok) throw new Error(`gmail refused (${p.status})`);
+    return { address: String(((await p.json()) as { emailAddress?: string }).emailAddress ?? ""), expiresAt };
   }
 
   async fetch(o: { sender: string; afterMs: number }): Promise<RawAlert[]> {

@@ -281,6 +281,9 @@ export interface MenuEntry extends Product {
  * One category's items in the order they are shown: those straight under the category first, then each subcategory in turn (in the order
  * the menu first meets it). `head` is the subcategory's name on the first item of each, so a list can print a heading there.
  */
+/** Where a subcategory's names in other languages are kept in `categoryNames`: under its category, so "Hot" in Drinks and "Hot" in Soups can differ. */
+export const subcategoryKey = (category: string, subcategory: string) => `${category} › ${subcategory}`;
+
 export function bySubcategory<T extends { subcategory?: string }>(items: readonly T[]): Array<{ item: T; head?: string }> {
   const subs = [...new Set(items.map((i) => i.subcategory).filter((s): s is string => !!s))];
   const out: Array<{ item: T; head?: string }> = items.filter((i) => !i.subcategory).map((item) => ({ item }));

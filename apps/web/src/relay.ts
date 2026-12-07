@@ -103,8 +103,8 @@ export const knownRelay = (): { hubName: string } | null => { const w = read(); 
  * Ask the hub to print a ticket this till made itself (offlinePrint.ts). The answer can take as long as the printer's handshake.
  * Null when the hub could not be reached.
  */
-export async function relayPrint(job: { host: string; port: number; handshake: boolean; payloadBase64: string }): Promise<{ ok: boolean; acknowledged?: boolean; error?: string; ambiguous?: boolean; needsPerson?: boolean } | null> {
+export async function relayPrint(job: { host: string; port: number; via?: "network" | "usb" | "bluetooth"; handshake: boolean; payloadBase64: string }): Promise<{ ok: boolean; acknowledged?: boolean; error?: string; ambiguous?: boolean; needsPerson?: boolean } | null> {
   const w = read();
   if (!w) return null;
-  return (await call(w, "POST", "/relay/print", { host: job.host, port: job.port, handshake: job.handshake, payloadBase64: job.payloadBase64 }, 70_000)) as { ok: boolean; acknowledged?: boolean; error?: string; ambiguous?: boolean; needsPerson?: boolean } | null;
+  return (await call(w, "POST", "/relay/print", { host: job.host, port: job.port, ...(job.via && job.via !== "network" ? { via: job.via } : {}), handshake: job.handshake, payloadBase64: job.payloadBase64 }, 70_000)) as { ok: boolean; acknowledged?: boolean; error?: string; ambiguous?: boolean; needsPerson?: boolean } | null;
 }

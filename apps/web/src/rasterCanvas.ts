@@ -1,3 +1,4 @@
+import QRCode from "qrcode";
 import type { Bitmap, RasterRenderer, TextStyle } from "@pos/core";
 
 /**
@@ -69,6 +70,12 @@ export const browserRenderer: RasterRenderer = {
     lines.forEach((ln, i) => g.fillText(ln, 0, i * lh + px));
     g.fillText(right, widthPx - rw, px);
     return toBitmap(g, widthPx, h);
+  },
+  qr(data) {
+    try {
+      const m = QRCode.create(data, { errorCorrectionLevel: "M" }).modules;
+      return Array.from({ length: m.size }, (_r, y) => Array.from({ length: m.size }, (_c, x) => !!m.data[y * m.size + x]));
+    } catch { return null; }
   },
   rule(ch, widthPx) {
     const h = 8;

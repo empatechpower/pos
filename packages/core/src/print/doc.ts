@@ -29,4 +29,5 @@ export interface Label {
   fields: LabelField[];
 }
 
-export type PrinterLanguage = "escpos" | "zpl" | "epl";
+/** "star": Star-compatible picture mode (Star Line Mode raster commands), for receipt and kitchen printers that do not speak ESC/POS. */
+export type PrinterLanguage = "escpos" | "star" | "zpl" | "epl";

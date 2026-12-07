@@ -31,6 +31,7 @@ import type { ImapFactory } from "./imapMailbox.js";
 import { registerDiscountPolicy } from "./discountPolicy.js";
 import { registerOrderTrail } from "./orderTrail.js";
 import { Kds, registerKds } from "./kds.js";
+import { PrinterFinds, registerPrinterFinds, unreachable } from "./printerFinds.js";
 import { registerHubRelay } from "./hubRelay.js";
 import { registerPlatform } from "./platform.js";
 import { registerTerminals, Terminals, type TerminalDeps } from "./terminals.js";
@@ -77,6 +78,9 @@ interface Deps {
   imapFactory?: ImapFactory;
   /** How often the mailbox is looked at while a QR is live (ms). Tests make it short. */
   alertWatchMs?: number;
+  /** Tests: the Pub/Sub topic mailboxes are asked to post to (production: GMAIL_PUSH_TOPIC), and where its log lines go. */
+  gmailPushTopic?: string;
+  gmailPushLog?: (line: string) => void;
   /** How often each PayNow alert mailbox is signed in to while no QR shows. Default 15 minutes (tests set it short). */
   mailboxCheckMs?: number;
   /**
@@ -99,7 +103,7 @@ const deviceToken = (req: FastifyRequest) => {
   return Array.isArray(h) ? h[0] : h;
 };
 
-export async function buildApp({ config, store, db, catalog, catalogAdmin, print, logger = true, trustProxy = false, integrations, now, alertMailbox, alertWatchMs, mailboxCheckMs, imapFactory, env = process.env, platform, rewardsAllowed: rewardsAtStart = true, slipReader }: Deps) {
+export async function buildApp({ config, store, db, catalog, catalogAdmin, print, logger = true, trustProxy = false, integrations, now, alertMailbox, alertWatchMs, gmailPushTopic, gmailPushLog, mailboxCheckMs, imapFactory, env = process.env, platform, rewardsAllowed: rewardsAtStart = true, slipReader }: Deps) {
   const app = Fastify({ logger, trustProxy });
   // Logo uploads arrive as raw image bytes.
   app.addContentTypeParser(["image/png", "image/jpeg", "image/webp"], { parseAs: "buffer", bodyLimit: 300 * 1024 + 1 }, (_req, body, done) => done(null, body));
@@ -1399,7 +1403,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       app.addHook("onClose", async () => clearInterval(timer));
     }
   }
-  registerShop(app, { env, db, config, configFor, store, catalog, catalogAdmin, brand: new BrandStore(db, merchantId), ingest, members, needs, integrations, now, tabs, alertMailbox, alertWatchMs, mailboxCheckMs, imapFactory });
+  registerShop(app, { env, db, config, configFor, store, catalog, catalogAdmin, brand: new BrandStore(db, merchantId), ingest, members, needs, integrations, now, tabs, alertMailbox, alertWatchMs, gmailPushTopic, gmailPushLog, mailboxCheckMs, imapFactory });
 
   // ---- the Telegram bot for managing prices ---------------------------------------------------
 
@@ -1733,6 +1737,15 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       return changed(req, reply, "default", () => cat.setDefaultPricebook(req.body!.pricebookId!));
     });
 
+    app.post<{ Body: { category?: string; from?: string; to?: string; names?: Record<string, string> } }>("/api/catalog/subcategories/rename", manage, async (req, reply) => {
+      const category = req.body?.category?.trim(), from = req.body?.from?.trim(), to = (req.body?.to ?? "").replace(/\s+/g, " ").trim();
+      if (!category || !from) return bad(reply, "category and from are required");
+      if (to.length > 60) return bad(reply, "the name is too long");
+      const names = req.body?.names;
+      if (names !== undefined && (!names || typeof names !== "object" || Array.isArray(names))) return bad(reply, "names must be an object of language code to name");
+      return changed(req, reply, "subcategory", () => cat.renameSubcategory(category, from, to, names));
+    });
+
     app.post<{ Body: { from?: string; to?: string; names?: Record<string, string> } }>("/api/catalog/categories/rename", manage, async (req, reply) => {
       const from = req.body?.from?.trim(), to = req.body?.to?.trim();
       if (!from || !to) return bad(reply, "from and to are required");
@@ -1920,7 +1933,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
         outletId: outletId ?? null,
         printers: (await queue.listPrinters()).filter((p) => p.active && (!outletId || p.outletId === outletId)).map((p) => ({
           id: p.id, name: p.name, language: p.language, roles: p.roles, categories: p.categories, widthChars: p.widthChars, drawer: p.drawer, raster: p.raster,
-          labelWidthMm: p.labelWidthMm, labelHeightMm: p.labelHeightMm, dpi: p.dpi, host: p.connection.host, port: p.connection.port, cutMode: p.cutMode, showQueue: p.showQueue, handshake: p.handshake,
+          labelWidthMm: p.labelWidthMm, labelHeightMm: p.labelHeightMm, dpi: p.dpi, host: p.connection.host, port: p.connection.port, via: p.connection.kind ?? "network", cutMode: p.cutMode, showQueue: p.showQueue, handshake: p.handshake,
         })),
         ctx,
       };
@@ -1991,6 +2004,8 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
 
     // The delivery agent (a hub app or small service) is a device, not a person: device token only.
     const agent = { preHandler: needsDevice };
+    const finds = new PrinterFinds(db, merchantId, queue);
+    registerPrinterFinds(app, { finds, manage, agent, defaultOutlet: config.outletName, outletOk: async (req, outletId) => outletAllowed(await visibleOutletIds(db, merchantId, req.staff!), outletId), notify: (t) => (app as unknown as { notifyManagers?: (t: string) => Promise<void> }).notifyManagers?.(t) ?? Promise.resolve() });
 
     app.post<{ Body: { limit?: number } }>("/api/print/claim", agent, async (req) => {
       if (db) await markPrintPoll(db, req.device!.id);
@@ -2000,11 +2015,13 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
           id: j.id,
           docType: j.docType,
           attempt: j.attempts,
-          printer: { id: j.printer.id, name: j.printer.name, host: j.printer.connection.host, port: j.printer.connection.port },
+          printer: { id: j.printer.id, name: j.printer.name, host: j.printer.connection.host, port: j.printer.connection.port, via: j.printer.connection.kind ?? "network" },
           // Wait for the printer itself to confirm the ticket (ESC/POS printers that answer status requests; not label printers).
           handshake: j.printer.handshake && j.printer.language === "escpos" && j.docType !== "label",
           payloadBase64: j.payload.toString("base64"),
         })),
+        // A manager pressed Find printers (or a printer went missing): the hub looks around and reports to /api/print/found.
+        ...((await finds.wanted(req.device!.outletId)) ? { find: true } : {}),
       };
     });
 
@@ -2032,6 +2049,12 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
 
     app.post<{ Params: { id: string }; Body: { error?: string; ambiguous?: boolean; needsPerson?: boolean } }>("/api/print/jobs/:id/failed", agent, async (req, reply) => {
       const r = await queue.markFailed(req.params.id, req.body?.error ?? "unknown error", req.body?.ambiguous === true, req.body?.needsPerson === true);
+      // Nothing answered at a printer whose hardware address is known: the network may have moved it, so the hub is asked to look for it.
+      if (r !== "unknown" && unreachable(req.body?.error ?? "")) {
+        const pr = (await queue.jobInfo(req.params.id))?.printerId;
+        const p = pr ? (await queue.listPrinters()).find((x) => x.id === pr) : undefined;
+        if (p?.connection.mac && (p.connection.kind ?? "network") === "network") await finds.ask(p.outletId).catch(() => undefined);
+      }
       return r === "unknown" ? reply.code(404).send({ error: "not_leased" }) : { result: r };
     });
   }

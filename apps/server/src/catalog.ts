@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { validateCatalog, withComboAvailability, type BuilderSpec, type Catalog, type Channel, type ChannelKind, type OptionGroup, type PricebookAssignment, type PriceChange, type PriceOverride, type PriceZone, type Product, type ProductStock, type Promotion, validatePromotion } from "@pos/core";
+import { subcategoryKey, validateCatalog, withComboAvailability, type BuilderSpec, type Catalog, type Channel, type ChannelKind, type OptionGroup, type PricebookAssignment, type PriceChange, type PriceOverride, type PriceZone, type Product, type ProductStock, type Promotion, validatePromotion } from "@pos/core";
 import { MAX_IMAGE_BYTES, sniffImage } from "./brand.js";
 import type pg from "pg";
 import type { Db } from "./db/pool.js";
@@ -105,6 +105,7 @@ export class PgCatalogStore implements CatalogStore {
       q.query("SELECT product_id, outlet_id, extract(epoch from sell_from)*1000 AS from_ms, extract(epoch from sell_until)*1000 AS until_ms FROM product_outlet_dates WHERE merchant_id=$1", [m]),
     ]);
     const liveCategories = new Set(products.rows.map((p) => p.category as string));
+    for (const p of products.rows) if (p.subcategory) liveCategories.add(subcategoryKey(p.category as string, p.subcategory as string)); // a subcategory's names sit beside its category's
     const categoryNames: Record<string, Record<string, string>> = {};
     for (const r of catNames.rows) if (liveCategories.has(r.category as string) && r.names && Object.keys(r.names).length) categoryNames[r.category as string] = r.names as Record<string, string>;
     const offBy = new Map<string, string[]>();
@@ -747,6 +748,11 @@ export class PgCatalogStore implements CatalogStore {
           await c.query("INSERT INTO category_names (merchant_id, category, names) VALUES ($1,$2,$3::jsonb) ON CONFLICT (merchant_id, category) DO UPDATE SET names=EXCLUDED.names", [m, to, JSON.stringify({ ...old, ...(there ?? {}) })]);
         }
       }
+      // Its subcategories' names are kept under the category's name, so they move with it (the merged-into category's own win, as above).
+      if (from !== to) {
+        const subs = await c.query("DELETE FROM category_names WHERE merchant_id=$1 AND starts_with(category, $2::text) RETURNING category, names", [m, subcategoryKey(from, "")]);
+        for (const s of subs.rows) await c.query("INSERT INTO category_names (merchant_id, category, names) VALUES ($1,$2,$3::jsonb) ON CONFLICT (merchant_id, category) DO NOTHING", [m, subcategoryKey(to, (s.category as string).slice(subcategoryKey(from, "").length)), JSON.stringify(s.names)]);
+      }
       // Names sent with the rename replace the whole list (a blank one is dropped); not sent = left as they are.
       if (names !== undefined) {
         const clean = Object.fromEntries(Object.entries(names).map(([k, v]) => [k, String(v ?? "").trim()]).filter(([k, v]) => /^[a-z]{2,3}$/.test(k as string) && v));
@@ -754,6 +760,32 @@ export class PgCatalogStore implements CatalogStore {
         else await c.query("DELETE FROM category_names WHERE merchant_id=$1 AND category=$2", [m, to]);
       }
       return { from, to, items: r.rowCount };
+    });
+  }
+
+  /**
+   * Rename a subcategory inside one category: every item in it moves, and its names in other languages follow. Naming another
+   * subcategory of that category merges the two. A blank new name removes the subcategory: its items sit straight under the category.
+   */
+  renameSubcategory(category: string, from: string, to: string, names?: Record<string, string>) {
+    return this.change(async (c) => {
+      const m = this.merchantId;
+      const r = await c.query("UPDATE products SET subcategory=$4 WHERE merchant_id=$1 AND category=$2 AND subcategory=$3", [m, category, from, to || null]);
+      if (!r.rowCount) throw new ChangeError("subcategory not found");
+      const oldKey = subcategoryKey(category, from), newKey = to ? subcategoryKey(category, to) : null;
+      if (from !== to) {
+        const old = (await c.query("DELETE FROM category_names WHERE merchant_id=$1 AND category=$2 RETURNING names", [m, oldKey])).rows[0]?.names as Record<string, string> | undefined;
+        if (old && newKey) {
+          const there = (await c.query("SELECT names FROM category_names WHERE merchant_id=$1 AND category=$2", [m, newKey])).rows[0]?.names as Record<string, string> | undefined;
+          await c.query("INSERT INTO category_names (merchant_id, category, names) VALUES ($1,$2,$3::jsonb) ON CONFLICT (merchant_id, category) DO UPDATE SET names=EXCLUDED.names", [m, newKey, JSON.stringify({ ...old, ...(there ?? {}) })]);
+        }
+      }
+      if (names !== undefined && newKey) {
+        const clean = Object.fromEntries(Object.entries(names).map(([k, v]) => [k, String(v ?? "").trim()]).filter(([k, v]) => /^[a-z]{2,3}$/.test(k as string) && v));
+        if (Object.keys(clean).length) await c.query("INSERT INTO category_names (merchant_id, category, names) VALUES ($1,$2,$3::jsonb) ON CONFLICT (merchant_id, category) DO UPDATE SET names=EXCLUDED.names", [m, newKey, JSON.stringify(clean)]);
+        else await c.query("DELETE FROM category_names WHERE merchant_id=$1 AND category=$2", [m, newKey]);
+      }
+      return { category, from, to, items: r.rowCount };
     });
   }
 

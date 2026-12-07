@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { encodeEpl, encodeEscPos, encodeEscPosRaster, encodeZpl, planOrderPrints, reduceOrder, type OrderEvent, type PlannedJob, type PrintContext, type PrintTarget } from "@pos/core";
+import { encodeEpl, encodeEscPos, encodeEscPosRaster, encodeStarRaster, encodeZpl, planOrderPrints, reduceOrder, type OrderEvent, type PlannedJob, type PrintContext, type PrintTarget } from "@pos/core";
 import { authHeader, currentStaff } from "./auth";
 import { allEvents, unsynced } from "./db";
 import { browserRenderer } from "./rasterCanvas";
@@ -26,12 +26,12 @@ const QUIET_TRIES = 3;
 const TRY_GAP_MS = 7000;
 const LEARN_EVERY_MS = 5 * 60_000;
 
-interface LocalPrinter extends PrintTarget { name: string; language: "escpos" | "zpl" | "epl"; widthChars: number; drawer: boolean; raster: boolean; dpi: 203 | 300; host: string; port: number; handshake: boolean }
+interface LocalPrinter extends PrintTarget { name: string; language: "escpos" | "star" | "zpl" | "epl"; widthChars: number; drawer: boolean; raster: boolean; dpi: 203 | 300; host: string; port: number; via?: "network" | "usb" | "bluetooth"; handshake: boolean }
 interface LocalConfig { outletId: string | null; printers: LocalPrinter[]; ctx: Omit<PrintContext, "now"> }
 export interface Mark { orderId: string; docType: "kitchen" | "label" | "receipt"; lineId?: string; printerId?: string }
 export interface LocalAlert {
   id: string; detail: string; state: "failed" | "unconfirmed"; createdAt: number; snoozeUntil: number | null; printerName: string;
-  job: { host: string; port: number; handshake: boolean; payloadBase64: string; marks: Mark[] };
+  job: { host: string; port: number; via?: "network" | "usb" | "bluetooth"; handshake: boolean; payloadBase64: string; marks: Mark[] };
 }
 interface State {
   /** Printed here and not yet told to the server. */
@@ -77,6 +77,7 @@ async function sha1(t: string): Promise<string | null> {
 const b64 = (bytes: Uint8Array): string => { let s = ""; for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000)); return btoa(s); };
 function encode(p: LocalPrinter, j: PlannedJob): Uint8Array {
   if (j.labels) return new TextEncoder().encode(j.labels.map((l) => (p.language === "zpl" ? encodeZpl(l, { dpi: p.dpi }) : encodeEpl(l, { dpi: p.dpi }))).join(""));
+  if (p.language === "star") return encodeStarRaster(j.doc!, { widthPx: p.widthChars <= 32 ? 384 : 576, render: browserRenderer, drawer: p.drawer });
   return p.raster ? encodeEscPosRaster(j.doc!, { widthPx: p.widthChars <= 32 ? 384 : 576, render: browserRenderer, drawer: p.drawer }) : encodeEscPos(j.doc!, { widthChars: p.widthChars, drawer: p.drawer });
 }
 const WHAT: Record<string, string> = { kitchen: "Kitchen ticket", receipt: "Receipt", label: "Label" };
@@ -136,7 +137,7 @@ export async function offlinePrintPass(): Promise<number> {
         const marks: Mark[] = j.docType === "receipt" ? [{ orderId, docType: "receipt", printerId: p.id }]
           : [...plan.marks.filter((m) => m.docType === j.docType && !m.lineId.startsWith("note:")).map((m): Mark => ({ orderId, docType: m.docType, lineId: m.lineId })),
              ...(j.docType === "kitchen" && noteSha ? [{ orderId, docType: "kitchen" as const, lineId: `note:${noteSha.slice(0, 10)}` }] : [])];
-        const job = { host: p.host, port: p.port, handshake: p.handshake && p.language === "escpos" && j.docType !== "label", payloadBase64: b64(encode(p, j)), marks };
+        const job = { host: p.host, port: p.port, via: p.via ?? "network", handshake: p.handshake && p.language === "escpos" && j.docType !== "label", payloadBase64: b64(encode(p, j)), marks };
         const out = await send(job);
         if (out.kind === "nohub") return handed; // the hub went too: try again next time
         handed++;

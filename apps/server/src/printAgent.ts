@@ -15,7 +15,8 @@ export interface AgentJob {
   id: string;
   docType: string;
   attempt: number;
-  printer: { id: string; name: string; host: string; port: number };
+  /** `via`: how the printer is reached. This agent reaches network printers; USB and Bluetooth ones need the Android hub they are attached to. */
+  printer: { id: string; name: string; host: string; port: number; via?: "network" | "usb" | "bluetooth" };
   /** Wait for the printer to confirm the ticket. */
   handshake?: boolean;
   payloadBase64: string;
@@ -139,6 +140,7 @@ export async function runAgentOnce({ baseUrl, deviceToken, send = sendRaw }: Age
       continue;
     }
     try {
+      if (job.printer.via && job.printer.via !== "network") throw new Error(`this print agent reaches network printers only; a ${job.printer.via === "usb" ? "USB" : "Bluetooth"} printer prints through the hub app it is attached to`);
       const r = await send(job.printer.host, job.printer.port, Buffer.from(job.payloadBase64, "base64"), { handshake: job.handshake === true });
       await report(baseUrl, deviceToken, job.id, "done", undefined, false, r && job.handshake ? { acknowledged: r.acknowledged } : {});
       delivered++;

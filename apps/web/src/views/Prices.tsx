@@ -1,7 +1,7 @@
 import { LANGS } from "../shopI18n";
 import { askConfirm, askText } from "../proto/confirm";
 import { useEffect, useState } from "react";
-import { brandColoursFromPixels, formatMoney, isCombo, sellDatesAt, type Catalog, type Product, type ChannelKind, type OptionGroup } from "@pos/core";
+import { subcategoryKey, brandColoursFromPixels, formatMoney, isCombo, sellDatesAt, type Catalog, type Product, type ChannelKind, type OptionGroup } from "@pos/core";
 import { OptionsEditor } from "./OptionsEditor";
 import { StockPanel } from "./StockPanel";
 import { ImportPanel } from "./ImportPanel";
@@ -43,7 +43,7 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
   const [bookId, setBookId] = useState(catalog.defaultPricebookId);
   const [msg, setMsg] = useState<string | null>(null);
   const [draft, setDraft] = useState<Record<string, string>>({});
-  const [renamingCat, setRenamingCat] = useState<{ from: string; to: string; names: Record<string, string> } | null>(null);
+  const [renamingCat, setRenamingCat] = useState<{ /** Set when it is a subcategory being renamed: the category it is in. */ category?: string; from: string; to: string; names: Record<string, string> } | null>(null);
   const [newItem, setNewItem] = useState({ name: "", category: "", subcategory: "", price: "" });
   const [newBook, setNewBook] = useState("");
   const [newKind, setNewKind] = useState<ChannelKind>("delivery");
@@ -210,6 +210,14 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
             <button className="pencil" aria-label={`Rename category ${c}`} title="Rename category" onClick={() => setRenamingCat({ from: c, to: c, names: { ...(catalog.categoryNames?.[c] ?? {}) } })}>
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" /></svg>
             </button>
+            {[...new Set(catalog.products.filter((p) => p.category === c && p.subcategory).map((p) => p.subcategory!))].map((s) => (
+              <div className="catrow" key={s} style={{ paddingLeft: 18, width: "100%" }}>
+                <span>› {s} <i className="muted">· {catalog.products.filter((p) => p.category === c && p.subcategory === s).length}</i></span>
+                <button className="pencil" aria-label={`Rename subcategory ${s} in ${c}`} title="Rename subcategory" onClick={() => setRenamingCat({ category: c, from: s, to: s, names: { ...(catalog.categoryNames?.[subcategoryKey(c, s)] ?? {}) } })}>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" /></svg>
+                </button>
+              </div>
+            ))}
           </div>
         ))}
       </details>
@@ -273,18 +281,20 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
         const to = renamingCat.to.trim();
         const cleanC = (m: Record<string, string>) => Object.fromEntries(Object.entries(m).map(([k, v]) => [k, v.trim()]).filter(([, v]) => v));
         const catNow = cleanC(renamingCat.names);
-        const catChanged = JSON.stringify(Object.entries(catNow).sort()) !== JSON.stringify(Object.entries(cleanC(catalog.categoryNames?.[renamingCat.from] ?? {})).sort());
+        const sub = renamingCat.category;
+        const catChanged = JSON.stringify(Object.entries(catNow).sort()) !== JSON.stringify(Object.entries(cleanC(catalog.categoryNames?.[sub ? subcategoryKey(sub, renamingCat.from) : renamingCat.from] ?? {})).sort());
         const save = () => {
-          if (!to) return;
+          if (!to && !sub) return;
           const from = renamingCat.from;
           setRenamingCat(null);
+          if (sub) { if (to !== from || catChanged) void send("POST", "subcategories/rename", { category: sub, from, to, ...(catChanged && to ? { names: catNow } : {}) }, !to ? `${from} is removed: its items sit straight under ${sub}.` : to !== from ? `${from} is now ${to}.` : "Names saved."); return; }
           if (to !== from || catChanged) void send("POST", "categories/rename", { from, to, ...(catChanged ? { names: catNow } : {}) }, to !== from ? `${from} is now ${to}.` : "Names saved.");
         };
         return (
           <div className="rn-back" onClick={() => setRenamingCat(null)}>
             <div className="rn-modal" role="dialog" aria-modal="true" aria-label={`Rename category ${renamingCat.from}`} onClick={(e) => e.stopPropagation()}>
-              <h3>Rename category</h3>
-              <p className="muted">Every item in “{renamingCat.from}” moves to the new name. Printers set to this category keep printing it. Using an existing name merges the two.</p>
+              <h3>{sub ? "Rename subcategory" : "Rename category"}</h3>
+              <p className="muted">{sub ? `Every item in “${renamingCat.from}” (in ${sub}) moves to the new name. Using another subcategory's name merges the two. Leave the name blank to remove the subcategory: its items then sit straight under ${sub}.` : `Every item in “${renamingCat.from}” moves to the new name. Printers set to this category keep printing it. Using an existing name merges the two.`}</p>
               <input autoFocus value={renamingCat.to} maxLength={80} aria-label="New category name" onChange={(e) => setRenamingCat({ ...renamingCat, to: e.target.value })} onKeyDown={(e) => { if (e.key === "Enter") save(); if (e.key === "Escape") setRenamingCat(null); }} />
               <details style={{ marginTop: 10 }} open={Object.keys(catNow).length > 0}>
                 <summary>Name in other languages <span className="muted">(optional)</span></summary>
@@ -298,7 +308,7 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
               </details>
               <div className="rn-actions">
                 <button className="secondary" onClick={() => setRenamingCat(null)}>Cancel</button>
-                <button className="primary" disabled={!to || (to === renamingCat.from && !catChanged)} onClick={save}>Save</button>
+                <button className="primary" disabled={(!to && !sub) || (to === renamingCat.from && !catChanged)} onClick={save}>Save</button>
               </div>
             </div>
           </div>

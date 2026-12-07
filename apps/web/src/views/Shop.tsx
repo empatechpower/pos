@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { bySubcategory, buildTicketLines, couponWorth, cleanNote, comboSaving, defaultSelection, formatMoney, hasBuilder, isCombo, menuFor, optionLines, priceBuild, priceRange, quoteOrder, readableOn, resolveOptions, type BuildInput, type BusinessConfig, type Catalog, type ChosenOptionInput, type MenuEntry, type ShopStatus } from "@pos/core";
+import { bySubcategory, subcategoryKey, buildTicketLines, couponWorth, cleanNote, comboSaving, defaultSelection, formatMoney, hasBuilder, isCombo, menuFor, optionLines, priceBuild, priceRange, quoteOrder, readableOn, resolveOptions, type BuildInput, type BusinessConfig, type Catalog, type ChosenOptionInput, type MenuEntry, type ShopStatus } from "@pos/core";
 import { OptionSheet } from "./OptionSheet";
 import { BuilderSheet } from "./BuilderSheet";
 import { RollMoney } from "./RollMoney";
@@ -1318,7 +1318,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
             // An item that is already in the bag slides left to take it out, like the prototype. That removes every variant of it.
             const row = n > 0 ? <SwipeRow key={m.id} label={m.name} onRemove={() => { setBag((cur) => cur.filter((x) => x.productId !== m.id)); setAgreed(null); }}>{card}</SwipeRow> : card;
             // The first item of a subcategory carries its heading.
-            return head ? <Fragment key={m.id}><h4 className="subcat-head">{categoryLabel(catalog.categoryNames, head)}</h4>{row}</Fragment> : row;
+            return head ? <Fragment key={m.id}><h4 className="subcat-head">{categoryLabel(catalog.categoryNames, subcategoryKey(m.category, head), () => head)}</h4>{row}</Fragment> : row;
           })}
             </div>
           ))}

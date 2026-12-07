@@ -5,7 +5,7 @@ import { hasPerm, staffFetch, useStaff } from "../auth";
 interface Printer {
   id: string;
   name: string;
-  language: "escpos" | "zpl" | "epl";
+  language: "escpos" | "star" | "zpl" | "epl";
   /** The outlet the printer is in. Orders print only at printers of the outlet that took them. */
   outletId?: string;
   roles: Array<"receipt" | "kitchen" | "label">;
@@ -16,7 +16,7 @@ interface Printer {
   labelWidthMm: number | null;
   labelHeightMm: number | null;
   dpi: 203 | 300;
-  connection: { host: string; port: number };
+  connection: { kind?: "network" | "usb" | "bluetooth"; host: string; port: number; mac?: string };
   agentDeviceId: string | null;
   active: boolean;
   cutMode?: "grouped" | "unit" | "category";
@@ -53,6 +53,10 @@ const STATUS: Record<Job["status"], string> = { queued: "Waiting", leased: "Prin
 const timeOf = (iso: string) => new Date(iso).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: "Asia/Singapore" });
 
 /** Managers and owners: set up printers, check they work, and see (and retry) what did not print. */
+interface Finds { looking: boolean; askedAt: number | null; foundAt: number | null; hubName: string | null; hubId: string | null; found: Array<{ kind: "network" | "usb" | "bluetooth"; host: string; port: number; mac?: string; name?: string; printerId: string | null }> }
+/** Where a printer is, in words. */
+const whereIs = (c: { kind?: "network" | "usb" | "bluetooth"; host: string; port: number }) => (c.kind === "usb" ? `USB ${c.host}` : c.kind === "bluetooth" ? `Bluetooth ${c.host}` : `${c.host}:${c.port}`);
+
 export function Printers({ catalog }: { catalog: Catalog }) {
   const staff = useStaff();
   const [printers, setPrinters] = useState<Printer[]>([]);
@@ -63,6 +67,8 @@ export function Printers({ catalog }: { catalog: Catalog }) {
   const [msg, setMsg] = useState<string | null>(null);
   const [alerts, setAlerts] = useState<Array<{ id: string; kind: string; detail: string; createdAt: string }>>([]);
   const [outlets, setOutlets] = useState<Array<{ id: string; name: string }>>([]);
+  const [finds, setFinds] = useState<Finds | null>(null);
+  const [finding, setFinding] = useState(false);
 
   const load = useCallback(async () => {
     const [p, j, d] = await Promise.all([staffFetch("/api/printers"), staffFetch("/api/print/jobs"), staffFetch("/api/devices")]);
@@ -132,6 +138,24 @@ export function Printers({ catalog }: { catalog: Catalog }) {
   const nameOf = (id: string) => printers.find((p) => p.id === id)?.name ?? id;
   const cats = [...new Set(catalog.products.map((p) => p.category))];
   const kind = editing ? kindOf(editing) : "receipt";
+  const via = editing?.connection.kind ?? "network";
+  // Ask the outlet's hub to look, then wait for its answer (it hears of the asking within a couple of seconds; looking takes a few more).
+  const find = async () => {
+    if (!editing) return;
+    const q = editing.outletId ? `?outletId=${encodeURIComponent(editing.outletId)}` : "";
+    setFinding(true); setFinds(null);
+    const first = await staffFetch("/api/printers/find", { body: editing.outletId ? { outletId: editing.outletId } : {} });
+    if (!("res" in first) || !first.res.ok) { setFinding(false); return setMsg("res" in first ? "Could not ask the hub to look for printers." : first.problem); }
+    let last = (await first.res.json()) as Finds;
+    for (let i = 0; i < 25 && last.looking; i++) {
+      await new Promise((r) => setTimeout(r, 2000));
+      const r = await staffFetch(`/api/printers/found${q}`);
+      if ("res" in r && r.res.ok) last = (await r.res.json()) as Finds;
+    }
+    // No answer in time: what an earlier look found is not shown as if it were this one's.
+    setFinds(last.looking ? { ...last, foundAt: null, found: [] } : last);
+    setFinding(false);
+  };
   const set = (patch: Partial<Printer>) => setEditing((e) => (e ? { ...e, ...patch } : e));
 
   return (
@@ -164,7 +188,7 @@ export function Printers({ catalog }: { catalog: Catalog }) {
           <div>
             <b>{p.name}</b> {!p.active && <span className="muted">· off</span>}
             <div className="muted">
-              {outlets.length > 1 && p.outletId ? `${outlets.find((o) => o.id === p.outletId)?.name ?? p.outletId} · ` : ""}{KIND_LABEL[kindOf(p)]} · {p.connection.host}:{p.connection.port}
+              {outlets.length > 1 && p.outletId ? `${outlets.find((o) => o.id === p.outletId)?.name ?? p.outletId} · ` : ""}{KIND_LABEL[kindOf(p)]} · {whereIs(p.connection)}
               {p.categories.length ? ` · only ${p.categories.join(", ")}` : ""}
             </div>
           </div>
@@ -195,20 +219,53 @@ export function Printers({ catalog }: { catalog: Catalog }) {
               value={kind}
               onChange={(e) => {
                 const k = e.target.value as Kind;
-                set({ roles: rolesOf(k), language: k === "label" ? "zpl" : "escpos", labelWidthMm: k === "label" ? 50 : null, labelHeightMm: k === "label" ? 30 : null });
+                set({ roles: rolesOf(k), language: k === "label" ? "zpl" : editing.language === "star" ? "star" : "escpos", labelWidthMm: k === "label" ? 50 : null, labelHeightMm: k === "label" ? 30 : null });
               }}
             >
               {(Object.keys(KIND_LABEL) as Kind[]).map((k) => <option key={k} value={k}>{KIND_LABEL[k]}</option>)}
             </select>
           </label>
-          <div className="row">
-            <label className="field grow">Printer address (IP or name)<input value={editing.connection.host} placeholder="192.168.1.50" onChange={(e) => set({ connection: { ...editing.connection, host: e.target.value.trim() } })} /></label>
-            <label className="field">Port<input inputMode="numeric" value={editing.connection.port} onChange={(e) => set({ connection: { ...editing.connection, port: Number(e.target.value.replace(/\D/g, "")) || 0 } })} /></label>
+          <label className="field">
+            How is it connected?
+            <select value={via} onChange={(e) => { const k = e.target.value as "network" | "usb" | "bluetooth"; set({ connection: k === "network" ? { kind: k, host: "", port: 9100 } : { kind: k, host: "", port: 0 } }); }}>
+              <option value="network">On the shop's network (cable or Wi-Fi)</option>
+              <option value="usb">USB cable, plugged into the hub</option>
+              <option value="bluetooth">Bluetooth, paired with the hub</option>
+            </select>
+          </label>
+          {via === "network" ? (
+            <div className="row">
+              <label className="field grow">Printer address (IP or name)<input value={editing.connection.host} placeholder="192.168.1.50" onChange={(e) => set({ connection: { kind: "network", host: e.target.value.trim(), port: editing.connection.port } })} /></label>
+              <label className="field">Port<input inputMode="numeric" value={editing.connection.port} onChange={(e) => set({ connection: { ...editing.connection, port: Number(e.target.value.replace(/\D/g, "")) || 0 } })} /></label>
+            </div>
+          ) : (
+            <label className="field">{via === "usb" ? "USB printer (maker and model numbers)" : "Bluetooth address"}<input value={editing.connection.host} placeholder={via === "usb" ? "04b8:0e15" : "00:11:22:AA:BB:CC"} onChange={(e) => set({ connection: { kind: via, host: e.target.value.trim(), port: 0 } })} /></label>
+          )}
+          {via === "network" && editing.connection.mac && <p className="muted" style={{ fontSize: 12, margin: 0 }}>Known by its hardware address {editing.connection.mac}: if the shop's network gives it another address, it is found again by itself.</p>}
+          {via === "bluetooth" && <p className="muted" style={{ fontSize: 12, margin: 0 }}>Pair the printer with the hub tablet first, in the tablet's own Bluetooth settings. Then press Find printers.</p>}
+          <div className="row" style={{ alignItems: "center" }}>
+            <button className="secondary sm" disabled={finding} onClick={() => void find()}>{finding ? "Looking…" : "Find printers"}</button>
+            <span className="muted" style={{ fontSize: 12 }}>The outlet's hub looks on the shop's network, at what is plugged into it and at what is paired with it. Typing the address still works.</span>
           </div>
+          {finds && !finding && finds.foundAt === null && <p className="flash" role="alert">No hub at this outlet answered. Check the hub app is open and online, or type the address.</p>}
+          {finds && !finding && finds.foundAt !== null && finds.found.length === 0 && <p className="muted">{finds.hubName ?? "The hub"} looked and found no printers. Check the printer is on and on the same network, or type the address.</p>}
+          {finds && finds.found.length > 0 && (
+            <div aria-label="Printers found">
+              {finds.found.map((f) => (
+                <div className="catrow" key={`${f.kind}${f.host}${f.port}`}>
+                  <span>{f.name ? <b>{f.name} </b> : null}{whereIs(f)}{f.mac ? <i className="muted"> · {f.mac}</i> : null}{f.printerId && f.printerId !== editing.id ? <i className="muted"> · already saved as {nameOf(f.printerId)}</i> : null}</span>
+                  <button className="secondary sm" onClick={() => set({ connection: f.kind === "network" ? { kind: "network", host: f.host, port: f.port, ...(f.mac ? { mac: f.mac } : {}) } : { kind: f.kind, host: f.host, port: 0 }, ...(f.kind !== "network" && finds.hubId ? { agentDeviceId: finds.hubId } : {}), ...(!editing.name.trim() && f.name ? { name: f.name } : {}) })}>Use this</button>
+                </div>
+              ))}
+            </div>
+          )}
+          {kind !== "label" && (
+            <label className="field">Printer language<select value={editing.language === "star" ? "star" : "escpos"} onChange={(e) => set({ language: e.target.value as Printer["language"] })}><option value="escpos">ESC/POS (Epson and most receipt printers)</option><option value="star">Star-compatible (always printed as a picture)</option></select></label>
+          )}
           {kind !== "label" && (
             <label className="field">Paper width<select value={editing.widthChars} onChange={(e) => set({ widthChars: Number(e.target.value) })}><option value={32}>58 mm (32 characters)</option><option value={42}>80 mm (42 characters)</option><option value={48}>80 mm, small font (48 characters)</option></select></label>
           )}
-          {kind !== "label" && (
+          {kind !== "label" && editing.language !== "star" && (
             <label className="inline"><input type="checkbox" checked={editing.raster} onChange={(e) => set({ raster: e.target.checked })} /> Print as a picture (Chinese, Tamil and logos; a little slower)</label>
           )}
           {(kind === "receipt" || kind === "both") && (
@@ -239,7 +296,7 @@ export function Printers({ catalog }: { catalog: Catalog }) {
               <input type="checkbox" checked={editing.showQueue === true} onChange={(e) => set({ showQueue: e.target.checked })} /> Print the queue number (off by default)
             </label>
           )}
-          {(kind === "kitchen" || kind === "receipt" || kind === "both") && (
+          {(kind === "kitchen" || kind === "receipt" || kind === "both") && editing.language !== "star" && via === "network" && (
             <label className="inline" title="A ticket counts as printed only when the printer itself confirms it. Without that, the till asks the cashier what to do.">
               <input type="checkbox" checked={editing.handshake !== false} onChange={(e) => set({ handshake: e.target.checked })} /> The printer confirms each ticket (handshake). Untick only for an old printer that cannot answer: its tickets are then taken as printed once sent.
             </label>
@@ -260,20 +317,20 @@ export function Printers({ catalog }: { catalog: Catalog }) {
               Backup printer
               <select value={editing.backupPrinterId ?? ""} onChange={(e) => set({ backupPrinterId: e.target.value || null })}>
                 <option value="">None</option>
-                {printers.filter((x) => x.id !== editing.id && x.outletId === editing.outletId && x.roles.includes("kitchen") && x.widthChars === editing.widthChars && x.raster === editing.raster).map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+                {printers.filter((x) => x.id !== editing.id && x.outletId === editing.outletId && x.roles.includes("kitchen") && x.widthChars === editing.widthChars && x.raster === editing.raster && x.language === editing.language).map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
               </select>
               <span className="muted" style={{ fontSize: 12 }}>If this printer cannot print, the till asks the cashier what to do, and offers this backup first. Nothing is sent there by itself. The backup needs the same paper width and print mode, and should be limited to a category nothing else uses, so it only prints what is sent to it.</span>
             </label>
           )}
           <label className="field">
-            Delivered by
+            {via === "network" ? "Delivered by" : via === "usb" ? "Which hub is it plugged into?" : "Which hub is it paired with?"}
             <select value={editing.agentDeviceId ?? ""} onChange={(e) => set({ agentDeviceId: e.target.value || null })}>
-              <option value="">Any Rezein device</option>
+              <option value="">{via === "network" ? "Any Rezein device" : "Choose the hub"}</option>
               {devices.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
             </select>
           </label>
           <div className="row">
-            <button className="primary sm" disabled={!editing.name.trim() || !editing.connection.host || !editing.connection.port} onClick={() => void save()}>Save</button>
+            <button className="primary sm" disabled={!editing.name.trim() || !editing.connection.host || (via === "network" ? !editing.connection.port : !editing.agentDeviceId)} onClick={() => void save()}>Save</button>
             <button className="secondary sm" onClick={() => setEditing(null)}>Cancel</button>
           </div>
         </div>

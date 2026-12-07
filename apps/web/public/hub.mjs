@@ -137,6 +137,8 @@ async function deliver(baseUrl, token, jobs, send) {
       continue;
     }
     try {
+      // This hub reaches printers on the network. One plugged in by USB or paired by Bluetooth prints through the Android hub app it is attached to.
+      if (job.printer.via && job.printer.via !== "network") throw new Error(`this hub reaches network printers only; a ${job.printer.via === "usb" ? "USB" : "Bluetooth"} printer prints through the hub app it is attached to`);
       const r = await send(job.printer.host, job.printer.port, Buffer.from(job.payloadBase64, "base64"), { handshake: job.handshake === true });
       const ack = r && job.handshake ? r.acknowledged : undefined;
       await report(baseUrl, token, job.id, "done", undefined, false, ack === undefined ? {} : { acknowledged: ack });

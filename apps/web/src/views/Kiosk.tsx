@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import QRCode from "qrcode";
 import { atBase } from "../base";
-import { bySubcategory, cleanNote, defaultSelection, formatMoney, hasBuilder, menuFor, priceBuild, priceRange, quoteOrder, readableOn, resolveOptions, type BuildInput, type BusinessConfig, type Catalog, type ChosenOptionInput, type MenuEntry } from "@pos/core";
+import { bySubcategory, subcategoryKey, cleanNote, defaultSelection, formatMoney, hasBuilder, menuFor, priceBuild, priceRange, quoteOrder, readableOn, resolveOptions, type BuildInput, type BusinessConfig, type Catalog, type ChosenOptionInput, type MenuEntry } from "@pos/core";
 import { OptionSheet } from "./OptionSheet";
 import { BuilderSheet } from "./BuilderSheet";
 import { RollMoney } from "./RollMoney";
@@ -862,7 +862,7 @@ function KioskMenu({ info, menu, categoryNames, options, channelId, setChannelId
                 const [lo, hi] = priceRange(m.priceCents, m.options);
                 const deposit = (m as { bcrs?: boolean }).bcrs ?? /bcrs/i.test(m.name);
                 return (<Fragment key={m.id}>
-                  {head && <h4 className="k-subcat">{categoryLabel(categoryNames, head, (x) => x)}</h4>}
+                  {head && <h4 className="k-subcat">{categoryLabel(categoryNames, subcategoryKey(m.category, head), () => head)}</h4>}
                   <article className={`k-card ${n ? "in" : ""}`} onClick={() => open(m)}>
                     <div className="k-photo">
                       {photo(m) ? <img src={photo(m)!} alt="" loading="lazy" /> : <span className="k-nophoto" />}

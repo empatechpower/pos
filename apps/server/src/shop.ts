@@ -7,6 +7,7 @@ import { liveSmsNumber } from "./devices.js";
 import type { Db } from "./db/pool.js";
 import { balanceOf, creditBlockedFor, creditFrozen, creditSpendable, creditState, refund as refundCredit, spend as spendCredit } from "./ledger.js";
 import { FailureLimiter } from "./rateLimit.js";
+import { onGmailPush, pushTopic, registerGmailPush, startGmailWatch } from "./paynowPush.js";
 import { itemNames, onHandAt, stockVersion } from "./stock.js";
 import { TabError, type TabService } from "./tabs.js";
 import { judgeVoucher, redeemVouchers, type RedeemedVoucher, type VoucherVerdict } from "./vouchers.js";
@@ -56,6 +57,9 @@ interface ShopDeps {
   alertMailbox?: AlertMailbox;
   imapFactory?: ImapFactory;
   alertWatchMs?: number;
+  /** Tests: the Pub/Sub topic to ask mailboxes to post to (else GMAIL_PUSH_TOPIC), and where its log lines go. */
+  gmailPushTopic?: string;
+  gmailPushLog?: (line: string) => void;
   /** How often each alert mailbox is signed in to while no QR shows (tests). Default 15 minutes. */
   mailboxCheckMs?: number;
 }
@@ -1311,8 +1315,17 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       const targets = watchTargets(d.db, merchantId, { defaultMailbox: mailbox, imapFactory: d.imapFactory, env, onUnopenable: (key) => onLook(key, { ok: false, error: "the saved password cannot be opened on this server (its secret key changed)" }) });
       const stop = startAlertWatchMulti({ db: d.db, merchantId, targets, apply: applyPaynow, now, liveMs: d.alertWatchMs, idleMs: d.alertWatchMs ? d.alertWatchMs * 4 : undefined, onLook, checkEveryMs: d.mailboxCheckMs ?? CHECK_EVERY_MS });
       app.addHook("onClose", async () => stop());
+      // Told at once (paynowPush.ts): when Google says one of this merchant's mailboxes has new mail, it is read then, not at the next tick.
+      const topic = d.gmailPushTopic ?? pushTopic(env);
+      if (topic) {
+        const mine = new Set<string>();
+        const stopWatch = startGmailWatch({ topic, targets, mine, log: d.gmailPushLog });
+        const off = onGmailPush((address) => { if (mine.has(address)) stop.lookNow(); });
+        app.addHook("onClose", async () => { stopWatch(); off(); });
+      }
     }
   }
+  registerGmailPush(app, env);
 
   /**
    * PayNow alert mailboxes that cannot be read, as they concern this till's outlet: the till shows a warning while there is one, so the
