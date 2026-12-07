@@ -55,11 +55,11 @@ export function registerPlatform(app: FastifyInstance, d: PlatformDeps) {
     return { ok: true, merchant: m, startsByItself: d.several() };
   });
 
-  app.put<{ Params: { id: string }; Body: { name?: string; host?: string; mode?: string; active?: boolean } | undefined }>("/api/platform/merchants/:id", { preHandler: admin }, async (req, reply) => {
+  app.put<{ Params: { id: string }; Body: { name?: string; host?: string; mode?: string; active?: boolean; rewards?: boolean } | undefined }>("/api/platform/merchants/:id", { preHandler: admin }, async (req, reply) => {
     const m = await getMerchant(db, req.params.id);
     if (!m) return reply.code(404).send({ error: "not_found" });
     const b = req.body ?? {};
-    const problems = await saveMerchant(db, { id: m.id, name: b.name ?? m.name, outletName: m.outletName, host: b.host ?? m.host, currency: m.currency, mode: b.mode ?? m.mode, rewards: m.rewards, active: b.active ?? m.active }, firstId);
+    const problems = await saveMerchant(db, { id: m.id, name: b.name ?? m.name, outletName: m.outletName, host: b.host ?? m.host, currency: m.currency, mode: b.mode ?? m.mode, rewards: typeof b.rewards === "boolean" ? b.rewards : m.rewards, active: b.active ?? m.active }, firstId);
     if (problems.length) return reply.code(400).send({ error: "invalid", problems });
     await audit(db, firstId, who(req).id, "platform.merchant_changed", { merchant: m.id, ...b });
     return { ok: true, merchant: await getMerchant(db, m.id) };

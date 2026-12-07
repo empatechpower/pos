@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { placeQuote, type ChosenOptionInput, applyOutletMenu, applyStockToMenu, orderConsumption, shortfalls, availabilityOf, menuFor, priceBuild, hasBuilder, type BuildInput, type StoredBuild, isValidSlot, pickupSlots, localParts, lastBoundaryAt, menuState, cleanNote, collectionNumber, confirmedPaid, newId, optionLines, orderTotals, totalsLines, queueView, quoteOrder, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type OrderEvent, type OrderState } from "@pos/core";
+import { placeQuote, stampCardByItem, type ChosenOptionInput, applyOutletMenu, applyStockToMenu, orderConsumption, shortfalls, availabilityOf, menuFor, priceBuild, hasBuilder, type BuildInput, type StoredBuild, isValidSlot, pickupSlots, localParts, lastBoundaryAt, menuState, cleanNote, collectionNumber, confirmedPaid, newId, optionLines, orderTotals, totalsLines, queueView, quoteOrder, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type OrderEvent, type OrderState } from "@pos/core";
 import { audit, type Permission } from "./auth.js";
 import type { BrandStore } from "./brand.js";
 import type { CatalogStore, PgCatalogStore } from "./catalog.js";
@@ -11,7 +11,7 @@ import { itemNames, onHandAt, stockVersion } from "./stock.js";
 import { TabError, type TabService } from "./tabs.js";
 import { judgeVoucher, redeemVouchers, type RedeemedVoucher, type VoucherVerdict } from "./vouchers.js";
 import { PROMO_BASIS, claimPromo, judgePromo, promoStacksWithCoupons, releasePromo, type PromoVerdict } from "./promo.js";
-import { normaliseEmail, type MemberStore } from "./members.js";
+import { couponWorth, normaliseEmail, type MemberStore } from "./members.js";
 import { assignUnassigned, dismissUnassigned, GmailMailbox, listUnassigned, processAlertFor, startAlertWatchMulti, type AlertMailbox, type ApplyPayment } from "./paynowMatcher.js";
 import { watchTargets } from "./paynowWatch.js";
 import { CHECK_EVERY_MS, mailboxProblems, noteMailboxLook, problemAtOutlet } from "./mailboxHealth.js";
@@ -417,7 +417,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     app.get("/api/shop/me", async (req, reply) => {
       const m = await members.fromToken(bearer(req));
       if (!m) return reply.code(401).send({ error: "not_signed_in" });
-      return { member: m, creditCents: await balanceOf(d.db, merchantId, m.id), creditBlocked: await creditBlockedFor(d.db, merchantId, m.id), credit: await creditState(d.db, merchantId, m.id), history: await members.history(m.id, 20), coupons: await members.coupons(m.id), stamps: d.config.rewards.stampCard.enabled ? { ...(await members.stamps(m.id)), target: d.config.rewards.stampCard.target, rewardTitle: d.config.rewards.stampCard.rewardTitle, minPaidCents: d.config.rewards.stampCard.minPaidCents } : null, pointsEnabled: d.config.rewards.pointsEnabled };
+      return { member: m, creditCents: await balanceOf(d.db, merchantId, m.id), creditBlocked: await creditBlockedFor(d.db, merchantId, m.id), credit: await creditState(d.db, merchantId, m.id), history: await members.history(m.id, 20), coupons: await members.coupons(m.id), stamps: d.config.rewards.stampCard.enabled ? { ...(await members.stamps(m.id, d.config.rewards.stampCard)), byItem: stampCardByItem(d.config.rewards.stampCard), target: d.config.rewards.stampCard.target, rewardTitle: d.config.rewards.stampCard.rewardTitle, minPaidCents: d.config.rewards.stampCard.minPaidCents } : null, pointsEnabled: d.config.rewards.pointsEnabled, pointsExpireAt: d.config.rewards.pointsEnabled ? await members.pointsExpireAt(m.id) : null, pointsMinSpendCents: d.config.rewards.pointsMinSpendCents ?? 0 };
     });
 
     app.post("/api/shop/auth/logout", async (req) => {
@@ -739,7 +739,15 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       if (coupon && !(await promoStacksWithCoupons(d.db, merchantId))) return reply.code(400).send({ error: "one_code_or_coupon" });
       promo = verdict;
     }
-    const discountIn = coupon || promo ? { amountCents: (coupon?.amountCents ?? 0) + (promo?.discountCents ?? 0), minSpendCents: coupon?.minSpendCents ?? 0 } : null;
+    // A voucher for named items comes off those items only: it is worth at most what they cost on this order, and nothing when none is on it.
+    let couponCents = coupon?.amountCents ?? 0;
+    if (coupon && (coupon.productIds.length || coupon.categories.length)) {
+      const base = quoteOrder(cat, cfgOf(outlet.id), { outletId: outlet.id, channelId: b.channelId, member: !!member }, items, null, null);
+      if (!base.ok) return reply.code(400).send({ error: base.error, productId: base.productId, ...(base.validation ? { validation: base.validation } : {}) });
+      couponCents = couponWorth(coupon, base.lines.map((l) => ({ productId: l.productId, category: cat.products.find((p) => p.id === l.productId)?.category, cents: l.unitCents * l.qty }))).amountCents;
+      if (couponCents <= 0) return reply.code(400).send({ error: "coupon_not_for_these_items", message: "This voucher is for particular items, and none of them is in this order." });
+    }
+    const discountIn = coupon || promo ? { amountCents: couponCents + (promo?.discountCents ?? 0), minSpendCents: coupon?.minSpendCents ?? 0 } : null;
     // A promotion limited per customer: a member who has used it as often as allowed no longer gets it (a guest cannot be counted).
     let promoExhausted: string[] = [];
     const perCustomer = (cat.promotions ?? []).filter((x) => x.maxPerCustomer);

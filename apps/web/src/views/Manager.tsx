@@ -235,6 +235,10 @@ function CreditForm({ member, onDone }: { member: MemberRow; onDone: (message: s
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const key = useRef(newKey()); // the same key until it works, so a double tap or retry adds credit once
+  /** The shop's top-up bonus, to say before the money is taken what the member will get. */
+  const [bonus, setBonus] = useState<{ pct: number; minCents: number } | null>(null);
+  useEffect(() => { void staffFetch("/api/settings/credit").then(async (x) => { if ("res" in x && x.res.ok) { const j = (await x.res.json()) as { bonusPct?: number; bonusMinCents?: number }; if ((j.bonusPct ?? 0) > 0) setBonus({ pct: j.bonusPct!, minCents: j.bonusMinCents ?? 0 }); } }); }, []);
+  const bonusOf = (c: number) => (bonus && c >= bonus.minCents ? Math.floor((c * bonus.pct) / 100) : 0);
 
   async function add(cents: number) {
     if (busy || !(cents > 0)) return;
@@ -244,8 +248,9 @@ function CreditForm({ member, onDone }: { member: MemberRow; onDone: (message: s
     setBusy(false);
     if ("problem" in r) return setErr(r.problem);
     if (r.res.status === 403) return setErr("Cashiers can add up to S$200 at a time. Ask a manager for more.");
-    if (!r.res.ok) return setErr("Could not add credit. Nothing was changed.");
-    onDone(`Added ${formatMoney(cents)} credit for ${member.name || member.email || "the member"}.`);
+    if (!r.res.ok) { const j = (await r.res.json().catch(() => ({}))) as { message?: string }; return setErr(j.message ? `${j.message} Nothing was changed.` : "Could not add credit. Nothing was changed."); }
+    const got = ((await r.res.json().catch(() => ({}))) as { bonusCents?: number }).bonusCents ?? 0;
+    onDone(`Added ${formatMoney(cents)} credit for ${member.name || member.email || "the member"}${got ? `, plus a ${formatMoney(got)} bonus: ${formatMoney(cents + got)} in all` : ""}.`);
   }
   const cents = Math.round(Number(custom) * 100);
   return (
@@ -256,6 +261,7 @@ function CreditForm({ member, onDone }: { member: MemberRow; onDone: (message: s
         <input value={custom} onChange={(e) => setCustom(e.target.value)} inputMode="decimal" placeholder="Other S$" style={{ width: 90 }} />
         <button className="primary sm" disabled={busy || !(cents > 0)} onClick={() => void add(cents)}>Add</button>
       </div>
+      {bonus && <p className="muted" style={{ fontSize: 13, marginTop: 6 }}>Top-up bonus: {bonus.pct}% extra on {formatMoney(bonus.minCents)} or more.{cents > 0 ? (bonusOf(cents) ? ` ${formatMoney(cents)} gives ${formatMoney(cents + bonusOf(cents))} of credit.` : ` ${formatMoney(cents)} is below it: no bonus.`) : ""}</p>}
     </div>
   );
 }
@@ -555,7 +561,7 @@ function TelegramPanel() {
   );
 }
 
-type Recon = { openingCents: number; creditsCents: number; debitsCents: number; reversalsCents: number; adjustmentsCents: number; closingCents: number; wallets: number; entries: number; balanced: boolean; mismatchedWallets: Array<{ customerId: string; storedCents: number; rebuiltCents: number }> };
+type Recon = { bonusCents?: number; openingCents: number; creditsCents: number; debitsCents: number; reversalsCents: number; adjustmentsCents: number; closingCents: number; wallets: number; entries: number; balanced: boolean; mismatchedWallets: Array<{ customerId: string; storedCents: number; rebuiltCents: number }> };
 
 /** The credit books: opening + credits - debits + reversals must equal what the wallets hold now. */
 function Books() {
@@ -578,6 +584,7 @@ function Books() {
       <div className={`flash ${r.balanced ? "" : "warn"}`}>{r.balanced ? "The books balance." : "The books do NOT balance. Stop and do not correct anything by hand. Send this screen to the developer."}</div>
       {row("Opening balances", r.openingCents, "(imported once)")}
       {row("Other credits added", r.creditsCents, "(top-ups)")}
+      {(r.bonusCents ?? 0) !== 0 && row("Top-up bonuses", r.bonusCents ?? 0, "(credit given, not paid for)")}
       {row("Debits", r.debitsCents, "(orders paid with credit)")}
       {row("Reversals", r.reversalsCents, "(refunds)")}
       {r.adjustmentsCents !== 0 && row("Adjustments", r.adjustmentsCents)}
@@ -678,7 +685,7 @@ function CreditHistory({ memberId }: { memberId: string }) {
       setRows(((await r.res.json()) as { entries: HistoryEntry[] }).entries);
     })();
   }, [memberId]);
-  const what = (e: HistoryEntry) => (e.opening ? "Opening credit" : e.kind === "topup" ? "Top-up" : e.kind === "spend" ? "Order paid" : e.kind === "refund" ? "Refund" : "Adjusted");
+  const what = (e: HistoryEntry) => (e.opening ? "Opening credit" : e.kind === "topup" ? "Top-up" : e.kind === "bonus" ? "Top-up bonus" : e.kind === "spend" ? "Order paid" : e.kind === "refund" ? "Refund" : "Adjusted");
   if (err) return <div className="flash">{err}</div>;
   if (!rows) return <p className="muted">Loading…</p>;
   if (!rows.length) return <p className="muted">No credit movements yet.</p>;

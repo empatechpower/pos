@@ -1,6 +1,6 @@
 import type { Db } from "./db/pool.js";
 
-export type EntryKind = "topup" | "spend" | "refund" | "adjust";
+export type EntryKind = "topup" | "spend" | "refund" | "adjust" | "bonus";
 
 export interface LedgerEntry {
   id: string;
@@ -13,7 +13,7 @@ export interface LedgerEntry {
 }
 
 export type LedgerResult =
-  | { ok: true; entry: LedgerEntry; replayed: boolean }
+  | { ok: true; entry: LedgerEntry; replayed: boolean; /** The bonus credit that came with this top-up, when the shop gives one. */ bonusCents?: number }
   | { ok: false; reason: "insufficient_funds"; balanceCents: number };
 
 interface PostInput {
@@ -30,6 +30,9 @@ interface PostInput {
   /** Who did it. Recorded on the entry so every money movement is attributable. */
   staffId?: string;
   note?: string;
+  /** Bonus credit given with a top-up: its own entry, written in the same transaction, so the two are there together or not at all. */
+  bonusCents?: number;
+  bonusNote?: string;
 }
 
 const toEntry = (r: Record<string, unknown>): LedgerEntry => ({
@@ -64,8 +67,9 @@ async function post(db: Db, i: PostInput): Promise<LedgerResult> {
 
     const dup = await client.query("SELECT * FROM ledger_entries WHERE wallet_id=$1 AND idempotency_key=$2", [walletId, i.idempotencyKey]);
     if (dup.rowCount) {
+      const had = await client.query("SELECT amount_cents FROM ledger_entries WHERE wallet_id=$1 AND idempotency_key=$2 AND kind='bonus'", [walletId, `bonus:${i.idempotencyKey}`]);
       await client.query("COMMIT");
-      return { ok: true, entry: toEntry(dup.rows[0]), replayed: true };
+      return { ok: true, entry: toEntry(dup.rows[0]), replayed: true, ...(had.rowCount ? { bonusCents: Number(had.rows[0].amount_cents) } : {}) };
     }
 
     const after = balance + i.amountCents;
@@ -79,9 +83,17 @@ async function post(db: Db, i: PostInput): Promise<LedgerResult> {
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
       [walletId, i.kind, i.amountCents, after, i.idempotencyKey, i.orderId ?? null, i.outletId ?? null, i.deviceId ?? null, i.note ?? null, i.staffId ?? null],
     );
-    await client.query("UPDATE wallets SET balance_cents=$1 WHERE id=$2", [after, walletId]);
+    const bonus = i.kind === "topup" && Number.isSafeInteger(i.bonusCents) && i.bonusCents! > 0 ? i.bonusCents! : 0;
+    if (bonus) {
+      await client.query(
+        `INSERT INTO ledger_entries (wallet_id, kind, amount_cents, balance_after, idempotency_key, order_id, outlet_id, device_id, note, staff_id)
+         VALUES ($1,'bonus',$2,$3,$4,NULL,$5,$6,$7,$8)`,
+        [walletId, bonus, after + bonus, `bonus:${i.idempotencyKey}`, i.outletId ?? null, i.deviceId ?? null, i.bonusNote ?? "Top-up bonus", i.staffId ?? null],
+      );
+    }
+    await client.query("UPDATE wallets SET balance_cents=$1 WHERE id=$2", [after + bonus, walletId]);
     await client.query("COMMIT");
-    return { ok: true, entry: toEntry(ins.rows[0]), replayed: false };
+    return { ok: true, entry: toEntry(ins.rows[0]), replayed: false, ...(bonus ? { bonusCents: bonus } : {}) };
   } catch (e) {
     await client.query("ROLLBACK").catch(() => {});
     throw e;
@@ -191,15 +203,25 @@ export async function creditBlockedFor(db: Db, merchantId: string, memberId: str
  * lapsed: it is written off the next time the wallet is topped up. A top-up must be at least the shop's minimum (S$10). All three are the
  * shop's settings; 0 days of validity means credit never expires.
  */
-export interface CreditRules { validityDays: number; reinstateDays: number; minTopupCents: number }
-export const DEFAULT_CREDIT_RULES: CreditRules = { validityDays: 365, reinstateDays: 90, minTopupCents: 1000 };
+export interface CreditRules {
+  validityDays: number; reinstateDays: number; minTopupCents: number;
+  /** Bonus credit on a top-up, as a percentage of what was paid (0 = none): 5 turns a S$100 top-up into S$105 of credit. */
+  bonusPct: number;
+  /** The smallest top-up that earns the bonus. */
+  bonusMinCents: number;
+}
+export const DEFAULT_CREDIT_RULES: CreditRules = { validityDays: 365, reinstateDays: 90, minTopupCents: 1000, bonusPct: 0, bonusMinCents: 0 };
+/** The bonus a top-up of this size earns under the shop's rules, in cents (rounded down, never more than the rule gives). */
+export const topupBonusCents = (rules: Pick<CreditRules, "bonusPct" | "bonusMinCents">, paidCents: number): number =>
+  rules.bonusPct > 0 && paidCents > 0 && paidCents >= rules.bonusMinCents ? Math.floor((paidCents * rules.bonusPct) / 100) : 0;
 const DAY = 86_400_000;
 
 export function cleanCreditRules(v: unknown, base: CreditRules = DEFAULT_CREDIT_RULES): CreditRules | null {
   const o = (v ?? {}) as Partial<Record<keyof CreditRules, unknown>>;
   const int = (x: unknown, d: number, max: number): number | null => (x === undefined ? d : Number.isInteger(x) && (x as number) >= 0 && (x as number) <= max ? (x as number) : null);
   const validityDays = int(o.validityDays, base.validityDays, 3660), reinstateDays = int(o.reinstateDays, base.reinstateDays, 730), minTopupCents = int(o.minTopupCents, base.minTopupCents, 1_000_000);
-  return validityDays === null || reinstateDays === null || minTopupCents === null ? null : { validityDays, reinstateDays, minTopupCents };
+  const bonusPct = int(o.bonusPct, base.bonusPct ?? 0, 100), bonusMinCents = int(o.bonusMinCents, base.bonusMinCents ?? 0, 100_000_000);
+  return validityDays === null || reinstateDays === null || minTopupCents === null || bonusPct === null || bonusMinCents === null ? null : { validityDays, reinstateDays, minTopupCents, bonusPct, bonusMinCents };
 }
 export async function loadCreditRules(db: Db, merchantId: string): Promise<CreditRules> {
   const r = await db.query("SELECT value FROM merchant_settings WHERE merchant_id=$1 AND key='credit'", [merchantId]);

@@ -104,7 +104,7 @@ async function startMerchant(m: Merchant, isFirst: boolean) {
   // links; the first merchant's TELEGRAM_ADMIN_IDS / TELEGRAM_MANAGER_IDS are its own and never given to another.
   const shared = { TELEGRAM_BOT_TOKEN: process.env.TELEGRAM_BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET: process.env.TELEGRAM_WEBHOOK_SECRET };
   const integrations = isFirst ? loadIntegrations(process.env) : loadIntegrations({ PUBLIC_URL: publicUrlOf(m), ...shared } as NodeJS.ProcessEnv);
-  const app = await buildApp({ config, store, db, catalog: pgCatalog ?? new StaticCatalogStore(seedCatalog()), catalogAdmin: pgCatalog ?? undefined, print: db ? new PrintStore(db, m.id) : undefined, trustProxy, integrations, env, ...(isFirst ? { platform } : {}) });
+  const app = await buildApp({ config, store, db, catalog: pgCatalog ?? new StaticCatalogStore(seedCatalog()), catalogAdmin: pgCatalog ?? undefined, print: db ? new PrintStore(db, m.id) : undefined, trustProxy, integrations, env, rewardsAllowed: m.rewards, ...(isFirst ? { platform } : {}) });
   // In production one service serves both the API and the built web app (same address, so sign-in redirects and
   // payment webhooks all land in one place). Skipped in development, where Vite serves the web app.
   if (existsSync(webDist)) {

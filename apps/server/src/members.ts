@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomInt } from "node:crypto";
-import type { StampCardConfig } from "@pos/core";
+import type { RewardsConfig, StampCardConfig } from "@pos/core";
+export { couponWorth } from "@pos/core";
 import type { Db } from "./db/pool.js";
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -25,11 +26,19 @@ export interface Coupon {
   minSpendCents: number;
   expiresAt: Date | null;
   usedOrderId: string | null;
+  /** Good only for these items (empty with no categories = anything on the bill). */
+  productIds: string[];
+  categories: string[];
 }
 
-const toCoupon = (r: Record<string, any>): Coupon => ({ id: r.id, title: r.title, amountCents: Number(r.amount_cents), minSpendCents: Number(r.min_spend_cents), expiresAt: r.expires_at, usedOrderId: r.used_order_id });
+const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
 
-export type PointsKind = "welcome" | "earn" | "redeem" | "refund" | "adjust" | "reversal";
+const toCoupon = (r: Record<string, any>): Coupon => ({ id: r.id, title: r.title, amountCents: Number(r.amount_cents), minSpendCents: Number(r.min_spend_cents), expiresAt: r.expires_at, usedOrderId: r.used_order_id, productIds: strings(r.product_ids), categories: strings(r.categories) });
+
+export type PointsKind = "welcome" | "earn" | "redeem" | "refund" | "adjust" | "reversal" | "expire";
+
+type Live<T> = T | (() => T);
+const live = <T,>(v: Live<T>): T => (typeof v === "function" ? (v as () => T)() : v);
 
 const toMember = (r: Record<string, any>): Member => ({ id: r.id, email: r.email, name: r.name, phone: r.phone, pointsBalance: Number(r.points_balance), prefs: { orderUpdates: r.pref_order_updates !== false, promos: r.pref_promos === true } });
 
@@ -62,9 +71,14 @@ export class MemberStore {
   constructor(
     private readonly db: Db,
     private readonly merchantId: string,
-    private readonly welcomePoints: number,
-    private readonly welcomeVoucherCents = 0,
+    private readonly welcomePointsNow: Live<number> = 0,
+    private readonly welcomeVoucherNow: Live<number> = 0,
+    /** The shop's rules as they stand now (the owner can change them while the server runs). */
+    private readonly rules: () => Pick<RewardsConfig, "pointsValidDays"> = () => ({}),
   ) {}
+
+  private get welcomePoints(): number { return live(this.welcomePointsNow); }
+  private get welcomeVoucherCents(): number { return live(this.welcomeVoucherNow); }
 
   async startEmail(email: string): Promise<string> {
     const code = String(randomInt(0, 1_000_000)).padStart(6, "0");
@@ -305,6 +319,8 @@ export class MemberStore {
    */
   async post(memberId: string, kind: PointsKind, points: number, key: string, o: { orderId?: string; note?: string } = {}): Promise<{ balance: number; replayed: boolean } | null> {
     if (!Number.isSafeInteger(points) || points === 0) throw new Error("points must be a non-zero integer");
+    // Points that have lapsed go first: they cannot be spent, and new points do not bring them back.
+    if (kind !== "expire") await this.expirePoints(memberId);
     const client = await this.db.connect();
     try {
       await client.query("BEGIN");
@@ -362,6 +378,54 @@ export class MemberStore {
     }
   }
 
+  /**
+   * Points lapse a set number of days after the member last earned any (earning again starts the clock again for all of them).
+   * When they have lapsed, one entry writes the balance off. Returns the points written off.
+   */
+  async expirePoints(memberId: string): Promise<number> {
+    const days = this.rules().pointsValidDays ?? 0;
+    if (!(days > 0)) return 0;
+    const r = await this.db.query(
+      `SELECT m.points_balance, x.last, (x.last < now() - make_interval(days => $3)) AS lapsed
+         FROM members m, LATERAL (SELECT max(created_at) AS last FROM points_entries e WHERE e.member_id=m.id AND e.points > 0 AND e.kind IN ('welcome','earn','adjust')) x
+        WHERE m.id=$1 AND m.merchant_id=$2 AND m.points_balance > 0`,
+      [memberId, this.merchantId, days],
+    );
+    const row = r.rows[0];
+    if (!row?.last || row.lapsed !== true) return 0;
+    const gone = Number(row.points_balance);
+    const done = await this.post(memberId, "expire", -gone, `expire:${new Date(row.last).toISOString()}`, { note: `Points not used within ${days} days` });
+    return done && !done.replayed ? gone : 0;
+  }
+
+  /** Every member whose points have lapsed, written off. Run now and then, so a balance shown is never one that can no longer be spent. */
+  async sweepExpiredPoints(): Promise<{ members: number; points: number }> {
+    const days = this.rules().pointsValidDays ?? 0;
+    if (!(days > 0)) return { members: 0, points: 0 };
+    const r = await this.db.query(
+      `SELECT m.id FROM members m
+        WHERE m.merchant_id=$1 AND m.points_balance > 0
+          AND (SELECT max(created_at) FROM points_entries e WHERE e.member_id=m.id AND e.points > 0 AND e.kind IN ('welcome','earn','adjust')) < now() - make_interval(days => $2)
+        LIMIT 2000`,
+      [this.merchantId, days],
+    );
+    let members = 0, points = 0;
+    for (const x of r.rows) { const n = await this.expirePoints(x.id as string); if (n > 0) { members++; points += n; } }
+    return { members, points };
+  }
+
+  /** When this member's points will lapse if they earn nothing more. Null when points never expire or there are none. */
+  async pointsExpireAt(memberId: string): Promise<Date | null> {
+    const days = this.rules().pointsValidDays ?? 0;
+    if (!(days > 0)) return null;
+    const r = await this.db.query(
+      `SELECT (SELECT max(created_at) FROM points_entries e WHERE e.member_id=m.id AND e.points > 0 AND e.kind IN ('welcome','earn','adjust')) + make_interval(days => $3) AS at
+         FROM members m WHERE m.id=$1 AND m.merchant_id=$2 AND m.points_balance > 0`,
+      [memberId, this.merchantId, days],
+    );
+    return (r.rows[0]?.at as Date | null) ?? null;
+  }
+
   async history(memberId: string, limit = 50) {
     const r = await this.db.query("SELECT kind, points, balance_after, order_id, note, created_at FROM points_entries WHERE member_id=$1 ORDER BY created_at DESC, id DESC LIMIT $2", [memberId, Math.min(limit, 200)]);
     return r.rows.map((x) => ({ kind: x.kind as PointsKind, points: Number(x.points), balanceAfter: Number(x.balance_after), orderId: x.order_id as string | null, note: x.note as string | null, at: x.created_at as Date }));
@@ -369,62 +433,68 @@ export class MemberStore {
 
   // ---- stamp cards ------------------------------------------------------------------------------
 
-  async stamps(memberId: string): Promise<{ count: number; completed: number }> {
-    const r = await this.db.query("SELECT count, cards_completed FROM member_stamps WHERE member_id=$1", [memberId]);
-    return { count: Number(r.rows[0]?.count ?? 0), completed: Number(r.rows[0]?.cards_completed ?? 0) };
+  /** The member's card as it stands: a card not stamped within the days the shop allows counts as empty. */
+  async stamps(memberId: string, card?: Pick<StampCardConfig, "validDays">): Promise<{ count: number; completed: number; expiresAt: Date | null }> {
+    const days = card?.validDays ?? 0;
+    const r = await this.db.query("SELECT count, cards_completed, last_at, CASE WHEN $2 > 0 AND last_at IS NOT NULL THEN last_at + make_interval(days => $2) END AS until, ($2 > 0 AND last_at IS NOT NULL AND last_at < now() - make_interval(days => $2)) AS lapsed FROM member_stamps WHERE member_id=$1", [memberId, days]);
+    const x = r.rows[0];
+    const count = x && x.lapsed !== true ? Number(x.count) : 0;
+    return { count, completed: Number(x?.cards_completed ?? 0), expiresAt: count > 0 ? ((x?.until as Date | null) ?? null) : null };
   }
 
   /**
-   * One stamp for a paid order that reaches the card's minimum, once. When the card fills, the member gets the
-   * reward voucher and the card starts again. Returns the new count, or null when nothing was stamped.
+   * Put stamps on the member's card. A card left alone for longer than the shop allows starts again from nothing first. Each time the
+   * card fills, the member gets the reward voucher and the card starts again (several stamps at once can fill it more than once).
    */
-  async stampForOrder(orderId: string, paidCents: number, card: StampCardConfig): Promise<{ count: number; rewarded: boolean } | null> {
-    if (!card.enabled || card.target < 1) return null;
-    const claim = await this.db.query("UPDATE member_orders SET stamped=true WHERE order_id=$1 AND merchant_id=$2 AND NOT stamped RETURNING member_id", [orderId, this.merchantId]);
-    // A free order (a voucher or points covered it all) earns no stamp: something must actually have been paid.
-    if (!claim.rows[0] || paidCents <= 0 || paidCents < card.minPaidCents) return null;
-    const memberId = claim.rows[0].member_id as string;
+  private async addStamps(memberId: string, units: number, key: string, card: StampCardConfig): Promise<{ count: number; rewarded: boolean }> {
+    const days = card.validDays ?? 0;
     const r = await this.db.query(
-      `INSERT INTO member_stamps (member_id, count) VALUES ($1, 1)
-       ON CONFLICT (member_id) DO UPDATE SET count = member_stamps.count + 1 RETURNING count`,
-      [memberId],
+      `INSERT INTO member_stamps (member_id, count, last_at) VALUES ($1, $2, now())
+       ON CONFLICT (member_id) DO UPDATE SET
+         count = (CASE WHEN $3 > 0 AND member_stamps.last_at IS NOT NULL AND member_stamps.last_at < now() - make_interval(days => $3) THEN 0 ELSE member_stamps.count END) + $2,
+         last_at = now()
+       RETURNING count`,
+      [memberId, units, days],
     );
     let count = Number(r.rows[0].count);
-    let rewarded = false;
-    if (count >= card.target) {
-      await this.db.query("UPDATE member_stamps SET count = count - $2, cards_completed = cards_completed + 1 WHERE member_id=$1", [memberId, card.target]);
-      count -= card.target;
-      rewarded = true;
-      await this.grantCoupon(memberId, `stamp:${orderId}`, { title: card.rewardTitle, amountCents: card.rewardCents, minSpendCents: 0 });
+    const cards = Math.floor(count / card.target);
+    if (cards > 0) {
+      await this.db.query("UPDATE member_stamps SET count = count - $2, cards_completed = cards_completed + $3 WHERE member_id=$1", [memberId, cards * card.target, cards]);
+      count -= cards * card.target;
+      // A card tied to items may give a reward good for those items only (the "tenth one free" card).
+      const only = card.rewardForItems ? { productIds: card.productIds ?? [], categories: card.categories ?? [] } : {};
+      for (let n = 1; n <= cards; n++) await this.grantCoupon(memberId, n === 1 ? `stamp:${key}` : `stamp:${key}:${n}`, { title: card.rewardTitle, amountCents: card.rewardCents, minSpendCents: 0, ...only });
     }
-    return { count, rewarded };
+    return { count, rewarded: cards > 0 };
   }
 
-  /** One stamp for something that is not a single order (a settled tab), once for this key. The card fills and rewards exactly as for an order. */
-  async stampOnce(memberId: string, key: string, card: StampCardConfig): Promise<{ count: number; rewarded: boolean } | null> {
+  /**
+   * Stamps for a paid order, once. `units` is how many the order earns under the shop's card (core `stampsForOrder`): one for the order,
+   * or one for each qualifying item. Returns the new count, or null when nothing was stamped.
+   */
+  async stampForOrder(orderId: string, units: number, card: StampCardConfig): Promise<{ count: number; rewarded: boolean } | null> {
     if (!card.enabled || card.target < 1) return null;
+    const claim = await this.db.query("UPDATE member_orders SET stamped=true WHERE order_id=$1 AND merchant_id=$2 AND NOT stamped RETURNING member_id", [orderId, this.merchantId]);
+    if (!claim.rows[0] || !(units >= 1)) return null;
+    return this.addStamps(claim.rows[0].member_id as string, Math.floor(units), orderId, card);
+  }
+
+  /** Stamps for something that is not a single order (a settled tab), once for this key. The card fills and rewards exactly as for an order. */
+  async stampOnce(memberId: string, key: string, card: StampCardConfig, units = 1): Promise<{ count: number; rewarded: boolean } | null> {
+    if (!card.enabled || card.target < 1 || !(units >= 1)) return null;
     if (!(await this.claimNotice(key, "stamp"))) return null;
-    const r = await this.db.query(
-      `INSERT INTO member_stamps (member_id, count) VALUES ($1, 1) ON CONFLICT (member_id) DO UPDATE SET count = member_stamps.count + 1 RETURNING count`, [memberId]);
-    let count = Number(r.rows[0].count);
-    let rewarded = false;
-    if (count >= card.target) {
-      await this.db.query("UPDATE member_stamps SET count = count - $2, cards_completed = cards_completed + 1 WHERE member_id=$1", [memberId, card.target]);
-      count -= card.target;
-      rewarded = true;
-      await this.grantCoupon(memberId, `stamp:${key}`, { title: card.rewardTitle, amountCents: card.rewardCents, minSpendCents: 0 });
-    }
-    return { count, rewarded };
+    return this.addStamps(memberId, Math.floor(units), key, card);
   }
 
   // ---- coupons ----------------------------------------------------------------------------------
 
   /** Give a coupon. The source key makes it idempotent: the same grant twice is one coupon. */
-  async grantCoupon(memberId: string, sourceKey: string, c: { title: string; amountCents: number; minSpendCents: number; expiresAt?: Date }): Promise<void> {
-    await this.db.query(
-      "INSERT INTO member_coupons (merchant_id, member_id, title, amount_cents, min_spend_cents, expires_at, source_key) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (member_id, source_key) DO NOTHING",
-      [this.merchantId, memberId, c.title, c.amountCents, c.minSpendCents, c.expiresAt ?? null, sourceKey],
+  async grantCoupon(memberId: string, sourceKey: string, c: { title: string; amountCents: number; minSpendCents: number; expiresAt?: Date; productIds?: string[]; categories?: string[] }): Promise<boolean> {
+    const r = await this.db.query(
+      "INSERT INTO member_coupons (merchant_id, member_id, title, amount_cents, min_spend_cents, expires_at, source_key, product_ids, categories) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb) ON CONFLICT (member_id, source_key) DO NOTHING",
+      [this.merchantId, memberId, c.title, c.amountCents, c.minSpendCents, c.expiresAt ?? null, sourceKey, JSON.stringify(c.productIds ?? []), JSON.stringify(c.categories ?? [])],
     );
+    return (r.rowCount ?? 0) > 0;
   }
 
   /** The coupons a member can still use (unused and not expired). */
@@ -458,11 +528,10 @@ export class MemberStore {
     await this.db.query("INSERT INTO member_orders (order_id, merchant_id, member_id, points_redeemed) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING", [orderId, this.merchantId, memberId, pointsRedeemed]);
   }
 
-  /** Earn on the amount actually paid, once. */
-  async earnForOrder(orderId: string, paidCents: number, perDollar: number): Promise<number> {
+  /** Earn on the amount actually paid, once. `pts` is what the order earns under the shop's rules (core `pointsForPaid`). */
+  async earnForOrder(orderId: string, pts: number): Promise<number> {
     const claim = await this.db.query("UPDATE member_orders SET earned_points = 0 WHERE order_id=$1 AND merchant_id=$2 AND earned_points IS NULL RETURNING member_id", [orderId, this.merchantId]);
     if (!claim.rows[0]) return 0;
-    const pts = Math.floor((paidCents / 100) * perDollar);
     if (pts > 0) {
       await this.post(claim.rows[0].member_id, "earn", pts, `earn:${orderId}`, { orderId });
       await this.db.query("UPDATE member_orders SET earned_points=$2 WHERE order_id=$1", [orderId, pts]);

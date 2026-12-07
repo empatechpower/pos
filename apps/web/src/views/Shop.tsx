@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { buildTicketLines, cleanNote, comboSaving, defaultSelection, formatMoney, hasBuilder, isCombo, menuFor, optionLines, priceBuild, priceRange, quoteOrder, readableOn, resolveOptions, type BuildInput, type BusinessConfig, type Catalog, type ChosenOptionInput, type MenuEntry, type ShopStatus } from "@pos/core";
+import { buildTicketLines, couponWorth, cleanNote, comboSaving, defaultSelection, formatMoney, hasBuilder, isCombo, menuFor, optionLines, priceBuild, priceRange, quoteOrder, readableOn, resolveOptions, type BuildInput, type BusinessConfig, type Catalog, type ChosenOptionInput, type MenuEntry, type ShopStatus } from "@pos/core";
 import { OptionSheet } from "./OptionSheet";
 import { BuilderSheet } from "./BuilderSheet";
 import { RollMoney } from "./RollMoney";
@@ -102,6 +102,9 @@ interface CouponView {
   title: string;
   amountCents: number;
   minSpendCents: number;
+  /** Good only for these items or categories (empty = anything). */
+  productIds?: string[];
+  categories?: string[];
 }
 interface StampView {
   count: number;
@@ -109,6 +112,9 @@ interface StampView {
   target: number;
   rewardTitle: string;
   minPaidCents: number;
+  /** One stamp for each of the card's items bought, not one per order. */
+  byItem?: boolean;
+  expiresAt?: string | null;
 }
 interface MemberView {
   id: string;
@@ -560,6 +566,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
     setUndo(null);
   };
   const [stamps, setStamps] = useState<StampView | null>(null);
+  const [pointsExpireAt, setPointsExpireAt] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [wallet, setWallet] = useState(false);
   const [guestOk, setGuestOk] = useState(false);
@@ -649,10 +656,11 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
       r = await fetch("/api/shop/me", { headers: { authorization: `Bearer ${t}` } }).catch(() => null);
     }
     if (r?.ok) {
-      const j = (await r.json()) as { member: MemberView; creditCents?: number; creditBlocked?: boolean; coupons?: CouponView[]; stamps?: StampView | null };
+      const j = (await r.json()) as { member: MemberView; creditCents?: number; creditBlocked?: boolean; coupons?: CouponView[]; stamps?: StampView | null; pointsExpireAt?: string | null };
       setMember({ ...j.member, creditCents: j.creditCents ?? 0, creditBlocked: j.creditBlocked === true });
       setCoupons(j.coupons ?? []);
       setStamps(j.stamps ?? null);
+      setPointsExpireAt(j.pointsExpireAt ?? null);
       setName((n) => n || j.member.name || "");
       setPhone((p) => p || j.member.phone || "");
     } else if (r && r.status === 401) {
@@ -760,12 +768,15 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
   const preview = items.length ? quoteOrder(catalog, config, ctx, items, null, null) : null;
   const itemsSubtotal = preview?.ok ? preview.priced.subtotal : 0;
   // A coupon only counts once the items alone reach its minimum spend.
-  const chosenOk = !!chosen && itemsSubtotal >= chosen.minSpendCents;
+  // A voucher for named items comes off those items only: it is worth what they cost in this order, and nothing when none is in it.
+  const worthOf = (c: CouponView) => couponWorth(c, preview?.ok ? preview.lines.map((l) => ({ productId: l.productId, category: catalog.products.find((p) => p.id === l.productId)?.category, cents: l.unitCents * l.qty })) : []);
+  const usable = (c: CouponView) => itemsSubtotal >= c.minSpendCents && worthOf(c).amountCents > 0;
+  const chosenOk = !!chosen && usable(chosen);
   useEffect(() => {
     if (chosen && !chosenOk && items.length) {
       setCouponId(null);
       setAgreed(null);
-      setRewardNote(tx("{title} was taken off: your items are now under its minimum spend of {amt}.", { title: chosen.title, amt: formatMoney(chosen.minSpendCents) }));
+      setRewardNote(itemsSubtotal >= chosen.minSpendCents ? tx("{title} was taken off: it is for particular items, and none of them is in your order now.", { title: chosen.title }) : tx("{title} was taken off: your items are now under its minimum spend of {amt}.", { title: chosen.title, amt: formatMoney(chosen.minSpendCents) }));
     }
   }, [chosen?.id, chosenOk]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (couponId || usePoints) setRewardNote(null); }, [couponId, usePoints]);
@@ -774,7 +785,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
   // A voucher is not part of the coupon: it comes off after it, with no minimum.
   const codeCents = promo && !promo.voucher ? promo.discountCents : 0;
   const voucherAsk = promo?.voucher ? promo.discountCents : undefined;
-  const couponAsk = (chosen && chosenOk) || codeCents ? { amountCents: (chosen && chosenOk ? chosen.amountCents : 0) + codeCents, minSpendCents: chosen && chosenOk ? chosen.minSpendCents : 0 } : null;
+  const couponAsk = (chosen && chosenOk) || codeCents ? { amountCents: (chosen && chosenOk ? worthOf(chosen).amountCents : 0) + codeCents, minSpendCents: chosen && chosenOk ? chosen.minSpendCents : 0 } : null;
   const maxQuote = items.length && usePoints && canUsePoints ? quoteOrder(catalog, config, ctx, items, { balance: member!.pointsBalance, requested: null }, couponAsk, voucherAsk) : null;
   const maxPts = maxQuote?.ok ? maxQuote.priced.pointsUsed : 0;
   const minPts = Math.min(config.pricing.minPointsRedeem, maxPts);
@@ -784,7 +795,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
   const total = quote?.ok ? quote.priced.total : 0;
   const shownTotal = agreed ?? total;
   const inBag = (id: string) => bag.filter((l) => l.productId === id).reduce((n, l) => n + l.qty, 0);
-  const earnPts = rewardsOn || !protoPreview ? Math.floor((itemsSubtotal / 100) * config.rewards.earnPointsPerDollar) : quote?.ok ? Math.floor(quote.priced.total) : 0; // preview: dollars paid × 100 = the cents paid
+  const earnPts = rewardsOn || !protoPreview ? (itemsSubtotal < (config.rewards.pointsMinSpendCents ?? 0) ? 0 : Math.floor((itemsSubtotal / 100) * config.rewards.earnPointsPerDollar)) : quote?.ok ? Math.floor(quote.priced.total) : 0; // preview: dollars paid × 100 = the cents paid
 
   const addLine = (m: MenuEntry, selection: ChosenOptionInput[], d = 1, rawNote = "") => {
     const r = resolveOptions(m.options, selection);
@@ -1186,13 +1197,14 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
                 {c.title}
                 <small className="muted">
                   {c.minSpendCents > 0 ? tx("Min. spend {amt} on items only (before service charge, tax and deposits)", { amt: formatMoney(c.minSpendCents) }) : tx("No minimum spend")}
-                  {!ok && ` · ${tx("Add {amt} more in items", { amt: formatMoney(c.minSpendCents - itemsSubtotal) })}`}
+                  {worthOf(c).limited && ` · ${tx("For particular items only")}`}
+                  {!ok && (itemsSubtotal < c.minSpendCents ? ` · ${tx("Add {amt} more in items", { amt: formatMoney(c.minSpendCents - itemsSubtotal) })}` : ` · ${tx("None of its items is in your order")}`)}
                 </small>
               </span>
             </label>
           );
-          const yes = coupons.filter((c) => itemsSubtotal >= c.minSpendCents);
-          const no = coupons.filter((c) => itemsSubtotal < c.minSpendCents);
+          const yes = coupons.filter(usable);
+          const no = coupons.filter((c) => !usable(c));
           return (
             <>
               {yes.length > 0 && <h4 className="wallet-h">{tx("Applicable for this order")}</h4>}
@@ -1339,7 +1351,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
                 <span className="avatar">{b.logoUrl ? <img src={b.logoUrl} alt="" /> : <Icon name="user" size={26} />}</span>
                 <div className="member-main">
                   <div className="name">{who}</div>
-                  {config.rewards.pointsEnabled && <div className="pts-stack"><span className="pts-line"><b>{member.pointsBalance.toLocaleString()}</b><span>{t("points", "points")}</span></span><span className="pts-worth">{tx("{amt} worth", { amt: formatMoney(member.pointsBalance) })}</span></div>}
+                  {config.rewards.pointsEnabled && <div className="pts-stack"><span className="pts-line"><b>{member.pointsBalance.toLocaleString()}</b><span>{t("points", "points")}</span></span><span className="pts-worth">{tx("{amt} worth", { amt: formatMoney(member.pointsBalance) })}</span>{pointsExpireAt && member.pointsBalance > 0 && <span className="pts-worth">{tx("Expire {date} unless you earn more", { date: new Date(pointsExpireAt).toLocaleDateString() })}</span>}</div>}
                 </div>
               </div>
             </div>
@@ -1349,7 +1361,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
                 <div className="stamp-type-name">{stamps.rewardTitle}</div>
                 <div className="shop-stamps" aria-label={`Stamp card ${stamps.count} of ${stamps.target}`}><span>{Array.from({ length: stamps.target }, (_, i) => <i key={i} className={i < stamps.count ? "on" : ""} />)}</span></div>
                 <div className="stamp-progress"><div className="big">{stamps.count} / {stamps.target} stamps</div>
-                  <div className="sub">{stamps.target - stamps.count > 0 ? tx("{n} more to unlock {title}", { n: stamps.target - stamps.count, title: stamps.rewardTitle }) : tx("Ready — {title}", { title: stamps.rewardTitle })}{stamps.minPaidCents > 0 ? tx(" · orders of {amt}+", { amt: formatMoney(stamps.minPaidCents) }) : ""}</div></div>
+                  <div className="sub">{stamps.target - stamps.count > 0 ? tx("{n} more to unlock {title}", { n: stamps.target - stamps.count, title: stamps.rewardTitle }) : tx("Ready — {title}", { title: stamps.rewardTitle })}{stamps.minPaidCents > 0 ? tx(" · orders of {amt}+", { amt: formatMoney(stamps.minPaidCents) }) : ""}{stamps.byItem ? tx(" · one stamp for each qualifying item") : ""}{stamps.expiresAt && stamps.count > 0 ? tx(" · stamps expire {date}", { date: new Date(stamps.expiresAt).toLocaleDateString() }) : ""}</div></div>
               </div>
             )}
             <div className="coupon-head"><h3>{tx("Coupons & points")}</h3></div>
@@ -1412,7 +1424,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
             <div className="name">{who}</div>
             {member.phone && <div className="acct-phone">{member.phone}</div>}
             <div className="pts-stack"><span className="pts-line"><b><RollMoney cents={credit} /></b><span>{tx("credit")}</span></span></div>
-            {config.rewards.pointsEnabled && <div className="pts-stack"><span className="pts-line"><b>{member.pointsBalance.toLocaleString()}</b><span>{t("points", "points")}</span></span><span className="pts-worth">{tx("{amt} worth", { amt: formatMoney(member.pointsBalance) })}</span></div>}
+            {config.rewards.pointsEnabled && <div className="pts-stack"><span className="pts-line"><b>{member.pointsBalance.toLocaleString()}</b><span>{t("points", "points")}</span></span><span className="pts-worth">{tx("{amt} worth", { amt: formatMoney(member.pointsBalance) })}</span>{pointsExpireAt && member.pointsBalance > 0 && <span className="pts-worth">{tx("Expire {date} unless you earn more", { date: new Date(pointsExpireAt).toLocaleDateString() })}</span>}</div>}
           </div>
         ) : (
           <div className="member-main">

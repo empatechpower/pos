@@ -2,11 +2,11 @@ import cors from "@fastify/cors";
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { formatMoney, outletPricebookIds, mixProfit, outletCodeProblem, withTaxPack, isTaxCountry, TAX_PACKS, DEFAULT_COUNTRY, cleanTenderRounding, taxPackFor, type BuilderSpec, guestCheck, plainText, receipt, type OrderState, replacementSaleBodies, type PrintContext, commissionOf, tabPaymentReceipt, type ProductStock, validateProductStock, isTimeZone, validCoordinates, validateOutletOverride, validateWindows, type MenuWindows, confirmedPaid, hourly, isFullyPaid, productMix, summarize, menuFor, newId, orderTotals, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type ChannelKind, type OptionGroup, type OrderEvent, cleanPromotion, type Promotion, simulateReturn, simulationCode, returnSimulationDoc, promoSettlement } from "@pos/core";
+import { formatMoney, cleanRewards, pointsForPaid, stampsForOrder, outletPricebookIds, mixProfit, outletCodeProblem, withTaxPack, isTaxCountry, TAX_PACKS, DEFAULT_COUNTRY, cleanTenderRounding, taxPackFor, type BuilderSpec, guestCheck, plainText, receipt, type OrderState, replacementSaleBodies, type PrintContext, commissionOf, tabPaymentReceipt, type ProductStock, validateProductStock, isTimeZone, validCoordinates, validateOutletOverride, validateWindows, type MenuWindows, confirmedPaid, hourly, isFullyPaid, productMix, summarize, menuFor, newId, orderTotals, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type ChannelKind, type OptionGroup, type OrderEvent, cleanPromotion, type Promotion, simulateReturn, simulationCode, returnSimulationDoc, promoSettlement } from "@pos/core";
 import { canDo, permissionsOf, PERMISSION_OPTIONS, loadRolePermissions, rolePermissions, saveRolePermissions, setRolePermissions, CASHIER_TOPUP_LIMIT_CENTS, audit, checkStaffPin, authenticate, authenticateAgent, can, createAgent, createConnectCode, redeemConnectCode, createStaff, listAgents, login, loginByPhone, logout, normalisePhone, setStaffPhone, recentAudit, revokeAgent, type Permission, type Role, type Staff, checkStaffBy, customRoles, setCustomRoles } from "./auth.js";
 import type { CatalogStore, ChangeResult, PgCatalogStore } from "./catalog.js";
 import type { Db } from "./db/pool.js";
-import { adjustTo, sweepLapsed, balanceOf, cleanCreditRules, creditBlockedFor, creditExemptIds, creditFrozen, creditSpendable, creditState, loadCreditRules, refund, saveCreditRules, setCreditExempt, setCreditFrozen, spend, topUp, writeOffLapsed } from "./ledger.js";
+import { adjustTo, topupBonusCents, sweepLapsed, balanceOf, cleanCreditRules, creditBlockedFor, creditExemptIds, creditFrozen, creditSpendable, creditState, loadCreditRules, refund, saveCreditRules, setCreditExempt, setCreditFrozen, spend, topUp, writeOffLapsed } from "./ledger.js";
 import { authenticateDevice, createEnrollmentCode, enroll, markPrintPoll, setSmsNumber, issueStreamTicket, listDevices, redeemStreamTicket, revokeDevice, type Device, approveDevice, activeDevices, addPairedDevice, deviceLimit, resetPending, CLEAR_SITE, DeviceLimitReached, reportedVersion } from "./devices.js";
 import { BrandStore } from "./brand.js";
 import { PrintStore, validatePrinter, type Printer } from "./print.js";
@@ -85,6 +85,8 @@ interface Deps {
   env?: NodeJS.ProcessEnv;
   /** Rezein's own screen for adding merchants (platform.ts). Given to the server's first merchant only. */
   platform?: { adminCodes: string[]; running: (id: string) => boolean; several: () => boolean };
+  /** The platform's switch for this merchant's rewards. Off: the shop's own rewards settings are neither read nor changeable. */
+  rewardsAllowed?: boolean;
 }
 
 const bearer = (req: FastifyRequest) => req.headers.authorization?.replace(/^Bearer\s+/i, "");
@@ -93,7 +95,7 @@ const deviceToken = (req: FastifyRequest) => {
   return Array.isArray(h) ? h[0] : h;
 };
 
-export async function buildApp({ config, store, db, catalog, catalogAdmin, print, logger = true, trustProxy = false, integrations, now, alertMailbox, alertWatchMs, mailboxCheckMs, imapFactory, env = process.env, platform }: Deps) {
+export async function buildApp({ config, store, db, catalog, catalogAdmin, print, logger = true, trustProxy = false, integrations, now, alertMailbox, alertWatchMs, mailboxCheckMs, imapFactory, env = process.env, platform, rewardsAllowed = true }: Deps) {
   const app = Fastify({ logger, trustProxy });
   // Logo uploads arrive as raw image bytes.
   app.addContentTypeParser(["image/png", "image/jpeg", "image/webp"], { parseAs: "buffer", bodyLimit: 300 * 1024 + 1 }, (_req, body, done) => done(null, body));
@@ -271,7 +273,14 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     }
   }
 
-  const members = db ? new MemberStore(db, merchantId, config.rewards.pointsEnabled ? config.rewards.welcomePoints : 0, config.rewards.welcomeVoucherCents) : undefined;
+  // The shop's own rewards rules (points, stamp card, welcome gifts), as its owner last saved them. They apply only where the platform
+  // has switched rewards on for this merchant; the owner can change them while the server runs, so everything reads `config.rewards` afresh.
+  if (db && rewardsAllowed) {
+    const saved = (await db.query("SELECT value FROM merchant_settings WHERE merchant_id=$1 AND key='rewards'", [merchantId])).rows[0]?.value;
+    const ok = saved ? cleanRewards(saved, config.rewards) : null;
+    if (ok?.ok) config.rewards = ok.rewards;
+  }
+  const members = db ? new MemberStore(db, merchantId, () => (config.rewards.pointsEnabled ? config.rewards.welcomePoints : 0), () => config.rewards.welcomeVoucherCents, () => config.rewards) : undefined;
 
   /** Email a member once when their order is ready, if they have an email and want order updates. */
   async function tellReady(o: NonNullable<ReturnType<typeof reduceOrder>>) {
@@ -298,8 +307,13 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
         await members!.reverseForOrder(id);
       }
       else if (isFullyPaid(o, config)) {
-        if (config.rewards.pointsEnabled) await members!.earnForOrder(id, confirmedPaid(o), config.rewards.earnPointsPerDollar);
-        await members!.stampForOrder(id, confirmedPaid(o), config.rewards.stampCard);
+        const paid = confirmedPaid(o);
+        if (config.rewards.pointsEnabled) await members!.earnForOrder(id, pointsForPaid(config.rewards, paid));
+        const card = config.rewards.stampCard;
+        if (card.enabled) {
+          const cats = new Map((await catalog.load()).products.map((p) => [p.id, p.category]));
+          await members!.stampForOrder(id, stampsForOrder(card, paid, o.lines.filter((l) => !l.promoGift), (pid) => cats.get(pid)), card);
+        }
       }
     }
   }
@@ -1381,7 +1395,10 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   // A page for the waiter that nobody answers is sent again after TAB_PAGE_ESCALATE_MIN minutes (default 2).
   // Lapsed member credit is written off on the day it lapses (checked every hour), not left until the member's next top-up.
   if (db && process.env.NODE_ENV !== "test") {
-    const sweep = () => void sweepLapsed(db, merchantId).then((r) => { if (r.wallets) app.log.info({ wallets: r.wallets, cents: r.cents }, "lapsed credit written off"); }).catch(() => undefined);
+    const sweep = () => {
+      void sweepLapsed(db, merchantId).then((r) => { if (r.wallets) app.log.info({ wallets: r.wallets, cents: r.cents }, "lapsed credit written off"); }).catch(() => undefined);
+      void members?.sweepExpiredPoints().then((r) => { if (r.members) app.log.info(r, "lapsed points written off"); }).catch(() => undefined);
+    };
     const first = setTimeout(sweep, 60_000); first.unref();
     const hourly = setInterval(sweep, 3_600_000); hourly.unref();
     app.addHook("onClose", async () => { clearTimeout(first); clearInterval(hourly); });
@@ -2017,6 +2034,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
               COALESCE(SUM(e.amount_cents) FILTER (WHERE e.kind='topup' AND e.idempotency_key NOT LIKE 'open:%'),0) AS topups,
               COALESCE(-SUM(e.amount_cents) FILTER (WHERE e.kind='spend'),0) AS spent,
               COALESCE(SUM(e.amount_cents) FILTER (WHERE e.kind='refund'),0) AS refunds,
+              COALESCE(SUM(e.amount_cents) FILTER (WHERE e.kind='bonus'),0) AS bonuses,
               COALESCE(SUM(e.amount_cents) FILTER (WHERE e.kind='adjust'),0) AS adjustments
          FROM wallets w
          LEFT JOIN members m ON m.merchant_id = w.merchant_id AND m.id::text = w.customer_id
@@ -2028,7 +2046,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     return {
       members: r.rows.map((x) => ({
         id: x.customer_id as string, name: (x.name as string | null) ?? null, phone: (x.phone as string | null) ?? null,
-        openingCents: Number(x.opening), topupsCents: Number(x.topups), spentCents: Number(x.spent), refundsCents: Number(x.refunds), adjustmentsCents: Number(x.adjustments), balanceCents: Number(x.balance_cents),
+        openingCents: Number(x.opening), topupsCents: Number(x.topups), bonusCents: Number(x.bonuses), spentCents: Number(x.spent), refundsCents: Number(x.refunds), adjustmentsCents: Number(x.adjustments), balanceCents: Number(x.balance_cents),
       })),
     };
   });
@@ -2083,6 +2101,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
               COALESCE(SUM(e.amount_cents) FILTER (WHERE e.kind='spend'),0) AS debits,
               COALESCE(SUM(e.amount_cents) FILTER (WHERE e.kind='refund'),0) AS reversals,
               COALESCE(SUM(e.amount_cents) FILTER (WHERE e.kind='adjust'),0) AS adjustments,
+              COALESCE(SUM(e.amount_cents) FILTER (WHERE e.kind='bonus'),0) AS bonuses,
               COUNT(*) AS entries
        FROM ledger_entries e JOIN wallets w ON w.id=e.wallet_id WHERE w.merchant_id=$1`,
       [merchantId],
@@ -2094,12 +2113,13 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       [merchantId],
     );
     const r = t.rows[0];
-    const opening = Number(r.opening), credits = Number(r.credits), debits = Number(r.debits), reversals = Number(r.reversals), adjustments = Number(r.adjustments), closing = Number(c.rows[0].closing);
+    const opening = Number(r.opening), credits = Number(r.credits), debits = Number(r.debits), reversals = Number(r.reversals), adjustments = Number(r.adjustments), bonuses = Number(r.bonuses), closing = Number(c.rows[0].closing);
     return {
+      bonusCents: bonuses,
       openingCents: opening, creditsCents: credits, debitsCents: debits, reversalsCents: reversals, adjustmentsCents: adjustments, closingCents: closing,
       wallets: Number(c.rows[0].wallets), entries: Number(r.entries),
       // debits are stored negative, so the sum of the parts is the closing balance
-      balanced: opening + credits + debits + reversals + adjustments === closing && bad.rowCount === 0,
+      balanced: opening + credits + bonuses + debits + reversals + adjustments === closing && bad.rowCount === 0,
       mismatchedWallets: bad.rows.map((x) => ({ customerId: x.customer_id as string, storedCents: Number(x.stored), rebuiltCents: Number(x.rebuilt) })),
     };
   });
@@ -2110,10 +2130,25 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   app.put<{ Body: Record<string, unknown> }>("/api/settings/credit", { preHandler: needs("staff.manage") }, async (req, reply) => {
     if ((await visibleOutletIds(db, merchantId, req.staff!)) !== null) return reply.code(403).send({ error: "brand_only" });
     const rules = cleanCreditRules(req.body, await loadCreditRules(db, merchantId));
-    if (!rules) return reply.code(400).send({ error: "validityDays (0 to 3660, 0 = never expires), reinstateDays (0 to 730) and minTopupCents are whole numbers" });
+    if (!rules) return reply.code(400).send({ error: "validityDays (0 to 3660, 0 = never expires), reinstateDays (0 to 730), minTopupCents, bonusPct (0 to 100) and bonusMinCents are whole numbers" });
     await saveCreditRules(db, merchantId, rules);
     await audit(db, merchantId, req.staff!.id, "settings.credit", rules);
     return rules;
+  });
+  /** Points, the stamp card and welcome gifts: the shop's own rules. `allowed` is the platform's switch for this merchant; with it off nothing can be turned on here. */
+  app.get("/api/settings/rewards", { preHandler: needs("wallet.read") }, async () => ({ allowed: !!db && rewardsAllowed, rewards: config.rewards }));
+  app.put<{ Body: Record<string, unknown> }>("/api/settings/rewards", { preHandler: needs("staff.manage") }, async (req, reply) => {
+    if (!db || !rewardsAllowed) return reply.code(409).send({ error: "rewards_off", message: "Rewards are not switched on for this shop." });
+    if ((await visibleOutletIds(db, merchantId, req.staff!)) !== null) return reply.code(403).send({ error: "brand_only" });
+    const r = cleanRewards(req.body, config.rewards);
+    if (!r.ok) return reply.code(400).send({ error: "bad_rewards", problems: r.problems, message: r.problems.join("; ") });
+    const cat = await catalog.load();
+    const unknown = (r.rewards.stampCard.productIds ?? []).filter((id) => !cat.products.some((p) => p.id === id));
+    if (unknown.length) return reply.code(400).send({ error: "unknown_item", message: `Not on the menu: ${unknown.join(", ")}` });
+    await db.query("INSERT INTO merchant_settings (merchant_id, key, value) VALUES ($1,'rewards',$2::jsonb) ON CONFLICT (merchant_id, key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()", [merchantId, JSON.stringify(r.rewards)]);
+    config.rewards = r.rewards;
+    await audit(db, merchantId, req.staff!.id, "settings.rewards", r.rewards);
+    return { allowed: true, rewards: config.rewards };
   });
   /** Google and Microsoft sign-in for customers: each a switch, off until the owner turns it on. `ready` says whether the server holds that provider's app registration. */
   const signinPayload = async () => ({ ...(await loadSignin(db, merchantId)), ready: { google: !!integrations?.google, microsoft: !!integrations?.microsoft } });
@@ -2160,9 +2195,13 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       if (path === "topup" && staff.role === "cashier" && b!.amountCents! > CASHIER_TOPUP_LIMIT_CENTS) {
         return reply.code(403).send({ error: "over_limit", limitCents: CASHIER_TOPUP_LIMIT_CENTS });
       }
+      let bonus: { bonusCents: number; bonusNote: string } | null = null;
       if (path === "topup") {
         // The shop's smallest top-up; and credit that lapsed is written off first, so the new money starts a clean balance.
         const rules = await loadCreditRules(db, merchantId);
+        // The shop's top-up bonus: extra credit on top of what was paid, as its own entry beside the top-up.
+        const extra = topupBonusCents(rules, b!.amountCents!);
+        if (extra > 0) bonus = { bonusCents: extra, bonusNote: `Top-up bonus ${rules.bonusPct}% on ${formatMoney(b!.amountCents!)}` };
         const already = await db.query("SELECT 1 FROM ledger_entries e JOIN wallets w ON w.id=e.wallet_id WHERE w.merchant_id=$1 AND w.customer_id=$2 AND e.idempotency_key=$3", [merchantId, b!.customerId, b!.idempotencyKey]);
         if (!already.rowCount) {
           if (b!.amountCents! < rules.minTopupCents) return reply.code(400).send({ error: "below_minimum", minCents: rules.minTopupCents, message: `The smallest top-up is ${(rules.minTopupCents / 100).toFixed(2)}.` });
@@ -2200,9 +2239,10 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
         outletId: config.outletName,
         staffId: staff.id,
         note: b!.note,
+        ...(bonus ?? {}),
       });
       if (r.ok && !r.replayed && path !== "spend") {
-        await audit(db, merchantId, staff.id, `wallet.${path}`, { customerId: b!.customerId, amountCents: b!.amountCents, orderId: b!.orderId });
+        await audit(db, merchantId, staff.id, `wallet.${path}`, { customerId: b!.customerId, amountCents: b!.amountCents, orderId: b!.orderId, ...(r.bonusCents ? { bonusCents: r.bonusCents } : {}) });
       }
       return r.ok ? r : reply.code(409).send(r);
     });

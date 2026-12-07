@@ -60,7 +60,7 @@ afterAll(async () => {
 
 describe("how long credit lasts", () => {
   it("starts at one year, three months and S$10; only the owner changes them", async () => {
-    expect((await call("/api/settings/credit", { staff: cashier })).json).toEqual({ validityDays: 365, reinstateDays: 90, minTopupCents: 1000 });
+    expect((await call("/api/settings/credit", { staff: cashier })).json).toEqual({ validityDays: 365, reinstateDays: 90, minTopupCents: 1000, bonusPct: 0, bonusMinCents: 0 });
     expect((await call("/api/settings/credit", { method: "PUT", body: { minTopupCents: 500 }, staff: cashier })).status).toBe(403);
     expect((await call("/api/settings/credit", { method: "PUT", body: { validityDays: -1 }, staff: owner })).status).toBe(400);
   });
@@ -118,7 +118,7 @@ describe("how long credit lasts", () => {
     expect((await topup("carol", 1000)).status).toBe(400);
   });
   it("the shop can switch expiry off: 0 days means credit never expires", async () => {
-    expect((await call("/api/settings/credit", { method: "PUT", body: { validityDays: 0, minTopupCents: 0 }, staff: owner })).json).toEqual({ validityDays: 0, reinstateDays: 90, minTopupCents: 0 });
+    expect((await call("/api/settings/credit", { method: "PUT", body: { validityDays: 0, minTopupCents: 0 }, staff: owner })).json).toMatchObject({ validityDays: 0, reinstateDays: 90, minTopupCents: 0 });
     await topup("dan", 100);
     await age("dan", 5000);
     expect(await state("dan")).toMatchObject({ state: "active", expiresAt: null });
@@ -147,5 +147,52 @@ describe("lapsed credit is written off on the day", () => {
     await topup("sweep-lapsed", 2000);
     expect((await state("sweep-lapsed")).balanceCents).toBe(2000);
     expect((await db.query("SELECT count(*)::int AS n FROM ledger_entries e JOIN wallets w ON w.id=e.wallet_id WHERE w.customer_id='sweep-lapsed' AND e.kind='adjust'")).rows[0].n).toBe(1);
+  });
+});
+
+describe("the top-up bonus (TengSern, 17 Nov 2026: 5%, minimum S$50, a S$100 top-up gives S$105)", () => {
+  const entries = async (customerId: string) => (await db.query("SELECT e.kind, e.amount_cents::int AS cents, e.balance_after::int AS after, e.note FROM ledger_entries e JOIN wallets w ON w.id=e.wallet_id WHERE w.merchant_id='bp' AND w.customer_id=$1 ORDER BY e.balance_after", [customerId])).rows;
+
+  it("is off until the owner sets it, and only the owner can", async () => {
+    const r = await topup("bonus-none", 10000);
+    expect(r.json.bonusCents).toBeUndefined();
+    expect((await state("bonus-none")).balanceCents).toBe(10000);
+    expect((await call("/api/settings/credit", { method: "PUT", body: { bonusPct: 5, bonusMinCents: 5000 }, staff: cashier })).status).toBe(403);
+    expect((await call("/api/settings/credit", { method: "PUT", body: { bonusPct: 101 }, staff: owner })).status).toBe(400);
+    expect((await call("/api/settings/credit", { method: "PUT", body: { bonusPct: 5, bonusMinCents: 5000 }, staff: owner })).json).toMatchObject({ bonusPct: 5, bonusMinCents: 5000, minTopupCents: 1000 });
+  });
+
+  it("S$100 gives S$105: the bonus is its own entry beside the top-up, so paid and given stay apart", async () => {
+    const r = await topup("bonus-amy", 10000, "amy-1");
+    expect(r.status).toBe(200);
+    expect(r.json).toMatchObject({ ok: true, replayed: false, bonusCents: 500 });
+    expect((await state("bonus-amy")).balanceCents).toBe(10500);
+    expect(await entries("bonus-amy")).toEqual([
+      { kind: "topup", cents: 10000, after: 10000, note: null },
+      { kind: "bonus", cents: 500, after: 10500, note: "Top-up bonus 5% on S$100.00" },
+    ]);
+    // the same request again (a double tap, a retry) adds nothing more, and still says what the bonus was
+    const again = await topup("bonus-amy", 10000, "amy-1");
+    expect(again.json).toMatchObject({ replayed: true, bonusCents: 500 });
+    expect((await state("bonus-amy")).balanceCents).toBe(10500);
+  });
+
+  it("below the bonus's minimum there is none; at it there is; odd cents are rounded down", async () => {
+    expect((await topup("bonus-ben", 4999)).json.bonusCents).toBeUndefined();
+    expect((await topup("bonus-ben", 5000)).json.bonusCents).toBe(250);
+    expect((await topup("bonus-ben", 5019)).json.bonusCents).toBe(250); // 250.95 cents: never more than the rule gives
+    expect((await state("bonus-ben")).balanceCents).toBe(4999 + 5000 + 250 + 5019 + 250);
+  });
+
+  it("the reports list the bonus apart from what was paid, and the books still balance", async () => {
+    const row = ((await call("/api/reports/credit", { staff: owner })).json.members as any[]).find((m) => m.id === "bonus-amy");
+    expect(row).toMatchObject({ topupsCents: 10000, bonusCents: 500, balanceCents: 10500 });
+    const books = (await call("/api/wallet/reconciliation", { staff: owner })).json;
+    expect(books.balanced).toBe(true);
+    expect(books.bonusCents).toBe(500 + 250 + 250);
+    // the bonus is credit like any other: it is spent, and it does not restart the validity clock by itself
+    expect((await spendIt("bonus-amy", 10500)).status).toBe(200);
+    expect((await state("bonus-amy")).balanceCents).toBe(0);
+    await call("/api/settings/credit", { method: "PUT", body: { bonusPct: 0, bonusMinCents: 0 }, staff: owner });
   });
 });

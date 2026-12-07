@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { ADDRESS_CURRENCIES } from "@pos/core";
 import { staffFetch } from "../auth";
 
-interface Merchant { id: string; name: string; outletName: string; mode: string; host: string; currency: string; path: string; active: boolean; devices: number; owners: number; running: boolean }
+interface Merchant { id: string; name: string; outletName: string; mode: string; host: string; currency: string; path: string; active: boolean; rewards?: boolean; devices: number; owners: number; running: boolean }
 const MODES: Array<[string, string]> = [["fastServe", "Quick service (pay first)"], ["restaurant", "Table service (pay after)"], ["delivery", "Delivery"]];
 
 /**
@@ -57,6 +57,11 @@ export function MerchantsPanel() {
     setMsg("res" in r && r.res.ok ? `${m.name} is switched ${m.active ? "off. Its shop stops answering at the next restart of the server" : "on"}.` : "That could not be changed.");
     void load();
   });
+  const toggleRewards = (m: Merchant) => run(async () => {
+    const r = await staffFetch(`/api/platform/merchants/${m.id}`, { method: "PUT", body: { rewards: !m.rewards } });
+    setMsg("res" in r && r.res.ok ? `Rewards for ${m.name} are switched ${m.rewards ? "off" : "on"}. This takes effect when the server next restarts${m.rewards ? "" : "; the shop's owner then sets the rules in Settings"}.` : "That could not be changed.");
+    void load();
+  });
   const ok = /^[a-z0-9][a-z0-9-]{1,39}$/.test(f.id) && f.name.trim() && f.outletName.trim() && (!f.host || f.host.includes("."));
 
   return (
@@ -83,6 +88,7 @@ export function MerchantsPanel() {
           <div className="tabr">
             <button className="secondary sm" disabled={busy} onClick={() => setOwner({ for: m.id, code: "", name: "", pin: "" })}>Add an owner</button>
             <button className="secondary sm" disabled={busy || !m.active} onClick={() => void deviceCode(m)}>Code for first device</button>
+            <button className="secondary sm" disabled={busy} title="Points, stamp card and welcome gifts. The shop's owner then sets the rules in Settings. Takes effect when the server next restarts." onClick={() => void toggleRewards(m)}>{m.rewards ? "Rewards: on" : "Rewards: off"}</button>
             <button className="secondary sm" disabled={busy} onClick={() => void toggle(m)}>{m.active ? "Switch off" : "Switch on"}</button>
           </div>
         </div>

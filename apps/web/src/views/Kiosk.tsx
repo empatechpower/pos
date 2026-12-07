@@ -213,7 +213,7 @@ function KioskSession({ info, catalog, config }: { info: Info; catalog: Catalog;
   const earnRate = config.rewards.pointsEnabled ? config.rewards.earnPointsPerDollar : signinBlock ? 100 : 0;
   // A signed-in member earns by the shop's real rule (and only when points are on); the guest note shows the invitation.
   const memberRate = config.rewards.pointsEnabled ? config.rewards.earnPointsPerDollar : 0;
-  const earnPts = (member ? memberRate : earnRate) > 0 && quote?.ok ? Math.floor((quote.priced.total / 100) * (member ? memberRate : earnRate)) : 0;
+  const earnPts = (member ? memberRate : earnRate) > 0 && quote?.ok && quote.priced.total >= (config.rewards.pointsEnabled ? config.rewards.pointsMinSpendCents ?? 0 : 0) ? Math.floor((quote.priced.total / 100) * (member ? memberRate : earnRate)) : 0;
 
   // ---- the bag
   const addLine = (m: MenuEntry, selection: ChosenOptionInput[], d = 1, rawNote = "") => {

@@ -14,7 +14,7 @@ const METHOD: Record<string, string> = { cash: "Cash", card: "Card", paynow: "Pa
 const methodName = (m: string) => METHOD[m] ?? paymentLabel(m);
 const pct = (n: number) => `${n.toFixed(1)}%`;
 
-interface CreditRow { id: string; name: string | null; phone: string | null; openingCents: number; topupsCents: number; spentCents: number; refundsCents: number; adjustmentsCents: number; balanceCents: number }
+interface CreditRow { id: string; name: string | null; phone: string | null; openingCents: number; topupsCents: number; /** Bonus credit given with top-ups: part of what the member holds, not of what they paid. */ bonusCents?: number; spentCents: number; refundsCents: number; adjustmentsCents: number; balanceCents: number }
 interface Row { o: OrderState; total: number; subtotal: number; service: number; items: number; member: string }
 type Detail = { kind: "order"; id: string } | { kind: "product"; name: string } | { kind: "member"; id: string; name: string };
 
@@ -111,7 +111,7 @@ export function Reports({ config, catalog }: { config: BusinessConfig; catalog?:
   }, [rows]);
 
   const pool = credit ?? [];
-  const issued = pool.reduce((n, m) => n + m.openingCents + m.topupsCents, 0);
+  const issued = pool.reduce((n, m) => n + m.openingCents + m.topupsCents + (m.bonusCents ?? 0), 0);
   const used = pool.reduce((n, m) => n + m.spentCents - m.refundsCents, 0);
   const left = pool.reduce((n, m) => n + m.balanceCents, 0);
   const spenders = pool.filter((m) => m.spentCents > 0).length;
@@ -132,7 +132,7 @@ export function Reports({ config, catalog }: { config: BusinessConfig; catalog?:
   );
   const memberRow = (m: CreditRow) => {
     const usedC = m.spentCents - m.refundsCents;
-    const given = m.openingCents + m.topupsCents;
+    const given = m.openingCents + m.topupsCents + (m.bonusCents ?? 0);
     const p = given > 0 ? Math.min(100, (usedC / given) * 100) : 0;
     return (
       <button key={m.id} className="rp-row" onClick={() => open({ kind: "member", id: m.id, name: m.name ?? m.phone ?? "Member" })}>
@@ -192,6 +192,7 @@ export function Reports({ config, catalog }: { config: BusinessConfig; catalog?:
               <div className="rp-kv">
                 <div><small>Opening credit</small><b>{formatMoney(m.openingCents)}</b></div>
                 <div><small>Added later</small><b>{formatMoney(m.topupsCents + m.adjustmentsCents)}</b></div>
+                {(m.bonusCents ?? 0) !== 0 && <div><small>Top-up bonus</small><b>{formatMoney(m.bonusCents ?? 0)}</b></div>}
                 <div><small>Spent</small><b>{formatMoney(m.spentCents - m.refundsCents)}</b></div>
                 <div><small>Balance now</small><b>{formatMoney(m.balanceCents)}</b></div>
               </div>
@@ -229,7 +230,7 @@ export function Reports({ config, catalog }: { config: BusinessConfig; catalog?:
     } else if (tab === "orders") {
       rowsOut = [["Date", "Time", "Order", "Where", "Customer", "Items", "Total (S$)", "Status"], ...rows.map((r) => [dayKey(r.o.openedAt), timeOf(r.o.openedAt), r.o.queueNumber ?? "", r.o.spot ?? r.o.channelName ?? r.o.fulfilment, r.member, r.items, money(r.total), r.o.voided ? "Voided" : isFullyPaid(r.o, config) ? "Paid" : "Open"])];
     } else if (tab === "credit") {
-      rowsOut = [["Member", "Phone", "Given (S$)", "Used (S$)", "Left (S$)"], ...pool.map((m) => [m.name ?? "", m.phone ?? "", money(m.openingCents + m.topupsCents), money(m.spentCents - m.refundsCents), money(m.balanceCents)])];
+      rowsOut = [["Member", "Phone", "Given (S$)", "Used (S$)", "Left (S$)"], ...pool.map((m) => [m.name ?? "", m.phone ?? "", money(m.openingCents + m.topupsCents + (m.bonusCents ?? 0)), money(m.spentCents - m.refundsCents), money(m.balanceCents)])];
     } else {
       const days = new Map<string, { n: number; items: number; cents: number }>();
       for (const r of rows) { const d = dayKey(r.o.openedAt); const x = days.get(d) ?? { n: 0, items: 0, cents: 0 }; x.n++; x.items += r.items; x.cents += r.total; days.set(d, x); }

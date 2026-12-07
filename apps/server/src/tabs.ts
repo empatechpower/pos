@@ -8,7 +8,8 @@ import type pg from "pg";
 import type { Db } from "./db/pool.js";
 import type { Permission } from "./auth.js";
 import { audit } from "./auth.js";
-import type { Member, MemberStore } from "./members.js";
+import { couponWorth, type Coupon, type Member, type MemberStore } from "./members.js";
+import { pointsForPaid, stampCardByItem, stampsForOrder } from "@pos/core";
 import { creditBlockedFor, creditSpendable, refund as refundCreditLedger, spend as spendCredit } from "./ledger.js";
 import { FailureLimiter } from "./rateLimit.js";
 import { VOUCHER_MESSAGES, judgeVoucher, redeemVouchers, type RedeemedVoucher } from "./vouchers.js";
@@ -259,6 +260,7 @@ export class TabService {
     let owes = 0;
     if (anyPayable && s.tab.status === "open") owes = quoteMine(this.state(s), viewerId).amountCents;
     const rate = this.d.config.rewards.pointsEnabled ? this.d.config.rewards.earnPointsPerDollar : 0;
+    const minForPoints = this.d.config.rewards.pointsMinSpendCents ?? 0;
     const myPaid = s.payments.filter((p) => p.status === "completed" && p.payer_id === viewerId).reduce((n, p) => n + p.amount_cents, 0);
     const earnedPoints = me && remaining <= 0 && s.tab.status === "closed"
       ? Number((await this.d.db.query("SELECT COALESCE(SUM(points - reversed),0)::int AS n FROM tab_reward_credits WHERE tab_id=$1 AND beneficiary_id=$2", [s.tab.id, me.id])).rows[0]?.n ?? 0)
@@ -292,7 +294,7 @@ export class TabService {
       billRequested: s.tab.bill_requested, waiterPaged: s.tab.waiter_paged, pagedKind: s.tab.paged_kind, pageAcknowledged: !!s.tab.page_acked_at,
       coupons: s.coupons.map((c) => ({ id: c.id, title: c.title, amountCents: c.amountCents, minSpendCents: c.minSpendCents, ...(c.voucher ? { voucher: true } : {}), owner: { id: c.participantId, name: name(c.participantId) }, mine: c.participantId === viewerId })),
       couponOptions: await this.couponOptions(s, me, member),
-      me: me ? { id: me.id, name: me.display_name, memberId: me.member_id, owesCents: owes, paidCents: myPaid, pendingPoints: remaining > 0 ? Math.floor((myPaid / 100) * rate) : 0, earnedPoints, pointsBalance: member && me.member_id === member.id ? member.pointsBalance : null } : null,
+      me: me ? { id: me.id, name: me.display_name, memberId: me.member_id, owesCents: owes, paidCents: myPaid, pendingPoints: remaining > 0 && myPaid >= minForPoints ? Math.floor((myPaid / 100) * rate) : 0, earnedPoints, pointsBalance: member && me.member_id === member.id ? member.pointsBalance : null } : null,
       closed: s.tab.status === "closed",
       pendingRewardsNote: remaining > 0 && rate > 0 ? "These points become available when the whole table bill is paid." : null,
       customAllocation: (await this.outletSettings(s.tab.outlet_id)).allocation,
@@ -572,12 +574,13 @@ export class TabService {
     const host = this.effectiveHost(s);
     const done = s.payments.filter((p) => p.status === "completed");
     const points = new Map<string, number>();
-    if (cfg.pointsEnabled) for (const p of done) { const to = p.host_keep ? host : p.payer_id; points.set(to, (points.get(to) ?? 0) + Math.floor((p.amount_cents / 100) * cfg.earnPointsPerDollar)); }
+    // The shop's minimum purchase for points is judged on each payment (what that person actually paid).
+    if (cfg.pointsEnabled) for (const p of done) { const to = p.host_keep ? host : p.payer_id; points.set(to, (points.get(to) ?? 0) + pointsForPaid(cfg, p.amount_cents)); }
     const note = `Tab rewards · ${s.tab.spot ?? "bar tab"}`;
     // Remember what each payment earned and who received it, so a refund after settlement can reverse exactly that (6.5).
     if (cfg.pointsEnabled) {
       for (const p of done) {
-        const earned = Math.floor((p.amount_cents / 100) * cfg.earnPointsPerDollar);
+        const earned = pointsForPaid(cfg, p.amount_cents);
         if (earned <= 0) continue;
         const to = p.host_keep ? host : p.payer_id;
         const who = s.people.find((x) => x.id === to);
@@ -598,7 +601,15 @@ export class TabService {
       for (const p of done) { const to = p.host_keep ? host : p.payer_id; byPayer.set(to, (byPayer.get(to) ?? 0) + p.amount_cents); }
       const qualifying = [...byPayer].filter(([, c]) => c > 0 && c >= card.minPaidCents).map(([id]) => id);
       const winners = qualifying.length ? qualifying : [...byPayer.values()].reduce((n, v) => n + v, 0) >= card.minPaidCents ? [host] : [];
-      for (const pid of winners) {
+      if (stampCardByItem(card)) {
+        // A card tied to items: one stamp for each of those items on the tab. They cannot be shared out between several payers,
+        // so a tab one person paid stamps that person's card, and a tab several people paid stamps the Host's.
+        const units = stampsForOrder({ ...card, minPaidCents: 0 }, 1, this.itemLines(s), await this.categories());
+        const pid = winners.length === 1 ? winners[0]! : winners.length ? host : undefined;
+        const who = s.people.find((x) => x.id === pid);
+        const dest = who?.member_id ?? who?.claimed_by;
+        if (dest && units > 0) await this.d.members.stampOnce(dest, `tab:${s.tab.id}:${pid}`, card, units);
+      } else for (const pid of winners) {
         const who = s.people.find((x) => x.id === pid);
         const dest = who?.member_id ?? who?.claimed_by;
         if (dest) await this.d.members.stampOnce(dest, `tab:${s.tab.id}:${pid}`, card);
@@ -734,16 +745,41 @@ export class TabService {
     if (spent) await this.d.members.post(p.member_id as string, "refund", Number(p.points_used), `tab-refund:${paymentId}`, { note: "Tab payment not completed" });
   }
 
+  /** The tab's items as sold (rounds not called off), each with what it costs after promotions: what a stamp card or a voucher for named items looks at. */
+  private itemLines(s: Snapshot): Array<{ productId: string; qty: number; cents: number }> {
+    return s.rounds.filter((r) => r.order && r.order.stage !== "cancelled" && !r.locked).flatMap((r) => {
+      const promo = new Map<string, number>();
+      for (const p of r.order!.promos ?? []) for (const x of p.lines) promo.set(x.lineId, (promo.get(x.lineId) ?? 0) + x.cents);
+      return r.order!.lines.filter((l) => l.qty > 0 && !l.promoGift).map((l) => ({ productId: l.productId, qty: l.qty, cents: l.unitCents * l.qty - (promo.get(l.lineId) ?? 0) }));
+    });
+  }
+
+  private async categories(): Promise<(productId: string) => string | undefined> {
+    const m = new Map(((await this.d.loadCatalog?.())?.products ?? []).map((p) => [p.id, p.category]));
+    return (id) => m.get(id);
+  }
+
+  /** What a wallet voucher is worth on this tab: one for named items comes off those items only. */
+  private async worthHere(s: Snapshot, c: Coupon): Promise<{ amountCents: number; limited: boolean }> {
+    if (!c.productIds.length && !c.categories.length) return { amountCents: c.amountCents, limited: false };
+    const cat = await this.categories();
+    return couponWorth(c, this.itemLines(s).map((l) => ({ ...l, category: cat(l.productId) })));
+  }
+
   /** The wallet coupons this viewer could apply, each with why not, in the words the spec asks for (items only, before service charge, tax and deposits). */
   private async couponOptions(s: Snapshot, me: PersonRow | undefined, member: Member | null): Promise<Array<Record<string, unknown>>> {
     if (!me || !member || me.member_id !== member.id || !this.d.members || s.tab.status !== "open") return [];
     const items = tabBill(s.lines, s.opts).itemsCents;
     const started = s.payments.some((p) => ["reserved", "completed", "unknown"].includes(p.status));
     const taken = s.coupons.some((c) => !c.voucher) && !this.d.config.pricing.stackable;
-    return (await this.d.members.coupons(member.id)).map((c) => {
+    const mine = await this.d.members.coupons(member.id);
+    const worth = new Map<string, { amountCents: number; limited: boolean }>();
+    for (const c of mine) worth.set(c.id, await this.worthHere(s, c));
+    return mine.map((c) => {
       const short = Math.max(0, c.minSpendCents - items);
-      const reason = started ? "Coupons can only be added before anyone has paid." : taken ? "A coupon is already applied to this tab." : short > 0 ? `Min. spend ${formatMoney(c.minSpendCents)} on items only, before service charge and any tax, deposits excluded. Add ${formatMoney(short)} more in items.` : null;
-      return { id: c.id, title: c.title, amountCents: c.amountCents, minSpendCents: c.minSpendCents, shortfallCents: short, eligible: !reason, reason };
+      const w = worth.get(c.id)!;
+      const reason = started ? "Coupons can only be added before anyone has paid." : taken ? "A coupon is already applied to this tab." : w.limited && w.amountCents <= 0 ? "This voucher is for particular items, and none of them is on this tab." : short > 0 ? `Min. spend ${formatMoney(c.minSpendCents)} on items only, before service charge and any tax, deposits excluded. Add ${formatMoney(short)} more in items.` : null;
+      return { id: c.id, title: c.title, amountCents: w.limited && w.amountCents > 0 ? w.amountCents : c.amountCents, minSpendCents: c.minSpendCents, shortfallCents: short, eligible: !reason, reason, ...(w.limited ? { itemsOnly: true } : {}) };
     });
   }
 
@@ -766,8 +802,11 @@ export class TabService {
       if (!c) fail(404, "coupon_not_available");
       const items = tabBill(s.lines, s.opts).itemsCents;
       if (items < c!.minSpendCents) fail(400, "coupon_not_eligible", { minSpendCents: c!.minSpendCents, shortfallCents: c!.minSpendCents - items, basis: "items subtotal before service charge, tax and deposits" });
+      // A voucher for named items comes off those items only: it is worth what they cost on this tab, and nothing when none is on it.
+      const worth = await this.worthHere(s, c!);
+      if (worth.limited && worth.amountCents <= 0) fail(400, "coupon_not_for_these_items", { message: "This voucher is for particular items, and none of them is on this tab." });
       if (!(await this.d.members.useCoupon(member.id, c!.id, `tab:${tabId}`))) fail(409, "coupon_not_available");
-      await client.query("INSERT INTO tab_coupons (tab_id, participant_id, member_id, member_coupon_id, title, amount_cents, min_spend_cents) VALUES ($1,$2,$3,$4,$5,$6,$7)", [tabId, person.id, member.id, c!.id, c!.title, c!.amountCents, c!.minSpendCents]);
+      await client.query("INSERT INTO tab_coupons (tab_id, participant_id, member_id, member_coupon_id, title, amount_cents, min_spend_cents) VALUES ($1,$2,$3,$4,$5,$6,$7)", [tabId, person.id, member.id, c!.id, c!.title, worth.amountCents, c!.minSpendCents]);
       await client.query("UPDATE tabs SET version = version + 1 WHERE id=$1", [tabId]);
       await client.query("COMMIT");
     } catch (e) {

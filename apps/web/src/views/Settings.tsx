@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { askConfirm } from "../proto/confirm";
 import { scaleSource, setPretendScale } from "../scale";
-import type { Catalog } from "@pos/core";
+import { formatMoney, type Catalog } from "@pos/core";
 import { deviceRole, setDeviceRole } from "../device";
 import { go } from "../nav";
 import { hasPerm, staffFetch, useStaff } from "../auth";
@@ -487,13 +487,13 @@ function SigninCard() {
   );
 }
 function CreditRulesCard() {
-  const [r, setR] = useState<{ validityDays: string; reinstateDays: string; min: string } | null>(null);
+  const [r, setR] = useState<{ validityDays: string; reinstateDays: string; min: string; bonusPct: string; bonusMin: string } | null>(null);
   const [msg, setMsg] = useState("");
-  useEffect(() => { void staffFetch("/api/settings/credit").then(async (x) => { if ("res" in x && x.res.ok) { const j = (await x.res.json()) as { validityDays: number; reinstateDays: number; minTopupCents: number }; setR({ validityDays: String(j.validityDays), reinstateDays: String(j.reinstateDays), min: (j.minTopupCents / 100).toFixed(2) }); } }); }, []);
+  useEffect(() => { void staffFetch("/api/settings/credit").then(async (x) => { if ("res" in x && x.res.ok) { const j = (await x.res.json()) as { validityDays: number; reinstateDays: number; minTopupCents: number; bonusPct?: number; bonusMinCents?: number }; setR({ validityDays: String(j.validityDays), reinstateDays: String(j.reinstateDays), min: (j.minTopupCents / 100).toFixed(2), bonusPct: String(j.bonusPct ?? 0), bonusMin: ((j.bonusMinCents ?? 0) / 100).toFixed(2) }); } }); }, []);
   if (!r) return null;
   const save = async () => {
-    const x = await staffFetch("/api/settings/credit", { method: "PUT", body: { validityDays: Math.round(Number(r.validityDays)), reinstateDays: Math.round(Number(r.reinstateDays)), minTopupCents: Math.round(Number(r.min) * 100) } });
-    setMsg("res" in x && x.res.ok ? "Saved." : "res" in x && x.res.status === 403 ? "Only the brand owner can change the credit rules." : "Check the numbers: days are whole numbers, and the top-up is an amount.");
+    const x = await staffFetch("/api/settings/credit", { method: "PUT", body: { validityDays: Math.round(Number(r.validityDays)), reinstateDays: Math.round(Number(r.reinstateDays)), minTopupCents: Math.round(Number(r.min) * 100), bonusPct: Math.round(Number(r.bonusPct)), bonusMinCents: Math.round(Number(r.bonusMin) * 100) } });
+    setMsg("res" in x && x.res.ok ? "Saved." : "res" in x && x.res.status === 403 ? "Only the brand owner can change the credit rules." : "Check the numbers: days and the bonus percentage are whole numbers (the bonus 0 to 100), and the top-ups are amounts.");
   };
   return (
     <section className="e2e-card" style={{ marginTop: 16 }}>
@@ -505,7 +505,91 @@ function CreditRulesCard() {
         <label className="field">Can be brought back for (days after expiry)<input aria-label="Credit reinstatement days" inputMode="numeric" value={r.reinstateDays} onChange={(e) => setR({ ...r, reinstateDays: e.target.value.replace(/\D/g, "") })} /></label>
         <label className="field">Smallest top-up (S$)<input aria-label="Smallest top-up" inputMode="decimal" value={r.min} onChange={(e) => setR({ ...r, min: e.target.value.replace(/[^\d.]/g, "") })} /></label>
       </div>
+      <p className="muted">Top-up bonus: extra credit given on top of what the member pays. {Number(r.bonusPct) > 0 ? `Now: a top-up of ${formatMoney(Math.round(Number(r.bonusMin) * 100))} or more gets ${r.bonusPct}% more (a S$100.00 top-up gives ${formatMoney(10000 + Math.floor(100 * Number(r.bonusPct)))} of credit).` : "Now: no bonus."} A top-up is a deposit, not a sale: it is never counted in the sales reports, and the bonus is listed apart from what was paid.</p>
+      <div className="row" style={{ flexWrap: "wrap", gap: 12 }}>
+        <label className="field">Bonus (% of the top-up; 0 = none)<input aria-label="Top-up bonus percent" inputMode="numeric" value={r.bonusPct} onChange={(e) => setR({ ...r, bonusPct: e.target.value.replace(/\D/g, "") })} /></label>
+        <label className="field">Smallest top-up that gets the bonus (S$)<input aria-label="Smallest top-up for the bonus" inputMode="decimal" value={r.bonusMin} onChange={(e) => setR({ ...r, bonusMin: e.target.value.replace(/[^\d.]/g, "") })} /></label>
+      </div>
       <div className="row"><button className="primary sm" onClick={() => void save()}>Save</button></div>
+    </section>
+  );
+}
+
+/**
+ * The shop's own loyalty rules (TengSern, 17 Nov 2026): points with a minimum purchase and an expiry, and a stamp card that can be tied
+ * to items and can expire. Shown only where the platform has switched rewards on for this merchant.
+ */
+function RewardsCard() {
+  type Form = { pointsEnabled: boolean; rate: string; min: string; days: string; welcomePoints: string; welcomeVoucher: string; cardOn: boolean; target: string; cardMin: string; title: string; reward: string; items: string[]; cats: string[]; cardDays: string; forItems: boolean };
+  const [f, setF] = useState<Form | null>(null);
+  const [menu, setMenu] = useState<{ products: Array<{ id: string; name: string; category: string }> }>({ products: [] });
+  const [msg, setMsg] = useState("");
+  useEffect(() => {
+    void staffFetch("/api/settings/rewards").then(async (x) => {
+      if (!("res" in x) || !x.res.ok) return;
+      const j = (await x.res.json()) as { allowed: boolean; rewards: { pointsEnabled: boolean; earnPointsPerDollar: number; pointsMinSpendCents?: number; pointsValidDays?: number; welcomePoints: number; welcomeVoucherCents: number; stampCard: { enabled: boolean; target: number; minPaidCents: number; rewardTitle: string; rewardCents: number; productIds?: string[]; categories?: string[]; validDays?: number; rewardForItems?: boolean } } };
+      if (!j.allowed) return;
+      const r = j.rewards, c = r.stampCard;
+      setF({ pointsEnabled: r.pointsEnabled, rate: String(r.earnPointsPerDollar), min: ((r.pointsMinSpendCents ?? 0) / 100).toFixed(2), days: String(r.pointsValidDays ?? 0), welcomePoints: String(r.welcomePoints), welcomeVoucher: (r.welcomeVoucherCents / 100).toFixed(2), cardOn: c.enabled, target: String(c.target), cardMin: (c.minPaidCents / 100).toFixed(2), title: c.rewardTitle, reward: (c.rewardCents / 100).toFixed(2), items: c.productIds ?? [], cats: c.categories ?? [], cardDays: String(c.validDays ?? 0), forItems: c.rewardForItems === true });
+    });
+    void fetch("/api/catalog").then((r) => r.json()).then((c: { products?: Array<{ id: string; name: string; category: string }> }) => setMenu({ products: c.products ?? [] })).catch(() => undefined);
+  }, []);
+  if (!f) return null;
+  const cents = (v: string) => Math.round(Number(v || 0) * 100);
+  const whole = (v: string) => Math.round(Number(v || 0));
+  const digits = (v: string) => v.replace(/\D/g, "");
+  const money = (v: string) => v.replace(/[^\d.]/g, "");
+  const categories = [...new Set(menu.products.map((p) => p.category))].sort();
+  const nameOf = (id: string) => menu.products.find((p) => p.id === id)?.name ?? id;
+  const byItem = f.items.length > 0 || f.cats.length > 0;
+  const save = async () => {
+    const x = await staffFetch("/api/settings/rewards", { method: "PUT", body: {
+      pointsEnabled: f.pointsEnabled, earnPointsPerDollar: Number(f.rate || 0), pointsMinSpendCents: cents(f.min), pointsValidDays: whole(f.days), welcomePoints: whole(f.welcomePoints), welcomeVoucherCents: cents(f.welcomeVoucher),
+      stampCard: { enabled: f.cardOn, target: whole(f.target), minPaidCents: cents(f.cardMin), rewardTitle: f.title, rewardCents: cents(f.reward), productIds: f.items, categories: f.cats, validDays: whole(f.cardDays), rewardForItems: f.forItems && byItem },
+    } });
+    if (!("res" in x)) return setMsg("Could not reach the server. Nothing was saved.");
+    if (x.res.ok) return setMsg("Saved. The new rules apply from the next order.");
+    const j = (await x.res.json().catch(() => null)) as { message?: string } | null;
+    setMsg(x.res.status === 403 ? "Only the brand owner can change the rewards rules." : `Not saved: ${j?.message ?? "check the numbers"}.`);
+  };
+  return (
+    <section className="e2e-card" style={{ marginTop: 16 }}>
+      <h3>Rewards: points and stamp card</h3>
+      {msg && <p className="flash" role="status">{msg}</p>}
+      <label className="row" style={{ gap: 8, alignItems: "center" }}><input type="checkbox" aria-label="Points on" checked={f.pointsEnabled} onChange={(e) => setF({ ...f, pointsEnabled: e.target.checked })} /> Members earn points</label>
+      <p className="muted">{f.pointsEnabled ? `Now: ${f.rate || 0} point(s) for every S$1.00 paid${cents(f.min) > 0 ? `, on orders of ${formatMoney(cents(f.min))} or more` : ""}. ${whole(f.days) > 0 ? `Points lapse ${whole(f.days)} days after the member last earned any; earning again keeps them all.` : "Points never expire."}` : "Points are off: nobody earns or spends them."}</p>
+      <div className="row" style={{ flexWrap: "wrap", gap: 12 }}>
+        <label className="field">Points for every S$1 paid<input aria-label="Points per dollar" inputMode="decimal" value={f.rate} onChange={(e) => setF({ ...f, rate: money(e.target.value) })} /></label>
+        <label className="field">Smallest purchase that earns points (S$; 0 = any)<input aria-label="Minimum purchase for points" inputMode="decimal" value={f.min} onChange={(e) => setF({ ...f, min: money(e.target.value) })} /></label>
+        <label className="field">Points last (days after the last earning; 0 = never expire)<input aria-label="Points valid days" inputMode="numeric" value={f.days} onChange={(e) => setF({ ...f, days: digits(e.target.value) })} /></label>
+      </div>
+      <div className="row" style={{ flexWrap: "wrap", gap: 12 }}>
+        <label className="field">Welcome points for a new member<input aria-label="Welcome points" inputMode="numeric" value={f.welcomePoints} onChange={(e) => setF({ ...f, welcomePoints: digits(e.target.value) })} /></label>
+        <label className="field">Welcome voucher for a new member (S$; 0 = none)<input aria-label="Welcome voucher" inputMode="decimal" value={f.welcomeVoucher} onChange={(e) => setF({ ...f, welcomeVoucher: money(e.target.value) })} /></label>
+      </div>
+      <label className="row" style={{ gap: 8, alignItems: "center", marginTop: 12 }}><input type="checkbox" aria-label="Stamp card on" checked={f.cardOn} onChange={(e) => setF({ ...f, cardOn: e.target.checked })} /> Stamp card</label>
+      {f.cardOn && <>
+        <p className="muted">{byItem ? `One stamp for each of these bought on a paid order: ${[...f.cats.map((c) => `everything in ${c}`), ...f.items.map(nameOf)].join(", ")}.` : "One stamp for each paid order."} {whole(f.target)} stamps fill the card and give a voucher of {formatMoney(cents(f.reward))}{f.forItems && byItem ? " good for those items only" : ""}. {whole(f.cardDays) > 0 ? `A card not stamped for ${whole(f.cardDays)} days starts again from nothing.` : "Stamps never expire."}</p>
+        <div className="row" style={{ flexWrap: "wrap", gap: 12 }}>
+          <label className="field">Stamps to fill the card<input aria-label="Stamps to fill the card" inputMode="numeric" value={f.target} onChange={(e) => setF({ ...f, target: digits(e.target.value) })} /></label>
+          <label className="field">Smallest order that earns stamps (S$; 0 = any)<input aria-label="Minimum order for stamps" inputMode="decimal" value={f.cardMin} onChange={(e) => setF({ ...f, cardMin: money(e.target.value) })} /></label>
+          <label className="field">Stamps last (days after the last stamp; 0 = never expire)<input aria-label="Stamp valid days" inputMode="numeric" value={f.cardDays} onChange={(e) => setF({ ...f, cardDays: digits(e.target.value) })} /></label>
+        </div>
+        <div className="row" style={{ flexWrap: "wrap", gap: 12 }}>
+          <label className="field">Reward's name<input aria-label="Stamp reward name" value={f.title} maxLength={60} onChange={(e) => setF({ ...f, title: e.target.value })} /></label>
+          <label className="field">Reward voucher (S$)<input aria-label="Stamp reward amount" inputMode="decimal" value={f.reward} onChange={(e) => setF({ ...f, reward: money(e.target.value) })} /></label>
+        </div>
+        <div className="row" style={{ flexWrap: "wrap", gap: 12, alignItems: "flex-end" }}>
+          <label className="field">Only these categories earn stamps<select aria-label="Add a stamp category" value="" onChange={(e) => e.target.value && !f.cats.includes(e.target.value) && setF({ ...f, cats: [...f.cats, e.target.value] })}><option value="">Add a category…</option>{categories.filter((c) => !f.cats.includes(c)).map((c) => <option key={c} value={c}>{c}</option>)}</select></label>
+          <label className="field">Only these items earn stamps<select aria-label="Add a stamp item" value="" onChange={(e) => e.target.value && !f.items.includes(e.target.value) && setF({ ...f, items: [...f.items, e.target.value] })}><option value="">Add an item…</option>{menu.products.filter((p) => !f.items.includes(p.id)).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
+        </div>
+        {byItem && <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
+          {f.cats.map((c) => <button key={`c-${c}`} className="chip" aria-label={`Remove category ${c}`} onClick={() => setF({ ...f, cats: f.cats.filter((x) => x !== c) })}>{c} (category) ✕</button>)}
+          {f.items.map((id) => <button key={id} className="chip" aria-label={`Remove item ${nameOf(id)}`} onClick={() => setF({ ...f, items: f.items.filter((x) => x !== id) })}>{nameOf(id)} ✕</button>)}
+        </div>}
+        {byItem && <label className="row" style={{ gap: 8, alignItems: "center" }}><input type="checkbox" aria-label="Reward for the card's items only" checked={f.forItems} onChange={(e) => setF({ ...f, forItems: e.target.checked })} /> The reward voucher is good for these items only</label>}
+      </>}
+      <div className="row" style={{ marginTop: 8 }}><button className="primary sm" onClick={() => void save()}>Save</button></div>
     </section>
   );
 }
@@ -708,6 +792,7 @@ export function Settings({ catalog }: { catalog?: Catalog | null } = {}) {
             {staff.role === "owner" && <PermissionsCard />}
             {staff.role === "owner" && <StaffCard />}
             {staff.role === "owner" && <CreditRulesCard />}
+            {staff.role === "owner" && <RewardsCard />}
             {staff.role === "owner" && <SigninCard />}
             <StationsEditor stations={till.stations ?? []} categories={categories} onSave={(s) => void save({ stations: s })} />
             <KdsTimersEditor timers={till.kds ?? DEFAULT_KDS} stations={till.stations ?? []} onSave={(kds) => void save({ kds })} onStations={(s) => void save({ stations: s })} />
