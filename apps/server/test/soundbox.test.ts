@@ -167,6 +167,19 @@ describe("pairing a Soundbox with a till, like any payment terminal", () => {
     expect((await call(`/api/terminal/pairing-session/${late.id}?secret=${late.secret}`)).json).toEqual({ state: "EXPIRED" });
   });
 
+  it("a manager resets the Soundbox's settings PIN from the till; a cashier cannot, and neither can a till it is not paired with", async () => {
+    expect((await state()).pinResetAt).toBeUndefined();
+    expect((await call(`/api/terminals/${box.id}/reset-pin`, { body: {}, device: pos.token, staff: cashier })).status).toBe(403);
+    expect((await call(`/api/terminals/${pos.id}/reset-pin`, { body: {}, device: pos.token, staff: mgr })).status).toBe(404);
+    const before = Date.now();
+    expect((await call(`/api/terminals/${box.id}/reset-pin`, { body: {}, device: pos.token, staff: mgr })).json).toEqual({ ok: true });
+    // The device is told when, so it forgets its PIN once and asks for a new one.
+    const first = (await state()).pinResetAt as number;
+    expect(Math.abs(first - before)).toBeLessThan(60_000);
+    expect((await state()).pinResetAt).toBe(first);
+    expect((await db.query("SELECT detail FROM audit_log WHERE action='terminal.pin_reset' LIMIT 1")).rows[0]?.detail).toMatchObject({ terminal: box.id });
+  });
+
   it("a brand-new phone needs no set-up of its own: pairing makes it a device of the outlet and hands it its token once", async () => {
     const s = (await call("/api/terminal/pairing-session", { body: {} })).json; // no device token: not one of the shop's yet
     const r = (await call("/api/terminals/pair", { body: { code: s.code }, device: pos.token, staff: cashier })).json;

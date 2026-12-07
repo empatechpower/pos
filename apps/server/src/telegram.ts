@@ -5,6 +5,7 @@ import { audit, can, createStaff, permissionsOf, startSessionFor, type Permissio
 import { punch } from "./timeclock.js";
 import type { PgCatalogStore } from "./catalog.js";
 import type { Db } from "./db/pool.js";
+import type { DeliverySlips } from "./deliverySlips.js";
 import { createLinkedDevice, DeviceLimitReached } from "./devices.js";
 import { sameSecret, type Integrations } from "./integrations.js";
 import { FailureLimiter } from "./rateLimit.js";
@@ -44,6 +45,8 @@ export interface TelegramDeps {
     /** The hour (0-23) in the shop's time zone, for the end-of-day summary. */
     hour?: () => number;
   };
+  /** Delivery orders from a photo (Q&A H-2): a photo captioned "delivery" is read and waits at the tills. */
+  slips?: DeliverySlips;
   /** The owner's operator settings for /settings (Q&A E-1: payment/service options day one, as a guided operation). */
   settings?: {
     brand: () => Array<{ key: string; label: string; on: boolean }>;
@@ -352,6 +355,7 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
         `/items kaya : find an item and see its prices\n` +
         `/rename Latte > Flat White : rename an item, or a whole category\n` +
         `Send a photo with the item's name as the caption : sets that item's picture\n` +
+        `Send a photo of a delivery slip with the caption delivery : reads the order and sends it to the till to check\n` +
         `/sales today (or yesterday, week, month, or a date) : sales totals and top items\n` +
         `/tabs : open tables, with buttons to release, record cash or close\n` +
         `/move Table 5 to Table 8 : move a tab to another table\n` +
@@ -527,6 +531,27 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
     const fileId = m.photo?.length ? [...m.photo].filter((x) => !x.file_size || x.file_size <= MAX_PHOTO_BYTES).sort((a, b) => (b.file_size ?? 0) - (a.file_size ?? 0))[0]?.file_id : m.document?.mime_type?.startsWith("image/") && (m.document.file_size ?? 0) <= MAX_PHOTO_BYTES ? m.document.file_id : undefined;
     if (!m.text && (m.photo?.length || m.document)) {
       const who = await linkedStaff(m.from.id, m.from);
+      // A delivery slip: the caption says so. Anyone who may take payment at a till may send one.
+      if (/^\/?delivery\b/i.test((m.caption ?? "").trim())) {
+        if (!who || !can(who.role, "wallet.spend", d.merchantId)) return send(chatId, "I don't know you, or you can't enter orders.");
+        if (!d.slips?.ready) return send(chatId, "Reading delivery slips is not switched on for this shop yet.");
+        if (!fileId) return send(chatId, "That photo is too big. Send it as a normal photo (not as a file).");
+        const bytes = await download(fileId);
+        if (!bytes) return send(chatId, "I couldn't get that photo from Telegram. Send it again.");
+        const mime = bytes[0] === 0x89 ? "image/png" : bytes.subarray(8, 12).toString("latin1") === "WEBP" ? "image/webp" : "image/jpeg";
+        const r = await d.slips.read(bytes, mime, { source: "telegram", outletId: null, byId: who.staffId, byName: who.name });
+        if (!r.ok) return send(chatId, r.error === "unreadable" ? "I couldn't read a delivery order from that photo. Take it again, closer and straight on, with the whole order in view." : "I couldn't use that photo.");
+        const s = r.slip;
+        const lines = s.lines.map((l) => `${l.qty} × ${l.name}${l.productId ? "" : "  ⚠️ not matched to an item"}${l.options.length ? `\n      ${l.options.join(", ")}` : ""}`).join("\n");
+        const missing = s.lines.filter((l) => !l.productId).length;
+        return send(chatId,
+          `${r.again ? "This order is already waiting at the till." : "✅ Read. It is waiting at the till under Delivery Slips."}\n` +
+          `${[s.platform, s.reference].filter(Boolean).join(" ") || "Delivery order"}\n${lines}` +
+          (s.totalCents !== null ? `\nTotal on the slip: ${formatMoney(s.totalCents)}` : "") +
+          (s.usedBefore ? "\n⚠️ An order with this number was already entered. The till will ask before entering it again." : "") +
+          (missing ? `\n${missing} ${missing === 1 ? "item needs" : "items need"} picking by hand at the till.` : "") +
+          "\nNothing is rung up until the cashier checks it there.");
+      }
       if (!who || !can(who.role, "catalog.manage", d.merchantId)) return send(chatId, "I don't know you, or you can't change the menu.");
       if (!fileId) return send(chatId, "That photo is too big. Send one under 300 KB (a smaller or compressed picture), as a normal photo.");
       const name = (m.caption ?? "").replace(/^\/photo(?:@\S+)?\s*/i, "").trim();

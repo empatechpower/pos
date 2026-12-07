@@ -37,6 +37,7 @@ import { registerTerminals, Terminals, type TerminalDeps } from "./terminals.js"
 import { loadTill } from "./tillSettings.js";
 import { refundYeahpay, sendMail, type Integrations } from "./integrations.js";
 import { registerProviderKeys } from "./providerKeys.js";
+import { DeliverySlips, claudeSlipReader, registerDeliverySlips, type SlipReader } from "./deliverySlips.js";
 import { registerTelegram } from "./telegram.js";
 import { MemberStore } from "./members.js";
 import { FailureLimiter } from "./rateLimit.js";
@@ -88,6 +89,8 @@ interface Deps {
   platform?: { adminCodes: string[]; running: (id: string) => boolean; several: () => boolean; setRewards?: (id: string, on: boolean) => Promise<void> };
   /** The platform's switch for this merchant's rewards. Off: the shop's own rewards settings are neither read nor changeable. */
   rewardsAllowed?: boolean;
+  /** What reads a photo of a delivery slip. Not given = Claude, when the server has a key for it; null = off. Tests give their own. */
+  slipReader?: SlipReader | null;
 }
 
 const bearer = (req: FastifyRequest) => req.headers.authorization?.replace(/^Bearer\s+/i, "");
@@ -96,7 +99,7 @@ const deviceToken = (req: FastifyRequest) => {
   return Array.isArray(h) ? h[0] : h;
 };
 
-export async function buildApp({ config, store, db, catalog, catalogAdmin, print, logger = true, trustProxy = false, integrations, now, alertMailbox, alertWatchMs, mailboxCheckMs, imapFactory, env = process.env, platform, rewardsAllowed: rewardsAtStart = true }: Deps) {
+export async function buildApp({ config, store, db, catalog, catalogAdmin, print, logger = true, trustProxy = false, integrations, now, alertMailbox, alertWatchMs, mailboxCheckMs, imapFactory, env = process.env, platform, rewardsAllowed: rewardsAtStart = true, slipReader }: Deps) {
   const app = Fastify({ logger, trustProxy });
   // Logo uploads arrive as raw image bytes.
   app.addContentTypeParser(["image/png", "image/jpeg", "image/webp"], { parseAs: "buffer", bodyLimit: 300 * 1024 + 1 }, (_req, body, done) => done(null, body));
@@ -1418,7 +1421,10 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     timer.unref();
     app.addHook("onClose", async () => clearInterval(timer));
   }
-  if (catalogAdmin) registerTelegram(app, { db, merchantId, merchantName: config.name, outletId: config.outletName, needsDevice, integ: integrations ?? { publicUrl: "" }, cat: catalogAdmin as PgCatalogStore, needs, reports: { sales: salesReport, orders: ordersReport, today: () => dayOf(Date.now()), hour: () => hourOf(Date.now()) }, tabs: {
+  // Delivery orders from a photo (Q&A H-2). With no reading service set up (ANTHROPIC_API_KEY) the till and the bot say it is off.
+  const deliverySlips = db ? new DeliverySlips({ db, merchantId, reader: slipReader === undefined ? claudeSlipReader(env) : slipReader, products: async () => (await catalog.load()).products }) : null;
+  if (deliverySlips) registerDeliverySlips(app, { slips: deliverySlips, needs });
+  if (catalogAdmin) registerTelegram(app, { ...(deliverySlips ? { slips: deliverySlips } : {}), db, merchantId, merchantName: config.name, outletId: config.outletName, needsDevice, integ: integrations ?? { publicUrl: "" }, cat: catalogAdmin as PgCatalogStore, needs, reports: { sales: salesReport, orders: ordersReport, today: () => dayOf(Date.now()), hour: () => hourOf(Date.now()) }, tabs: {
       open: () => tabs.openSummary(),
       view: async (id) => { try { return (await tabs.view(id, "")) as never; } catch { return null; } },
       release: async (id, staffId) => { await tabs.release_(id); await audit(db, merchantId, staffId, "tab.release", { tab: id, via: "telegram" }); },

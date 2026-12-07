@@ -22,12 +22,14 @@ interface Payment {
   source: "POS" | "SELF"; orderLabel: string | null; payload?: string; payerName?: string | null; paidAt?: number; tookOver?: boolean;
 }
 interface Config { ttlSeconds: number; standaloneMaxCents: number; standaloneWhenPaired: boolean; language: "en" | "zh"; announceTwice: boolean; volume: number; newQrChime: boolean; holdSeconds: number }
-interface ServerState { now: number; device: { id: string; name: string; merchantName: string; outletName: string }; pairing: { posName: string } | null; paynowReady: boolean; displayName: string | null; config: Config; payment: Payment | null }
+interface ServerState { now: number; device: { id: string; name: string; merchantName: string; outletName: string }; pairing: { posName: string } | null; paynowReady: boolean; displayName: string | null; config: Config; payment: Payment | null; pinResetAt?: number }
 type Link = "ok" | "retrying" | "offline";
 
 const EVERY_MS = 1200;
 const LS_ANNOUNCED = "soundbox.announced";
 const LS_PIN = "soundbox.pin";
+/** The manager's PIN reset this device last acted on (a time from the server). */
+const LS_PIN_RESET = "soundbox.pinResetSeen";
 const announced = (): string[] => { try { return JSON.parse(localStorage.getItem(LS_ANNOUNCED) ?? "[]") as string[]; } catch { return []; } };
 const markAnnounced = (id: string) => { try { localStorage.setItem(LS_ANNOUNCED, JSON.stringify([...announced(), id].slice(-50))); } catch { /* said once this session anyway */ } };
 const post = (path: string, body: object = {}) => fetch(path, { method: "POST", headers: { "content-type": "application/json", ...deviceHeader() }, body: JSON.stringify(body) });
@@ -78,6 +80,12 @@ export function Soundbox() {
     skew.current = j.now - Date.now();
     fails.current = 0;
     lastState.current = Date.now();
+    // A manager reset the settings PIN from the back office: forget it, so the next visit to Settings asks for a new one.
+    if (j.pinResetAt) {
+      try {
+        if (j.pinResetAt > Number(localStorage.getItem(LS_PIN_RESET) ?? 0)) { localStorage.removeItem(LS_PIN); localStorage.setItem(LS_PIN_RESET, String(j.pinResetAt)); setPanel((p) => (p === "pin" || p === "settings" ? "" : p)); }
+      } catch { /* storage is off: there is no saved PIN to forget */ }
+    }
     setLink("ok"); setBlocked(""); setS(j);
   };
   const load = async () => {

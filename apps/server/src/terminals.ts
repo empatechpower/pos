@@ -189,6 +189,18 @@ export class Terminals {
     return true;
   }
 
+  /**
+   * A manager resets the terminal's settings PIN (handbook section 10: "HQ can reset"). The PIN lives on the device only, so the server
+   * cannot read or set it: it records the reset, and the device forgets its PIN when it next hears from the server and asks for a new one.
+   */
+  async resetPin(terminalId: string, by: { id: string | null; name: string }): Promise<boolean> {
+    const r = await this.d.db.query("UPDATE devices SET terminal_pin_reset_at=now() WHERE merchant_id=$1 AND id=$2 RETURNING id", [this.d.merchantId, terminalId]);
+    if (!r.rowCount) return false;
+    await audit(this.d.db, this.d.merchantId, by.id, "terminal.pin_reset", { terminal: terminalId, by: by.name });
+    this.changed(terminalId);
+    return true;
+  }
+
   // ---- what the terminal shows -----------------------------------------------------------------
 
   /**
@@ -197,7 +209,8 @@ export class Terminals {
    */
   async state(device: { id: string; outletId: string; name: string }) {
     const { db, merchantId } = this.d;
-    await db.query("UPDATE devices SET terminal_poll_at=now(), terminal_kind=COALESCE(terminal_kind,'soundbox') WHERE id=$1", [device.id]);
+    const seen = await db.query("UPDATE devices SET terminal_poll_at=now(), terminal_kind=COALESCE(terminal_kind,'soundbox') WHERE id=$1 RETURNING extract(epoch from terminal_pin_reset_at)*1000 AS pin_reset", [device.id]);
+    const pinResetAt = seen.rows[0]?.pin_reset == null ? null : Math.round(Number(seen.rows[0].pin_reset));
     const now = this.d.now();
     const pairing = await this.pairingOf(device.id);
     const cfg = await this.d.paynowFor(device.outletId);
@@ -233,6 +246,8 @@ export class Terminals {
       paynowReady: !!cfg, displayName: cfg?.displayName ?? null,
       config: await this.config(),
       payment,
+      // Set once a manager has reset the settings PIN: the device forgets its PIN when this is newer than the reset it last acted on.
+      ...(pinResetAt ? { pinResetAt } : {}),
     };
   }
 
@@ -402,6 +417,13 @@ export function registerTerminals(app: FastifyInstance, t: Terminals, d: Termina
     const mine = (await t.terminalsOf(req.device!.id)).some((x) => x.id === req.params.id);
     if (!mine) return reply.code(404).send({ error: "not_paired_with_this_till" });
     await t.unpair(req.params.id, { id: req.staff!.id, name: req.staff!.name });
+    return { ok: true };
+  });
+  // The settings PIN is the manager's to reset, not any cashier's: it is what keeps the device's settings from the counter staff.
+  app.post<{ Params: { id: string } }>("/api/terminals/:id/reset-pin", { preHandler: needs("staff.manage") }, async (req, reply) => {
+    const mine = (await t.terminalsOf(req.device!.id)).some((x) => x.id === req.params.id);
+    if (!mine) return reply.code(404).send({ error: "not_paired_with_this_till" });
+    await t.resetPin(req.params.id, { id: req.staff!.id, name: req.staff!.name });
     return { ok: true };
   });
 

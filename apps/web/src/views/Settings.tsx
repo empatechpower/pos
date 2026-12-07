@@ -130,6 +130,10 @@ function Terminals({ onMsg }: { onMsg: (m: string) => void }) {
     if (r.res.ok) { setCode(""); onMsg(`Soundbox "${j.name}" is paired with this till. PayNow payments taken here now show on it as well.`); void load(); return; }
     onMsg(j.error === "other_outlet" ? "That Soundbox belongs to another outlet." : j.error === "licence_full" ? "This shop's licence has no room for another device. Disconnect one under Devices first." : j.error === "cannot_pair_itself" ? "A till cannot be its own Soundbox." : r.res.status === 429 ? "Too many tries. Wait a few minutes." : "That code is not right, was used already, or has run out. Get a new one on the Soundbox.");
   };
+  const resetPin = async (id: string, name: string) => {
+    const r = await staffFetch(`/api/terminals/${id}/reset-pin`, { body: {} });
+    onMsg("res" in r && r.res.ok ? `The settings PIN on "${name}" is reset. It asks for a new one the next time Settings is opened there${list.find((t) => t.id === id)?.online ? "" : " (once it is connected again)"}.` : "res" in r && r.res.status === 403 ? "Only a manager can reset a Soundbox's settings PIN." : "Could not reset the PIN.");
+  };
   const unpair = async (id: string, name: string) => { const r = await staffFetch(`/api/terminals/${id}/unpair`, { body: {} }); onMsg("res" in r && r.res.ok ? `"${name}" is no longer paired with this till.` : "Could not unpair it."); void load(); };
   return (
     <>
@@ -138,6 +142,7 @@ function Terminals({ onMsg }: { onMsg: (m: string) => void }) {
       {list.map((t) => (
         <div className="settingsgroup" key={t.id}>
           <span><b>{t.name}</b> · {t.online ? "connected" : "not connected (PayNow QRs show on this till only)"}</span>
+          <button title="The device forgets its settings PIN and asks for a new one. For when the PIN is forgotten." onClick={() => void resetPin(t.id, t.name)}>Reset settings PIN</button>
           <button onClick={() => void unpair(t.id, t.name)}>Unpair</button>
         </div>
       ))}

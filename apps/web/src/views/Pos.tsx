@@ -24,6 +24,7 @@ import { TicketPanel } from "../till/TicketPanel";
 import { ReportsDialog } from "../till/ReportsDialog";
 import { TillMenu } from "../till/TillMenu";
 import { ActionStrip, type Action } from "../till/ActionStrip";
+import { DeliverySlipDialog, slipTitle, type Slip, type SlipPick } from "../till/DeliverySlipDialog";
 import { PayPanel, type Tender, type TenderOption } from "../till/PayPanel";
 import { ManageItem } from "../till/ManageItem";
 import { CancelOrderDialog, CustomerDialog, GiftCardDialog, DiningDialog, DoneDialog, ExtraItemDialog, FeeDialog, GuestsDialog, HeldDialog, QuantityDialog, TaxDialog, loadMember, BarcodeDialog, CouponDialog, HandoverDialog, InvoiceDialog, couponCents, type HandoverOrder, type MemberSummary, type TillCoupon , type TillVoucher } from "../till/Dialogs";
@@ -103,7 +104,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   const [managing, setManaging] = useState<MenuEntry | null>(null);
   const [pax, setPax] = useState(1);
   const [payView, setPayView] = useState(false);
-  const [dialog, setDialog] = useState<null | "dining" | "guests" | "qty" | "held" | "customer" | "tabs" | "shift" | "table" | "line" | "seat" | "fee" | "extra" | "reports" | "tax" | "coupon" | "barcode" | "invoice" | "handover" | "giftcards">(null);
+  const [dialog, setDialog] = useState<null | "dining" | "guests" | "qty" | "held" | "customer" | "tabs" | "shift" | "table" | "line" | "seat" | "fee" | "extra" | "reports" | "tax" | "coupon" | "barcode" | "invoice" | "handover" | "giftcards" | "slips">(null);
   const [lineKey, setLineKey] = useState<string | null>(null);
   const [pendingQty, setPendingQty] = useState(1);
   const [sheetOpen, setSheetOpen] = useState(false);
@@ -369,6 +370,43 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     notify(`${l.item.name} is not sold in another dining option.`);
   };
   /** Enter Barcode: the item with this barcode or SKU goes onto the order (its options are asked for when it has any). */
+  /** The channel a delivery slip is rung up on: the one named like its platform (Grab for GrabFood), else the shop's first delivery channel, else the one in use. */
+  const slipChannel = (platform: string | null) => {
+    const flat = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+    const p = flat(platform ?? "");
+    return (p ? channels.find((c) => flat(c.name) && (p.includes(flat(c.name)) || flat(c.name).includes(p))) : undefined) ?? channels.find((c) => c.kind === "delivery") ?? channel;
+  };
+  /**
+   * A delivery slip read from a photo goes on the ticket as a new order for the cashier to check (Q&A H-2). Plain items go on with their
+   * quantity; the slip's options and notes ride along as the line's kitchen note. An item that needs choices, is weighed, is sold out or
+   * is not sold on that channel is not guessed at: it is named back for the cashier to add by hand.
+   */
+  const loadSlip = (slip: Slip, picks: SlipPick[]): string[] => {
+    const ch = slipChannel(slip.platform);
+    const sold = menuFor(catalog, { outletId: config.outletName, channelId: ch.id });
+    const byHand: string[] = [];
+    const lines: BagLine[] = [];
+    for (const { line, productId } of picks) {
+      const said = `${line.qty} × ${line.name}${line.options.length ? ` (${line.options.join(", ")})` : ""}`;
+      if (!productId) { byHand.push(`${said}: no item was chosen for it`); continue; }
+      const item = sold.find((m) => m.id === productId);
+      if (!item) { byHand.push(`${said}: not sold in ${ch.name}`); continue; }
+      if (item.soldOut) { byHand.push(`${said}: ${item.name} is marked sold out`); continue; }
+      if (item.byWeight || hasBuilder(item.builder)) { byHand.push(`${said}: ${item.name} is ${item.byWeight ? "sold by weight" : "built to order"}`); continue; }
+      const r = resolveOptions(item.options, []);
+      if (!r.ok) { byHand.push(`${said}: ${item.name} needs its options chosen`); continue; }
+      const note = [...line.options, ...(line.note ? [line.note] : [])].join("; ").slice(0, 140);
+      const key = `${item.id}#${r.key}${note ? `#slip${lines.length}` : ""}`;
+      const same = lines.find((l) => l.key === key);
+      if (same) same.qty += line.qty;
+      else lines.push({ key, item, qty: line.qty, selection: [], options: r.options, ...unitOf(item, r.extraCents), ...(note ? { note } : {}) });
+    }
+    resetOrder();
+    setChosenChannel(ch.id);
+    setBag(lines);
+    setOrderNote(`${slipTitle(slip)}${slip.totalCents !== null ? ` · slip total ${formatMoney(slip.totalCents)}` : ""}`.slice(0, 200));
+    return byHand;
+  };
   const addByBarcode = (code: string): string => {
     const found = findByBarcode(menu, code);
     if (!found) return findByBarcode(catalog.products, code) ? `That item is not sold in ${channel.name}.` : `No item has the code ${code}.`;
@@ -1114,6 +1152,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     { id: "held", label: "Held Orders", icon: "☰", onClick: () => setDialog("held"), badge: held.length || undefined },
     { id: "member", label: "Loyalty", icon: "★", onClick: () => setDialog("customer") },
     { id: "barcode", label: "Enter Barcode", icon: "▥", onClick: () => setDialog("barcode"), disabled: !!linked?.split },
+    { id: "slips", label: "Delivery Slips", icon: "📷", onClick: () => setDialog("slips"), disabled: !staff || !online || training, title: !staff ? "Sign in first" : !online ? "Reading a slip needs a connection" : undefined },
     { id: "coupon", label: "Scan Coupon", icon: "⌗", onClick: () => setDialog("coupon"), disabled: !staff || !bag.length || !!linked?.split || !!linked?.coupon, title: linked?.coupon ? "This order already has a coupon" : !online ? "No connection: a voucher this till knows can still be used; a promo code needs the connection" : undefined },
     { id: "invoice", label: "Print Invoice", icon: "⎙", onClick: () => setDialog("invoice"), disabled: !bag.length },
     { id: "handover", label: "Hand Over", icon: "⇪", onClick: () => setDialog("handover"), disabled: !staff, title: !staff ? "Sign in first" : undefined },
@@ -1267,6 +1306,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       {managing && <ManageItem readOnly={!hasPerm(staff, "catalog.manage")} item={managing} catalog={catalog} outletId={config.outletName} channels={channels.map((c) => ({ id: c.id, name: c.name }))} onClose={() => setManaging(null)} />}
       {dialog === "coupon" && <CouponDialog vouchers={vouchers} onVoucher={(v) => setVouchers((cur) => (cur.some((x) => x.code === v.code) ? cur : [...cur, v]))} current={coupon} subtotalCents={priced.subtotal - priced.promoDiscount} memberId={isMember ? memberInfo!.member.id : null} onSet={setCoupon} onClose={() => setDialog(null)} />}
       {dialog === "barcode" && <BarcodeDialog find={addByBarcode} onClose={() => setDialog(null)} />}
+      {dialog === "slips" && <DeliverySlipDialog menu={menuFor(catalog, { outletId: config.outletName, channelId: slipChannel(null).id })} busyOrder={bag.length || orderId ? "Finish or hold the order on the ticket first: a slip starts a new order." : ""} onLoad={loadSlip} onClose={() => setDialog(null)} />}
       {dialog === "invoice" && <InvoiceDialog title={`Invoice · ${linked?.queueNumber ? `Order ${linked.queueNumber}` : spot && channel.kind === "dine_in" ? spot : "New order"}`} lines={invoiceLines()} onClose={() => setDialog(null)} />}
       {dialog === "giftcards" && <GiftCardDialog canSwitch={hasPerm(staff, "wallet.refund")} onClose={() => setDialog(null)} />}
       {dialog === "handover" && <HandoverDialog find={findForHandover} onHandOver={handOver} onClose={() => setDialog(null)} />}
