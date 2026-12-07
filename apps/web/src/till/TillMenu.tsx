@@ -2,7 +2,7 @@ import { apiUrl } from "../base";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { askConfirm } from "../proto/confirm";
 import { createPortal } from "react-dom";
-import type { MenuEntry } from "@pos/core";
+import { bySubcategory, type MenuEntry } from "@pos/core";
 import { ProtoDialog } from "../proto/ProtoDialog";
 import { FN_TILES, type FnId } from "./layout";
 import { PAGE, blankPage, cellsOfLayout, layoutFromAuto, pageCount, pageName, pageOf, standardCells, type Cell, type LayoutCell, type MenuLayout } from "./layout";
@@ -67,7 +67,7 @@ export function TillMenu({ menu, qtyOf, onAdd, onDiscount, onFn, editing }: { me
 
   const cells = useMemo<Cell[]>(() => {
     if (query.trim()) return menu.filter((m) => m.name.toLowerCase().includes(query.trim().toLowerCase())).map((item): Cell => ({ kind: "item", item }));
-    if (category) return menu.filter((m) => m.category === category).map((item): Cell => ({ kind: "item", item }));
+    if (category) return bySubcategory(menu.filter((m) => m.category === category)).map(({ item }): Cell => ({ kind: "item", item })); // a category's subcategories stay together
     return standardCells(menu);
   }, [menu, category, query]);
   const useLayout = !!shown && !category && !query.trim();
@@ -187,7 +187,7 @@ export function TillMenu({ menu, qtyOf, onAdd, onDiscount, onFn, editing }: { me
           return (
             <button key={i} data-i={i} className={`tile${q ? " inorder" : ""}${m.soldOut ? " soldout" : ""}`} style={outline} onClick={onTile(() => onAdd(m))}>
               <strong>{m.name}</strong>{badge}
-              <span><small>{m.options?.length ? "Options available" : m.category}</small></span>
+              <span><small>{m.options?.length ? "Options available" : m.subcategory ?? m.category}</small></span>
               {m.soldOut && <span className="soldribbon">Sold out</span>}{x}
             </button>
           );

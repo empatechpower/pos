@@ -193,3 +193,52 @@ describe("a voucher good for named items only", () => {
     expect((await me(v.token)).coupons.some((c: any) => c.id === vid)).toBe(true); // still theirs
   });
 });
+
+describe("staff give a member a voucher by hand", () => {
+  const staff = (url: string, o: { method?: string; body?: unknown; as?: string } = {}) => call(url, { ...o, bearer: o.as ?? owner, device: till.token });
+  it("an owner gives one for a named item; the member sees it and it works on that item only; a cashier cannot give", async () => {
+    const u = await signIn("wes@example.com");
+    const cashier = (await call("/api/auth/login", { body: { code: "CAT", pin: "3333" }, device: till.token })).json.token;
+    const body = { title: "Sorry about the wait", amountCents: 300, validDays: 30, productIds: ["kaya-toast"], note: "Long wait on Friday", idempotencyKey: "gv-1" };
+    expect((await staff(`/api/members/${u.member.id}/vouchers`, { body, as: cashier })).status).toBe(403);
+    expect((await staff(`/api/members/${u.member.id}/vouchers`, { body: { ...body, note: "" } })).status).toBe(400);
+    expect((await staff(`/api/members/${u.member.id}/vouchers`, { body: { ...body, productIds: ["nope"] } })).json.error).toBe("unknown_item");
+    const made = await staff(`/api/members/${u.member.id}/vouchers`, { body });
+    expect(made.status).toBe(200);
+    expect((await staff(`/api/members/${u.member.id}/vouchers`, { body })).json.replayed).toBe(true); // the same press twice is one voucher
+    const mine = (await me(u.token)).coupons.filter((c: any) => c.title === "Sorry about the wait");
+    expect(mine).toHaveLength(1);
+    expect(mine[0]).toMatchObject({ amountCents: 300, productIds: ["kaya-toast"] });
+    expect(Math.round((new Date(mine[0].expiresAt).getTime() - Date.now()) / 86_400_000)).toBe(30);
+    expect((await db.query("SELECT 1 FROM audit_log WHERE merchant_id='bp' AND action='member.voucher'")).rowCount).toBe(1);
+    const o = await place([{ productId: "kaya-toast", qty: 1 }, { productId: "kopi", qty: 2 }], u.token, { couponId: mine[0].id });
+    expect(o.status).toBe(200);
+    expect(o.json.couponDiscountCents).toBe(200); // the toast's S$2.00, not S$3.00
+  });
+  it("an unused voucher can be taken back; a used one cannot", async () => {
+    const u = await signIn("xan@example.com");
+    const made = await staff(`/api/members/${u.member.id}/vouchers`, { body: { amountCents: 100, note: "Prize", idempotencyKey: "gv-2" } });
+    const v = made.json.vouchers[0];
+    expect(v.title).toBe("Voucher S$1.00 off");
+    expect((await staff(`/api/members/${u.member.id}/vouchers/${v.id}`, { method: "DELETE" })).status).toBe(200);
+    expect((await me(u.token)).coupons).toHaveLength(0);
+    const again = (await staff(`/api/members/${u.member.id}/vouchers`, { body: { amountCents: 100, note: "Prize", idempotencyKey: "gv-3" } })).json.vouchers[0];
+    expect((await place([{ productId: "kaya-toast", qty: 1 }], u.token, { couponId: again.id })).status).toBe(200);
+    expect((await staff(`/api/members/${u.member.id}/vouchers/${again.id}`, { method: "DELETE" })).status).toBe(404);
+  });
+});
+
+describe("the platform's switch for a shop's rewards, while the server runs", () => {
+  it("off: nothing earns and the rules cannot be changed; on again: the owner's saved rules are back", async () => {
+    const sw = (app as unknown as { setRewardsAllowed: (on: boolean) => Promise<void> }).setRewardsAllowed;
+    await setRules({ pointsMinSpendCents: 700 });
+    await sw(false);
+    expect(config.rewards.pointsEnabled).toBe(false);
+    expect(config.rewards.stampCard.enabled).toBe(false);
+    expect((await setRules({ pointsMinSpendCents: 0 })).status).toBe(409);
+    expect((await call("/api/settings/rewards", { bearer: owner, device: till.token })).json.allowed).toBe(false);
+    await sw(true);
+    expect(config.rewards).toMatchObject({ pointsEnabled: true, pointsMinSpendCents: 700 });
+    expect((await setRules({ pointsMinSpendCents: 0 })).status).toBe(200);
+  });
+});

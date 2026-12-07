@@ -44,12 +44,12 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
   const [msg, setMsg] = useState<string | null>(null);
   const [draft, setDraft] = useState<Record<string, string>>({});
   const [renamingCat, setRenamingCat] = useState<{ from: string; to: string; names: Record<string, string> } | null>(null);
-  const [newItem, setNewItem] = useState({ name: "", category: "", price: "" });
+  const [newItem, setNewItem] = useState({ name: "", category: "", subcategory: "", price: "" });
   const [newBook, setNewBook] = useState("");
   const [newKind, setNewKind] = useState<ChannelKind>("delivery");
   const [brand, setBrand] = useState<Brand | null>(null);
   const [find, setFind] = useState("");
-  const [renaming, setRenaming] = useState<{ id: string; name: string; names: Record<string, string> } | null>(null);
+  const [renaming, setRenaming] = useState<{ id: string; name: string; category: string; subcategory: string; names: Record<string, string> } | null>(null);
   const [editingOptions, setEditingOptions] = useState<string | null>(null);
   /** Sale dates: for every outlet (the brand's), or one outlet's own. Staff tied to an outlet or franchise only see theirs. */
   const [outlets, setOutlets] = useState<{ list: Array<{ id: string; name: string }>; brandWide: boolean }>({ list: [], brandWide: true });
@@ -216,12 +216,12 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
 
       <div className="pricelist">
         <input className="findbox" placeholder={`Search ${catalog.products.length} items`} value={find} onChange={(e) => setFind(e.target.value)} aria-label="Search items" />
-        {catalog.products.filter((p) => !find.trim() || `${p.name} ${p.category}`.toLowerCase().includes(find.trim().toLowerCase())).map((p) => {
+        {catalog.products.filter((p) => !find.trim() || `${p.name} ${p.category} ${p.subcategory ?? ""}`.toLowerCase().includes(find.trim().toLowerCase())).map((p) => {
           const own = book.prices[p.id];
           return (
             <div className="pricerow" key={p.id}>
-              <span className="nm">{p.name}{p.soldOut ? <i className="muted"> · sold out</i> : null}{" "}
-                <button className="pencil" aria-label={`Rename ${p.name}`} title="Rename" onClick={() => setRenaming({ id: p.id, name: p.name, names: { ...(p.names ?? {}) } })}>
+              <span className="nm">{p.name}{p.subcategory ? <i className="muted"> · {p.subcategory}</i> : null}{p.soldOut ? <i className="muted"> · sold out</i> : null}{" "}
+                <button className="pencil" aria-label={`Rename ${p.name}`} title="Rename, or move to another category" onClick={() => setRenaming({ id: p.id, name: p.name, category: p.category, subcategory: p.subcategory ?? "", names: { ...(p.names ?? {}) } })}>
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" /></svg>
                 </button>
               </span>
@@ -317,22 +317,30 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
         const clean = (m: Record<string, string>) => Object.fromEntries(Object.entries(m).map(([k, v]) => [k, v.trim()]).filter(([, v]) => v));
         const namesNow = clean(renaming.names);
         const namesChanged = JSON.stringify(Object.entries(namesNow).sort()) !== JSON.stringify(Object.entries(clean(p.names ?? {})).sort());
+        const cat = renaming.category.replace(/\s+/g, " ").trim();
+        const sub = renaming.subcategory.replace(/\s+/g, " ").trim();
+        const placeChanged = cat !== p.category || sub !== (p.subcategory ?? "");
         const save = async () => {
-          if (!name) return;
+          if (!name || !cat) return;
           setRenaming(null);
           // Container deposit (BCRS): a name that says BCRS switches the deposit ON; a rename that drops "BCRS" while it is ON asks first
           // (the rename always saves; the deposit goes OFF only if confirmed, and a manual OFF is never switched back on by a rename).
           let bcrsPatch: { bcrs?: boolean } = {};
           if (!/bcrs/i.test(p.name) && /bcrs/i.test(name) && !p.bcrs) bcrsPatch = { bcrs: true };
           if (/bcrs/i.test(p.name) && !/bcrs/i.test(name) && p.bcrs && (await askConfirm({ title: "Container deposit", message: "The name no longer says BCRS. Turn the container deposit OFF for this item?", ok: "Turn it off", cancel: "Keep it on" }))) bcrsPatch = { bcrs: false };
-          if (name !== p.name || namesChanged) void send("POST", "products", { id: p.id, name, category: p.category, pointsExempt: p.pointsExempt, soldOut: p.soldOut, ...bcrsPatch, ...(namesChanged ? { names: namesNow } : {}) }, name !== p.name ? `Renamed to ${name}.` : "Names saved.");
+          if (name !== p.name || namesChanged || placeChanged) void send("POST", "products", { id: p.id, name, category: cat, ...(placeChanged ? { subcategory: sub } : {}), pointsExempt: p.pointsExempt, soldOut: p.soldOut, ...bcrsPatch, ...(namesChanged ? { names: namesNow } : {}) }, name !== p.name ? `Renamed to ${name}.` : placeChanged ? `${name} is now under ${cat}${sub ? ` › ${sub}` : ""}.` : "Names saved.");
         };
         return (
           <div className="rn-back" onClick={() => setRenaming(null)}>
             <div className="rn-modal" role="dialog" aria-modal="true" aria-label={`Rename ${p.name}`} onClick={(e) => e.stopPropagation()}>
-              <h3>Rename item</h3>
+              <h3>Name and category</h3>
               <p className="muted">Currently “{p.name}”. Its photo, options and prices stay as they are.</p>
               <input autoFocus value={renaming.name} maxLength={120} aria-label="New name" onChange={(e) => setRenaming({ ...renaming, name: e.target.value })} onKeyDown={(e) => { if (e.key === "Enter") save(); if (e.key === "Escape") setRenaming(null); }} />
+              <div className="row" style={{ marginTop: 10 }}>
+                <label className="field grow">Category<input value={renaming.category} maxLength={60} list="cats" aria-label="Category" onChange={(e) => setRenaming({ ...renaming, category: e.target.value })} /></label>
+                <label className="field grow">Subcategory <span className="muted">(optional)</span><input value={renaming.subcategory} maxLength={60} list="subcats-edit" aria-label="Subcategory" placeholder="None" onChange={(e) => setRenaming({ ...renaming, subcategory: e.target.value })} /></label>
+                <datalist id="subcats-edit">{[...new Set(catalog.products.filter((x) => x.category === cat && x.subcategory).map((x) => x.subcategory!))].map((c) => <option key={c} value={c} />)}</datalist>
+              </div>
               <details style={{ marginTop: 10 }} open={Object.keys(namesNow).length > 0}>
                 <summary>Name in other languages <span className="muted">(optional)</span></summary>
                 <p className="muted" style={{ margin: "6px 0" }}>Shown to customers who pick that language. Leave one blank to show the name above. Nothing is translated automatically.</p>
@@ -345,7 +353,7 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
               </details>
               <div className="rn-actions">
                 <button className="secondary" onClick={() => setRenaming(null)}>Cancel</button>
-                <button className="primary" disabled={!name || (name === p.name && !namesChanged)} onClick={save}>Save</button>
+                <button className="primary" disabled={!name || !cat || (name === p.name && !namesChanged && !placeChanged)} onClick={save}>Save</button>
               </div>
             </div>
           </div>
@@ -356,14 +364,15 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
       <div className="row">
         <input placeholder="Name" value={newItem.name} onChange={(e) => setNewItem({ ...newItem, name: e.target.value })} />
         <input placeholder="Category" value={newItem.category} onChange={(e) => setNewItem({ ...newItem, category: e.target.value })} list="cats" />
+        <input placeholder="Subcategory (optional)" value={newItem.subcategory} aria-label="Subcategory for the new item" onChange={(e) => setNewItem({ ...newItem, subcategory: e.target.value })} />
         <datalist id="cats">{[...new Set(catalog.products.map((p) => p.category))].map((c) => <option key={c} value={c} />)}</datalist>
         <input placeholder="Price" inputMode="decimal" value={newItem.price} onChange={(e) => setNewItem({ ...newItem, price: e.target.value })} />
         <button
           className="primary sm"
           disabled={!newItem.name.trim() || !newItem.category.trim() || toCents(newItem.price) === null}
           onClick={() => {
-            void send("POST", "products", { name: newItem.name, category: newItem.category, priceCents: toCents(newItem.price) }, `${newItem.name} added at the default price.`);
-            setNewItem({ name: "", category: "", price: "" });
+            void send("POST", "products", { name: newItem.name, category: newItem.category, ...(newItem.subcategory.trim() ? { subcategory: newItem.subcategory } : {}), priceCents: toCents(newItem.price) }, `${newItem.name} added at the default price.`);
+            setNewItem({ name: "", category: "", subcategory: "", price: "" });
           }}
         >Add</button>
       </div>

@@ -497,6 +497,12 @@ export class MemberStore {
     return (r.rowCount ?? 0) > 0;
   }
 
+  /** Staff take back a voucher that has not been used. Null when it is used already or is not this member's. */
+  async removeCoupon(memberId: string, couponId: string): Promise<Coupon | null> {
+    const r = await this.db.query("DELETE FROM member_coupons WHERE id::text=$1 AND member_id::text=$2 AND merchant_id=$3 AND used_order_id IS NULL RETURNING *", [couponId, memberId, this.merchantId]);
+    return r.rows[0] ? toCoupon(r.rows[0]) : null;
+  }
+
   /** The coupons a member can still use (unused and not expired). */
   async coupons(memberId: string): Promise<Coupon[]> {
     const r = await this.db.query("SELECT * FROM member_coupons WHERE member_id=$1 AND merchant_id=$2 AND used_order_id IS NULL AND (expires_at IS NULL OR expires_at > now()) ORDER BY created_at", [memberId, this.merchantId]);

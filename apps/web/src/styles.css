@@ -804,3 +804,6 @@ html.training-on body { box-shadow: inset 0 0 0 5px #c62828; }
 .pt td.changed input { background: var(--selected, #fdeee0); border-color: var(--orange, #ea7016); }
 .pt td input[aria-invalid="true"] { border-color: #c0392b; }
 .pt-fill { background: #f6f8fa; border-radius: var(--radius); padding: 8px 12px; margin: 8px 0; }
+
+/* A subcategory's heading inside a category, on the customer menu. */
+.shop .subcat-head { grid-column: 1 / -1; width: 100%; margin: 10px 2px 0; font-size: 14px; line-height: 19px; font-weight: 700; color: #6d5c4a; }

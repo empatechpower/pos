@@ -2063,5 +2063,59 @@ export const PHRASES: Record<string, string[]> = {
   "Appui long pour copier",
   "Zum Kopieren lang drücken",
   "நகலெடுக்க நீண்ட நேரம் அழுத்தவும்"
+ ],
+ "{title} was taken off: it is for particular items, and none of them is in your order now.": [
+  "{title} telah dikeluarkan: ia untuk item tertentu sahaja, dan tiada satu pun dalam pesanan anda sekarang.",
+  "{title} dilepas: voucher ini hanya untuk item tertentu, dan tidak ada satu pun di pesanan Anda sekarang.",
+  "{title} 已取消：它仅适用于指定商品，而您的订单中现在没有这些商品。",
+  "{title}は外されました。対象商品専用のため、現在のご注文に対象商品がありません。",
+  "{title} a été retiré : il est réservé à certains articles, et aucun n'est dans votre commande.",
+  "{title} wurde entfernt: Er gilt nur für bestimmte Artikel, und keiner davon ist in Ihrer Bestellung.",
+  "{title} நீக்கப்பட்டது: இது குறிப்பிட்ட பொருட்களுக்கு மட்டுமே, அவற்றில் எதுவும் இப்போது உங்கள் ஆர்டரில் இல்லை."
+ ],
+ "For particular items only": [
+  "Untuk item tertentu sahaja",
+  "Hanya untuk item tertentu",
+  "仅适用于指定商品",
+  "対象商品のみ",
+  "Pour certains articles uniquement",
+  "Nur für bestimmte Artikel",
+  "குறிப்பிட்ட பொருட்களுக்கு மட்டும்"
+ ],
+ "None of its items is in your order": [
+  "Tiada itemnya dalam pesanan anda",
+  "Tidak ada itemnya di pesanan Anda",
+  "您的订单中没有适用的商品",
+  "ご注文に対象商品がありません",
+  "Aucun de ses articles n'est dans votre commande",
+  "Keiner der Artikel ist in Ihrer Bestellung",
+  "அதற்குரிய பொருள் எதுவும் உங்கள் ஆர்டரில் இல்லை"
+ ],
+ " · one stamp for each qualifying item": [
+  " · satu cop bagi setiap item yang layak",
+  " · satu stempel untuk setiap item yang memenuhi syarat",
+  " · 每件指定商品盖一个章",
+  " · 対象商品1点につきスタンプ1個",
+  " · un tampon par article éligible",
+  " · ein Stempel pro teilnehmendem Artikel",
+  " · தகுதியான ஒவ்வொரு பொருளுக்கும் ஒரு முத்திரை"
+ ],
+ " · stamps expire {date}": [
+  " · cop luput pada {date}",
+  " · stempel kedaluwarsa {date}",
+  " · 印章于 {date} 过期",
+  " · スタンプの有効期限 {date}",
+  " · les tampons expirent le {date}",
+  " · Stempel verfallen am {date}",
+  " · முத்திரைகள் {date} அன்று காலாவதியாகும்"
+ ],
+ "Expire {date} unless you earn more": [
+  "Luput pada {date} melainkan anda mengumpul lagi",
+  "Kedaluwarsa {date} kecuali Anda mengumpulkan lagi",
+  "若未再赚取积分，将于 {date} 过期",
+  "新たに獲得しない場合、{date}に失効します",
+  "Expirent le {date} si vous n'en gagnez pas d'autres",
+  "Verfallen am {date}, wenn Sie keine weiteren sammeln",
+  "மேலும் சம்பாதிக்காவிட்டால் {date} அன்று காலாவதியாகும்"
  ]
 };

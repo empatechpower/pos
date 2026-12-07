@@ -24,6 +24,8 @@ export interface PlatformDeps {
   /** Is this merchant's shop answering right now? And does this server already run several (so a new one starts by itself)? */
   running: (id: string) => boolean;
   several: () => boolean;
+  /** Turn a running merchant's rewards on or off at once (missing = it takes effect at the next restart). */
+  setRewards?: (id: string, on: boolean) => Promise<void>;
 }
 
 export function registerPlatform(app: FastifyInstance, d: PlatformDeps) {
@@ -37,7 +39,7 @@ export function registerPlatform(app: FastifyInstance, d: PlatformDeps) {
   const view = async () => {
     const counts = new Map((await db.query("SELECT merchant_id, count(*) FILTER (WHERE active)::int AS devices FROM devices GROUP BY 1")).rows.map((r) => [r.merchant_id as string, Number(r.devices)]));
     const owners = new Map((await db.query("SELECT merchant_id, count(*)::int AS n FROM staff WHERE role='owner' AND active GROUP BY 1")).rows.map((r) => [r.merchant_id as string, Number(r.n)]));
-    return (await listMerchants(db)).map((m) => ({ ...m, path: shopPath(m), devices: counts.get(m.id) ?? 0, owners: owners.get(m.id) ?? 0, running: d.running(m.id) }));
+    return (await listMerchants(db)).map((m) => ({ ...m, path: shopPath(m), rewardsLive: !!d.setRewards, devices: counts.get(m.id) ?? 0, owners: owners.get(m.id) ?? 0, running: d.running(m.id) }));
   };
 
   app.get("/api/platform/merchants", { preHandler: admin }, async () => ({ first: firstId, merchants: await view(), startsByItself: d.several() }));
@@ -61,6 +63,7 @@ export function registerPlatform(app: FastifyInstance, d: PlatformDeps) {
     const b = req.body ?? {};
     const problems = await saveMerchant(db, { id: m.id, name: b.name ?? m.name, outletName: m.outletName, host: b.host ?? m.host, currency: m.currency, mode: b.mode ?? m.mode, rewards: typeof b.rewards === "boolean" ? b.rewards : m.rewards, active: b.active ?? m.active }, firstId);
     if (problems.length) return reply.code(400).send({ error: "invalid", problems });
+    if (typeof b.rewards === "boolean" && b.rewards !== m.rewards) await d.setRewards?.(m.id, b.rewards);
     await audit(db, firstId, who(req).id, "platform.merchant_changed", { merchant: m.id, ...b });
     return { ok: true, merchant: await getMerchant(db, m.id) };
   });

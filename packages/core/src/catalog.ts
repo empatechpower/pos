@@ -27,6 +27,8 @@ export interface Product {
   id: string;
   name: string;
   category: string;
+  /** An optional second level inside the category (Category -> Subcategory -> Item). Absent = directly in the category. */
+  subcategory?: string;
   /** Its barcode or SKU: the till adds the item when this is scanned or typed. */
   barcode?: string;
   soldOut?: boolean;
@@ -275,6 +277,17 @@ export interface MenuEntry extends Product {
 }
 
 /** Everything sellable in this context, with its price. */
+/**
+ * One category's items in the order they are shown: those straight under the category first, then each subcategory in turn (in the order
+ * the menu first meets it). `head` is the subcategory's name on the first item of each, so a list can print a heading there.
+ */
+export function bySubcategory<T extends { subcategory?: string }>(items: readonly T[]): Array<{ item: T; head?: string }> {
+  const subs = [...new Set(items.map((i) => i.subcategory).filter((s): s is string => !!s))];
+  const out: Array<{ item: T; head?: string }> = items.filter((i) => !i.subcategory).map((item) => ({ item }));
+  for (const s of subs) items.filter((i) => i.subcategory === s).forEach((item, n) => out.push(n === 0 ? { item, head: s } : { item }));
+  return out;
+}
+
 export function menuFor(catalog: Catalog, ctx: PriceContext): MenuEntry[] {
   const out: MenuEntry[] = [];
   for (const p of catalog.products) {

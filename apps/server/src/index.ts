@@ -76,13 +76,14 @@ function companySite(req: import("node:http").IncomingMessage, res: import("node
 const runningMerchants = new Set<string>();
 // Every merchant added starts by itself within a minute: the server always routes between merchants (no restart needed).
 let severalMerchants = true;
-const platform = { adminCodes: (process.env.PLATFORM_ADMIN_CODES ?? "").split(",").map((x) => x.trim().toUpperCase()).filter(Boolean), running: (id: string) => runningMerchants.has(id), several: () => severalMerchants };
+const platform = { adminCodes: (process.env.PLATFORM_ADMIN_CODES ?? "").split(",").map((x) => x.trim().toUpperCase()).filter(Boolean), running: (id: string) => runningMerchants.has(id), several: () => severalMerchants, setRewards: (id: string, on: boolean) => rewardSwitches.get(id)?.(on) ?? Promise.resolve() };
+// Each running merchant's own switch for its rewards, so the platform can turn them on or off without a restart.
+const rewardSwitches = new Map<string, (on: boolean) => Promise<void>>();
 
 /** One merchant's application: its own configuration, order log, menu and routes. Nothing in it can reach another merchant. */
 async function startMerchant(m: Merchant, isFirst: boolean) {
   const config = PRESETS[m.mode](m.id, m.name, m.outletName);
-  // Rewards (points, coupons, stamps, welcome gifts) are off unless switched on. Members and prepaid credit work either way.
-  if (!m.rewards) config.rewards = { ...config.rewards, pointsEnabled: false, welcomePoints: 0, welcomeVoucherCents: 0, stampCard: { ...config.rewards.stampCard, enabled: false } };
+  // Rewards (points, coupons, stamps, welcome gifts) are off unless the platform switched them on for this merchant: the application itself sees to it (rewardsAllowed).
   // Server-wide settings (GST number, address, tables, the PayNow simulator, sign-in and payment providers) are the first merchant's.
   // Any other merchant gets none of them: its details come only from its own setup.
   // (SECRETS_KEY is the server's own key for the mailbox passwords merchants save; it names no merchant, so every merchant's application has it.)
@@ -105,6 +106,8 @@ async function startMerchant(m: Merchant, isFirst: boolean) {
   const shared = { TELEGRAM_BOT_TOKEN: process.env.TELEGRAM_BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET: process.env.TELEGRAM_WEBHOOK_SECRET };
   const integrations = isFirst ? loadIntegrations(process.env) : loadIntegrations({ PUBLIC_URL: publicUrlOf(m), ...shared } as NodeJS.ProcessEnv);
   const app = await buildApp({ config, store, db, catalog: pgCatalog ?? new StaticCatalogStore(seedCatalog()), catalogAdmin: pgCatalog ?? undefined, print: db ? new PrintStore(db, m.id) : undefined, trustProxy, integrations, env, rewardsAllowed: m.rewards, ...(isFirst ? { platform } : {}) });
+  const sw = (app as unknown as { setRewardsAllowed?: (on: boolean) => Promise<void> }).setRewardsAllowed;
+  if (sw) rewardSwitches.set(m.id, sw);
   // In production one service serves both the API and the built web app (same address, so sign-in redirects and
   // payment webhooks all land in one place). Skipped in development, where Vite serves the web app.
   if (existsSync(webDist)) {

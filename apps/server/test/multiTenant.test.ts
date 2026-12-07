@@ -213,7 +213,7 @@ describe("several merchants on one server", () => {
     // The named owner sees the merchants, with no orders, sales or menu in what comes back.
     const seen = (await call(A, "/api/platform/merchants", { device: a.token, staff: ownerA })).json;
     expect(seen.merchants.find((m: any) => m.id === "soi19")).toMatchObject({ name: "Soi19", host: B, running: true, owners: 1, devices: 1 });
-    expect(Object.keys(seen.merchants[0]).sort()).toEqual(["active", "currency", "devices", "host", "id", "mode", "name", "outletName", "owners", "path", "rewards", "running"]);
+    expect(Object.keys(seen.merchants[0]).sort()).toEqual(["active", "currency", "devices", "host", "id", "mode", "name", "outletName", "owners", "path", "rewards", "rewardsLive", "running"]);
     expect(seen.merchants.find((m: any) => m.id === "soi19").path).toBe("/sgd/soi19");
     // Adding one: checked, then its first outlet exists, an owner can be made, and a code for its first device.
     expect((await call(A, "/api/platform/merchants", { body: { id: "Bad Id", name: "", outletName: "", host: "x" }, device: a.token, staff: ownerA })).status).toBe(400);

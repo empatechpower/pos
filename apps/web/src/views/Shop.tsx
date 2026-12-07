@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { buildTicketLines, couponWorth, cleanNote, comboSaving, defaultSelection, formatMoney, hasBuilder, isCombo, menuFor, optionLines, priceBuild, priceRange, quoteOrder, readableOn, resolveOptions, type BuildInput, type BusinessConfig, type Catalog, type ChosenOptionInput, type MenuEntry, type ShopStatus } from "@pos/core";
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { bySubcategory, buildTicketLines, couponWorth, cleanNote, comboSaving, defaultSelection, formatMoney, hasBuilder, isCombo, menuFor, optionLines, priceBuild, priceRange, quoteOrder, readableOn, resolveOptions, type BuildInput, type BusinessConfig, type Catalog, type ChosenOptionInput, type MenuEntry, type ShopStatus } from "@pos/core";
 import { OptionSheet } from "./OptionSheet";
 import { BuilderSheet } from "./BuilderSheet";
 import { RollMoney } from "./RollMoney";
@@ -1288,7 +1288,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
           {sections.map((g) => (
             <div key={g.c ?? "results"} className="cat-section" data-cat={g.c ?? undefined}>
               {g.c && <div className="cat-section-head"><h3>{categoryLabel(catalog.categoryNames, g.c)}</h3><span className="cat-section-count">{g.items.length}</span></div>}
-          {g.items.map((m) => {
+          {(g.c ? bySubcategory(g.items) : g.items.map((item) => ({ item, head: undefined as string | undefined }))).map(({ item: m, head }) => {
             const n = inBag(m.id);
             const img = photo(m);
             const hasOpts = !!m.options?.length || hasBuilder(m.builder) || bag.some((l) => l.productId === m.id && !!l.note);
@@ -1300,7 +1300,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
                 </div>
                 <div className="sc-main" onClick={() => { if (!m.soldOut) setPicking(m); }}>
                   <b>{itemName(m)}</b>
-                  <span className="muted">{m.description ?? m.category}</span>
+                  <span className="muted">{m.description ?? m.subcategory ?? m.category}</span>
                   <span className="sc-price">{m.soldOut ? "Sold out" : cardPrice(m, isCombo(m.options) ? comboSaving(m.priceCents, m.options, (id) => menu.find((x) => x.id === id)?.priceCents ?? null) : 0)}{!m.soldOut && m.listPriceCents !== undefined && <em className="bcrs-badge" title={tx("Member price")}>{tx("Member price")} · <s>{formatMoney(m.listPriceCents)}</s></em>}{!m.soldOut && m.bcrs && <em className="bcrs-badge"><Icon name="can" size={11} />+{config.pricing.bcrsDepositCents}c BCRS Deposit</em>}</span>
                 </div>
                 {!m.soldOut && (
@@ -1316,7 +1316,9 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
               </div>
             );
             // An item that is already in the bag slides left to take it out, like the prototype. That removes every variant of it.
-            return n > 0 ? <SwipeRow key={m.id} label={m.name} onRemove={() => { setBag((cur) => cur.filter((x) => x.productId !== m.id)); setAgreed(null); }}>{card}</SwipeRow> : card;
+            const row = n > 0 ? <SwipeRow key={m.id} label={m.name} onRemove={() => { setBag((cur) => cur.filter((x) => x.productId !== m.id)); setAgreed(null); }}>{card}</SwipeRow> : card;
+            // The first item of a subcategory carries its heading.
+            return head ? <Fragment key={m.id}><h4 className="subcat-head">{categoryLabel(catalog.categoryNames, head)}</h4>{row}</Fragment> : row;
           })}
             </div>
           ))}

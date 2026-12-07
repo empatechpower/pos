@@ -149,7 +149,7 @@ function Members({ canAdjustPoints, canImport, rewardsOn }: { canAdjustPoints: b
   const [q, setQ] = useState("");
   const [rows, setRows] = useState<MemberRow[] | null>(null);
   const [total, setTotal] = useState(0);
-  const [open, setOpen] = useState<{ id: string; kind: "credit" | "creditedit" | "points" | "history" } | null>(null);
+  const [open, setOpen] = useState<{ id: string; kind: "credit" | "creditedit" | "points" | "history" | "vouchers" } | null>(null);
   const [panel, setPanel] = useState<null | "add" | "upload">(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [freeze, setFreeze] = useState<{ frozen: boolean; allowed: string[] }>({ frozen: false, allowed: [] });
@@ -219,7 +219,9 @@ function Members({ canAdjustPoints, canImport, rewardsOn }: { canAdjustPoints: b
             <button className="secondary sm" onClick={() => setOpen(open?.id === m.id && open.kind === "history" ? null : { id: m.id, kind: "history" })}>Credit history</button>
             {canAdjustPoints && <button className="secondary sm" onClick={() => setOpen(open?.id === m.id && open.kind === "creditedit" ? null : { id: m.id, kind: "creditedit" })}>Edit credit</button>}
             {rewardsOn && canAdjustPoints && <button className="secondary sm" onClick={() => setOpen(open?.id === m.id && open.kind === "points" ? null : { id: m.id, kind: "points" })}>Adjust points</button>}
+            {rewardsOn && <button className="secondary sm" onClick={() => setOpen(open?.id === m.id && open.kind === "vouchers" ? null : { id: m.id, kind: "vouchers" })}>Vouchers</button>}
           </div>
+          {open?.id === m.id && open.kind === "vouchers" && <VoucherForm member={m} canGive={canAdjustPoints} onDone={setMsg} />}
           {open?.id === m.id && open.kind === "history" && <CreditHistory memberId={m.id} />}
           {open?.id === m.id && open.kind === "credit" && <CreditForm member={m} onDone={(t) => { setMsg(t); setOpen(null); void load(q.trim()); }} />}
           {open?.id === m.id && open.kind === "creditedit" && <CreditEditForm member={m} onDone={(t) => { setMsg(t); setOpen(null); void load(q.trim()); }} />}
@@ -331,6 +333,82 @@ function PointsForm({ member, onDone }: { member: MemberRow; onDone: (message: s
         <input value={note} onChange={(e) => setNote(e.target.value)} maxLength={120} placeholder="Reason (required)" style={{ flex: 1, minWidth: 160 }} />
         <button className="primary sm" disabled={busy || !ok} onClick={() => void save()}>Save</button>
       </div>
+    </div>
+  );
+}
+
+/** A member's vouchers, and giving one by hand: an amount off, optionally with a minimum spend, an expiry, and named items or categories it is good for. */
+function VoucherForm({ member, canGive, onDone }: { member: MemberRow; canGive: boolean; onDone: (message: string) => void }) {
+  type V = { id: string; title: string; amountCents: number; minSpendCents: number; expiresAt: string | null; productIds: string[]; categories: string[] };
+  const [list, setList] = useState<V[] | null>(null);
+  const [menu, setMenu] = useState<Array<{ id: string; name: string; category: string }>>([]);
+  const [f, setF] = useState({ title: "", amount: "", min: "", days: "", note: "", items: [] as string[], cats: [] as string[] });
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const key = useRef(newKey());
+  useEffect(() => {
+    void staffFetch(`/api/members/${member.id}/vouchers`).then(async (r) => { if ("res" in r && r.res.ok) setList(((await r.res.json()) as { vouchers: V[] }).vouchers); else setList([]); });
+    void fetch("/api/catalog").then((r) => r.json()).then((c: { products?: Array<{ id: string; name: string; category: string }> }) => setMenu(c.products ?? [])).catch(() => undefined);
+  }, [member.id]);
+  const nameOf = (id: string) => menu.find((p) => p.id === id)?.name ?? id;
+  const forWhat = (v: { productIds: string[]; categories: string[] }) => (v.productIds.length || v.categories.length ? `for ${[...v.categories.map((c) => `everything in ${c}`), ...v.productIds.map(nameOf)].join(", ")} only` : "for anything");
+  const amount = Math.round(Number(f.amount) * 100), min = Math.round(Number(f.min || 0) * 100), days = Math.round(Number(f.days || 0));
+  const ok = Number.isFinite(amount) && amount > 0 && Number.isFinite(min) && min >= 0 && f.note.trim().length > 0;
+  const who = member.name || member.email || "Member";
+  async function give() {
+    if (busy || !ok) return;
+    setBusy(true); setErr(null);
+    const r = await staffFetch(`/api/members/${member.id}/vouchers`, { body: { title: f.title.trim(), amountCents: amount, minSpendCents: min, validDays: days, productIds: f.items, categories: f.cats, note: f.note.trim(), idempotencyKey: key.current } });
+    setBusy(false);
+    if ("problem" in r) return setErr(r.problem);
+    const j = (await r.res.json().catch(() => null)) as { vouchers?: V[]; message?: string } | null;
+    if (!r.res.ok) return setErr(j?.message ?? "Could not give the voucher. Nothing was changed.");
+    key.current = newKey();
+    setList(j?.vouchers ?? []);
+    setF({ title: "", amount: "", min: "", days: "", note: "", items: [], cats: [] });
+    onDone(`${who} now has a voucher of ${formatMoney(amount)} off, ${forWhat({ productIds: f.items, categories: f.cats })}.`);
+  }
+  async function takeBack(v: V) {
+    if (busy || !window.confirm(`Take back "${v.title}" from ${who}?`)) return;
+    setBusy(true); setErr(null);
+    const r = await staffFetch(`/api/members/${member.id}/vouchers/${v.id}`, { method: "DELETE" });
+    setBusy(false);
+    if ("problem" in r) return setErr(r.problem);
+    const j = (await r.res.json().catch(() => null)) as { vouchers?: V[]; message?: string } | null;
+    if (!r.res.ok) return setErr(j?.message ?? "Could not take it back.");
+    setList(j?.vouchers ?? []);
+    onDone(`"${v.title}" was taken back from ${who}.`);
+  }
+  const categories = [...new Set(menu.map((p) => p.category))].sort();
+  return (
+    <div style={{ marginTop: 8 }}>
+      {err && <div className="flash warn">{err}</div>}
+      {list === null ? <p className="muted">Loading…</p> : list.length === 0 ? <p className="muted">No vouchers to use right now.</p> : list.map((v) => (
+        <div key={v.id} style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center", padding: "4px 0" }}>
+          <span><b>{v.title}</b> <span className="muted" style={{ fontSize: 13 }}>· {formatMoney(v.amountCents)} off, {forWhat(v)}{v.minSpendCents > 0 ? ` · min. spend ${formatMoney(v.minSpendCents)}` : ""}{v.expiresAt ? ` · until ${new Date(v.expiresAt).toLocaleDateString()}` : " · no expiry"}</span></span>
+          {canGive && <button className="secondary sm" disabled={busy} aria-label={`Take back ${v.title}`} onClick={() => void takeBack(v)}>Take back</button>}
+        </div>
+      ))}
+      {canGive && <>
+        <p className="muted" style={{ margin: "8px 0 4px" }}>Give a voucher. It is used online or on a table's tab, once. Recorded with your name and the reason.</p>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <input aria-label="Voucher amount" value={f.amount} onChange={(e) => setF({ ...f, amount: e.target.value.replace(/[^\d.]/g, "") })} inputMode="decimal" placeholder="Amount off (S$)" style={{ width: 130 }} />
+          <input aria-label="Voucher minimum spend" value={f.min} onChange={(e) => setF({ ...f, min: e.target.value.replace(/[^\d.]/g, "") })} inputMode="decimal" placeholder="Min. spend (S$)" style={{ width: 130 }} />
+          <input aria-label="Voucher valid days" value={f.days} onChange={(e) => setF({ ...f, days: e.target.value.replace(/\D/g, "") })} inputMode="numeric" placeholder="Days valid (empty = no expiry)" style={{ width: 210 }} />
+          <input aria-label="Voucher name" value={f.title} onChange={(e) => setF({ ...f, title: e.target.value })} maxLength={60} placeholder="Name the member sees (optional)" style={{ flex: 1, minWidth: 200 }} />
+        </div>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 8 }}>
+          <select aria-label="Voucher category" value="" onChange={(e) => e.target.value && !f.cats.includes(e.target.value) && setF({ ...f, cats: [...f.cats, e.target.value] })}><option value="">Only for a category…</option>{categories.filter((c) => !f.cats.includes(c)).map((c) => <option key={c} value={c}>{c}</option>)}</select>
+          <select aria-label="Voucher item" value="" onChange={(e) => e.target.value && !f.items.includes(e.target.value) && setF({ ...f, items: [...f.items, e.target.value] })}><option value="">Only for an item…</option>{menu.filter((p) => !f.items.includes(p.id)).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</select>
+          {f.cats.map((c) => <button key={`c-${c}`} className="chip" aria-label={`Remove category ${c}`} onClick={() => setF({ ...f, cats: f.cats.filter((x) => x !== c) })}>{c} (category) ✕</button>)}
+          {f.items.map((id) => <button key={id} className="chip" aria-label={`Remove item ${nameOf(id)}`} onClick={() => setF({ ...f, items: f.items.filter((x) => x !== id) })}>{nameOf(id)} ✕</button>)}
+        </div>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 8 }}>
+          <input aria-label="Voucher reason" value={f.note} onChange={(e) => setF({ ...f, note: e.target.value })} maxLength={120} placeholder="Reason (required)" style={{ flex: 1, minWidth: 160 }} />
+          <button className="primary sm" disabled={busy || !ok} onClick={() => void give()}>Give voucher</button>
+        </div>
+        {ok && <p className="muted" style={{ fontSize: 13, margin: "6px 0 0" }}>{formatMoney(amount)} off, {forWhat({ productIds: f.items, categories: f.cats })}{min > 0 ? `, on a spend of ${formatMoney(min)} or more` : ""}{days > 0 ? `, valid ${days} days` : ", no expiry"}.</p>}
+      </>}
     </div>
   );
 }

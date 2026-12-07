@@ -3,7 +3,7 @@ import { findPriceColumns, formatMoney, mapItemColumns, parseCsv, parseXlsx, pri
 import { staffFetch } from "../auth";
 
 interface Preview { applied: boolean; counts: { new: number; change: number; same: number; problems: number }; items: Array<{ row: number; name: string; what: "new" | "change"; changes: string[] }>; problems: ImportProblem[] }
-const FIELD: Record<ItemField, string> = { name: "Name", variant: "Size or variation", description: "Description", category: "Category", price: "Price", barcode: "Barcode", sku: "SKU", cost: "Cost", stock: "In stock", low: "Low-stock level", unit: "Unit" };
+const FIELD: Record<ItemField, string> = { name: "Name", variant: "Size or variation", description: "Description", category: "Category", subcategory: "Subcategory", price: "Price", barcode: "Barcode", sku: "SKU", cost: "Cost", stock: "In stock", low: "Low-stock level", unit: "Unit" };
 
 /**
  * Bring a merchant's item list in from a spreadsheet (Excel or CSV), and keep what each item costs beside what it sells for.

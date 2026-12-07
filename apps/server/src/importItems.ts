@@ -196,7 +196,7 @@ export function registerImport(app: FastifyInstance, d: ImportDeps) {
       }
       // An item with sizes costs what its cheapest size costs; stock is not counted per size, so it carries no stock figures.
       const sized = sizes ? { sizes, priceCents: Math.min(...sizes.map((z) => z.priceCents)) } : {};
-      out.push({ row: Number(x.row) || out.length + 2, name, category: String(x.category ?? "").replace(/\s+/g, " ").trim().slice(0, 60), priceCents: price, ...(barcode && !sizes ? { barcode } : {}), ...(cost !== undefined ? { costCents: cost } : {}), ...(stock !== undefined && !sizes ? { stockQty: stock } : {}), ...(low !== undefined && !sizes ? { lowLevel: low } : {}), ...(x.unit ? { unit: String(x.unit).slice(0, 12) } : {}), ...(description ? { description } : {}), ...(prices ? { prices } : {}), ...sized });
+      out.push({ row: Number(x.row) || out.length + 2, name, category: String(x.category ?? "").replace(/\s+/g, " ").trim().slice(0, 60), priceCents: price, ...(typeof x.subcategory === "string" && x.subcategory.trim() ? { subcategory: x.subcategory.replace(/\s+/g, " ").trim().slice(0, 60) } : {}), ...(barcode && !sizes ? { barcode } : {}), ...(cost !== undefined ? { costCents: cost } : {}), ...(stock !== undefined && !sizes ? { stockQty: stock } : {}), ...(low !== undefined && !sizes ? { lowLevel: low } : {}), ...(x.unit ? { unit: String(x.unit).slice(0, 12) } : {}), ...(description ? { description } : {}), ...(prices ? { prices } : {}), ...sized });
     }
     return out;
   };
@@ -227,7 +227,7 @@ export function registerImport(app: FastifyInstance, d: ImportDeps) {
          ON CONFLICT (merchant_id, id) DO UPDATE SET name=EXCLUDED.name, low_level = COALESCE(EXCLUDED.low_level, inventory_items.low_level)`,
         [merchantId, i.id, i.name, i.unit ?? "pcs", i.lowLevel ?? null]);
     }
-    const r = await d.catalogAdmin.importProducts(todo.map((i) => ({ id: i.id, name: i.name, category: i.category, priceCents: i.priceCents, barcode: i.barcode, tracked: tracked.includes(i), description: i.description, options: i.options, bookPrices: i.bookPrices, ...(i.byWeight ? { byWeight: true } : {}) })));
+    const r = await d.catalogAdmin.importProducts(todo.map((i) => ({ id: i.id, name: i.name, category: i.category, ...(i.subcategory ? { subcategory: i.subcategory } : {}), priceCents: i.priceCents, barcode: i.barcode, tracked: tracked.includes(i), description: i.description, options: i.options, bookPrices: i.bookPrices, ...(i.byWeight ? { byWeight: true } : {}) })));
     if (!r.ok) return reply.code(409).send({ error: "not_imported", problems: r.problems.slice(0, 20) });
     for (const i of todo) if (i.costCents !== undefined) await db.query("INSERT INTO product_costs (merchant_id, product_id, cost_cents) VALUES ($1,$2,$3) ON CONFLICT (merchant_id, product_id) DO UPDATE SET cost_cents=EXCLUDED.cost_cents, updated_at=now()", [merchantId, i.id, i.costCents]);
     // The stock figure in the file is a count: recorded as a movement of the difference, like any stocktake.

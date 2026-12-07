@@ -461,6 +461,73 @@ function TelegramLink() {
 
 /** How long member credit lasts, how long it can be brought back, and the smallest top-up (the owner's rules of 25 Nov 2026, as settings). */
 /** Google and Microsoft sign-in for customers of the online shop and kiosk: one switch each, off until the owner turns it on. */
+/**
+ * The shop's own accounts with outside services (Google and Microsoft sign-in, YeahPay, Stripe, Resend). The owner types the keys here;
+ * the server keeps them encrypted and never sends them back, so a saved key is shown only as "saved".
+ */
+function ProvidersCard() {
+  type P = { id: string; title: string; fields: Array<{ key: string; label: string; secret: boolean; optional?: boolean; choices?: string[] }>; state: "own" | "server" | "none"; savedAt?: string; shown?: Record<string, string>; unreadable?: boolean };
+  type View = { canSave: boolean; addresses: Record<string, string>; providers: P[] };
+  const [v, setV] = useState<View | null>(null);
+  const [open, setOpen] = useState<string | null>(null);
+  const [form, setForm] = useState<Record<string, string>>({});
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+  const load = () => void staffFetch("/api/settings/providers").then(async (x) => { if ("res" in x && x.res.ok) setV((await x.res.json()) as View); });
+  useEffect(load, []);
+  if (!v) return null;
+  const send = async (p: P, method: "PUT" | "DELETE") => {
+    if (busy) return;
+    if (method === "DELETE" && !window.confirm(`Remove this shop's own ${p.title} keys?`)) return;
+    setBusy(true);
+    const x = await staffFetch(`/api/settings/providers/${p.id}`, { method, ...(method === "PUT" ? { body: form } : {}) });
+    setBusy(false);
+    if (!("res" in x)) return setMsg("Could not reach the server. Nothing was saved.");
+    const j = (await x.res.json().catch(() => null)) as (View & { message?: string }) | null;
+    if (!x.res.ok) return setMsg(x.res.status === 403 ? "Only the brand owner can change these." : `Not saved: ${j?.message ?? "check the boxes"}`);
+    setV(j); setOpen(null); setForm({});
+    setMsg(method === "PUT" ? `${p.title}: saved and in use from now.` : `${p.title}: this shop's own keys were removed.`);
+  };
+  const said = (p: P) => p.unreadable ? "Saved, but the server can no longer read it (its secrets key changed). Type the keys in again." : p.state === "own" ? `This shop's own, saved ${p.savedAt ? new Date(p.savedAt).toLocaleDateString() : ""}${Object.values(p.shown ?? {}).length ? ` (${Object.values(p.shown ?? {}).join(", ")})` : ""}` : p.state === "server" ? "Using the one set on the server" : "Not set up";
+  return (
+    <section className="e2e-card" style={{ marginTop: 16 }}>
+      <h3>Connected services</h3>
+      <p className="muted">This shop's own accounts for customer sign-in, online payment and email. Keys typed here are kept encrypted and are never shown again, not even to you; to change one, type it in again.</p>
+      {!v.canSave && <div className="flash warn">The server has no key to keep secrets with yet, so nothing can be saved here.</div>}
+      {msg && <p className="flash" role="status">{msg}</p>}
+      {v.providers.map((p) => (
+        <div key={p.id} style={{ padding: "8px 0", borderTop: "1px solid var(--line, #e5e7eb)" }}>
+          <div className="row" style={{ justifyContent: "space-between", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <span><b>{p.title}</b> <span className={p.unreadable ? "error" : "muted"}>· {said(p)}</span></span>
+            <span className="row" style={{ gap: 6 }}>
+              <button className="secondary sm" disabled={!v.canSave} onClick={() => { setOpen(open === p.id ? null : p.id); setForm(p.fields.some((f) => f.choices) ? Object.fromEntries(p.fields.filter((f) => f.choices).map((f) => [f.key, f.choices![0]!])) : {}); setMsg(""); }}>{p.state === "own" || p.unreadable ? "Replace" : "Set up"}</button>
+              {(p.state === "own" || p.unreadable) && <button className="secondary sm" disabled={busy} onClick={() => void send(p, "DELETE")}>Remove</button>}
+            </span>
+          </div>
+          {open === p.id && (
+            <div style={{ marginTop: 8 }}>
+              {v.addresses[p.id] && <p className="muted" style={{ fontSize: 13 }}>Give this address to the service when it asks where to send people or payment results: <code>{v.addresses[p.id]}</code></p>}
+              <div className="row" style={{ flexWrap: "wrap", gap: 12 }}>
+                {p.fields.map((f) => (
+                  <label className="field" key={f.key}>{f.label}
+                    {f.choices
+                      ? <select aria-label={`${p.title}: ${f.label}`} value={form[f.key] ?? f.choices[0]} onChange={(e) => setForm({ ...form, [f.key]: e.target.value })}>{f.choices.map((c) => <option key={c} value={c}>{c}</option>)}</select>
+                      : <input aria-label={`${p.title}: ${f.label}`} type={f.secret ? "password" : "text"} autoComplete="off" spellCheck={false} value={form[f.key] ?? ""} onChange={(e) => setForm({ ...form, [f.key]: e.target.value })} />}
+                  </label>
+                ))}
+              </div>
+              <div className="row" style={{ gap: 8 }}>
+                <button className="primary sm" disabled={busy || p.fields.some((f) => !f.optional && !(form[f.key] ?? "").trim())} onClick={() => void send(p, "PUT")}>Save</button>
+                <button className="secondary sm" onClick={() => { setOpen(null); setForm({}); }}>Cancel</button>
+              </div>
+            </div>
+          )}
+        </div>
+      ))}
+    </section>
+  );
+}
+
 function SigninCard() {
   const [v, setV] = useState<{ google: boolean; microsoft: boolean; ready: { google: boolean; microsoft: boolean } } | null>(null);
   const [msg, setMsg] = useState("");
@@ -794,6 +861,7 @@ export function Settings({ catalog }: { catalog?: Catalog | null } = {}) {
             {staff.role === "owner" && <CreditRulesCard />}
             {staff.role === "owner" && <RewardsCard />}
             {staff.role === "owner" && <SigninCard />}
+            {staff.role === "owner" && <ProvidersCard />}
             <StationsEditor stations={till.stations ?? []} categories={categories} onSave={(s) => void save({ stations: s })} />
             <KdsTimersEditor timers={till.kds ?? DEFAULT_KDS} stations={till.stations ?? []} onSave={(kds) => void save({ kds })} onStations={(s) => void save({ stations: s })} />
             <Arrange title={scope === "till" ? "Payment options · this till" : "Payment options · every till"} help="Which ways to pay show on the payment panel, and in what order." pool={[...TENDER_POOL, ...(till.customTenders ?? []).map((t) => ({ id: t.id, label: t.name, note: "Your own payment type" }))]} pref={scope === "till" ? tendersPref(till) : till.tenders} onChange={(p) => void save(scope === "till" ? { thisTill: { ...(till.thisTill ?? {}), tenders: p } } : { tenders: p })} />

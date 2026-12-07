@@ -487,3 +487,6 @@
 .kiosk .opt-row .opt-step b { min-width: 40px; text-align: center; font-size: 24px; }
 .kiosk .opt-group .opt-note { font-size: 19px; }
 .k-qrgone { margin-top: 26px; width: min(360px, 58vw); min-height: 220px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; border: 2px dashed var(--line); border-radius: 24px; padding: 20px; }
+
+/* A subcategory's heading inside a category. */
+.k-subcat { grid-column: 1 / -1; margin: 8px 2px 0; font-size: 19px; font-weight: 700; color: var(--muted); }

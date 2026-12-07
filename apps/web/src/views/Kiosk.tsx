@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import QRCode from "qrcode";
 import { atBase } from "../base";
-import { cleanNote, defaultSelection, formatMoney, hasBuilder, menuFor, priceBuild, priceRange, quoteOrder, readableOn, resolveOptions, type BuildInput, type BusinessConfig, type Catalog, type ChosenOptionInput, type MenuEntry } from "@pos/core";
+import { bySubcategory, cleanNote, defaultSelection, formatMoney, hasBuilder, menuFor, priceBuild, priceRange, quoteOrder, readableOn, resolveOptions, type BuildInput, type BusinessConfig, type Catalog, type ChosenOptionInput, type MenuEntry } from "@pos/core";
 import { OptionSheet } from "./OptionSheet";
 import { BuilderSheet } from "./BuilderSheet";
 import { RollMoney } from "./RollMoney";
@@ -857,12 +857,13 @@ function KioskMenu({ info, menu, categoryNames, options, channelId, setChannelId
           <section key={g.c} className="k-sec" data-cat={q ? undefined : g.c}>
             <h3>{q ? g.c : categoryLabel(categoryNames, g.c, (x) => x)} <small>{g.items.length} {g.items.length === 1 ? tx("item") : tx("items")}</small></h3>
             <div className="k-grid">
-              {g.items.map((m) => {
+              {(q ? g.items.map((item) => ({ item, head: undefined as string | undefined })) : bySubcategory(g.items)).map(({ item: m, head }) => {
                 const n = qtyOf(m);
                 const [lo, hi] = priceRange(m.priceCents, m.options);
                 const deposit = (m as { bcrs?: boolean }).bcrs ?? /bcrs/i.test(m.name);
-                return (
-                  <article key={m.id} className={`k-card ${n ? "in" : ""}`} onClick={() => open(m)}>
+                return (<Fragment key={m.id}>
+                  {head && <h4 className="k-subcat">{categoryLabel(categoryNames, head, (x) => x)}</h4>}
+                  <article className={`k-card ${n ? "in" : ""}`} onClick={() => open(m)}>
                     <div className="k-photo">
                       {photo(m) ? <img src={photo(m)!} alt="" loading="lazy" /> : <span className="k-nophoto" />}
                       {n > 0 && <span className="k-badge">×{n} {tx("in your order")}</span>}
@@ -880,7 +881,7 @@ function KioskMenu({ info, menu, categoryNames, options, channelId, setChannelId
                       </div>
                     </div>
                   </article>
-                );
+                </Fragment>);
               })}
             </div>
           </section>

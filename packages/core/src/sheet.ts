@@ -117,7 +117,7 @@ export async function parseXlsx(bytes: Uint8Array, maxRows = 20_000): Promise<st
 
 // ---- 2. the table as items ----------------------------------------------------------------------
 
-export type ItemField = "name" | "variant" | "description" | "category" | "price" | "barcode" | "sku" | "cost" | "stock" | "low" | "unit";
+export type ItemField = "name" | "variant" | "description" | "category" | "subcategory" | "price" | "barcode" | "sku" | "cost" | "stock" | "low" | "unit";
 /**
  * An item has ONE name, and it takes any language (TengSern, 3 Dec 2026): "Thai Wanton Mee 泰式云吞面" is one name. There is no
  * second-name column; a column such as "Chinese name" is not read.
@@ -128,6 +128,7 @@ const HEADINGS: Record<ItemField, RegExp> = {
   variant: /^(variationname|variantname|variant|variation|option1value|size)$/,
   description: /^(description|desc|details|itemdescription|productdescription|blurb|notes)$/,
   category: /^(category|categories|categoryname|department|group|reportingcategory)$/,
+  subcategory: /^(subcategory|subcategories|subcategoryname|subgroup|subdepartment)$/,
   price: /^(price|variationprice|sellingprice|retailprice|defaultprice|unitprice|saleprice|price.*)$/,
   barcode: /^(barcode|ean|upc|gtin|barcodenumber)$/,
   sku: /^(sku|variationsku|itemcode|code|productcode|plu)$/,
@@ -136,7 +137,7 @@ const HEADINGS: Record<ItemField, RegExp> = {
   low: /^(lowstock|lowstockalert|reorderlevel|reorderpoint|minstock|minimumstock|lowstock.*)$/,
   unit: /^(unit|uom|unitofmeasure)$/,
 };
-const ORDER: ItemField[] = ["name", "variant", "description", "category", "low", "stock", "cost", "price", "barcode", "sku", "unit"];
+const ORDER: ItemField[] = ["name", "variant", "description", "subcategory", "category", "low", "stock", "cost", "price", "barcode", "sku", "unit"];
 
 /** Which column holds what, from the heading row. A heading that could be two things goes to the more specific one. Unknown columns are left out. */
 export function mapItemColumns(header: readonly string[]): Partial<Record<ItemField, number>> {
@@ -177,6 +178,8 @@ export interface ImportItem {
   name: string;
   /** Blank when the file gives none: a new item then goes under "Other", and an item already on the menu stays where it is. */
   category: string;
+  /** The second level inside the category, when the file has such a column. */
+  subcategory?: string;
   /** The price in the main price list. For an item with sizes, the lowest of them. */
   priceCents: number;
   barcode?: string;
@@ -244,6 +247,8 @@ export function rowsToItems(table: readonly (readonly string[])[], cols: Partial
     if (priceCents === null) { bad(`${label}: the price "${get(r, "price")}" is not a number.`); continue; }
     if (priceCents < 0 || priceCents > 10_000_000) { bad(`${label}: the price is out of range.`); continue; }
     const item: Raw = { row, name: base.slice(0, 80), variant: PLAIN_VARIANT.test(variant) ? "" : variant.slice(0, 40), category: get(r, "category").replace(/\s+/g, " ").slice(0, 60), priceCents };
+    const sub = get(r, "subcategory").replace(/\s+/g, " ").slice(0, 60);
+    if (sub) item.subcategory = sub;
     // A barcode column wins; a SKU is used as the code to scan when there is no barcode.
     const code = (get(r, "barcode") || get(r, "sku")).replace(/\s+/g, "");
     if (code && code !== "0") {

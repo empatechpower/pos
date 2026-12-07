@@ -36,6 +36,7 @@ import { registerPlatform } from "./platform.js";
 import { registerTerminals, Terminals, type TerminalDeps } from "./terminals.js";
 import { loadTill } from "./tillSettings.js";
 import { refundYeahpay, sendMail, type Integrations } from "./integrations.js";
+import { registerProviderKeys } from "./providerKeys.js";
 import { registerTelegram } from "./telegram.js";
 import { MemberStore } from "./members.js";
 import { FailureLimiter } from "./rateLimit.js";
@@ -84,7 +85,7 @@ interface Deps {
    */
   env?: NodeJS.ProcessEnv;
   /** Rezein's own screen for adding merchants (platform.ts). Given to the server's first merchant only. */
-  platform?: { adminCodes: string[]; running: (id: string) => boolean; several: () => boolean };
+  platform?: { adminCodes: string[]; running: (id: string) => boolean; several: () => boolean; setRewards?: (id: string, on: boolean) => Promise<void> };
   /** The platform's switch for this merchant's rewards. Off: the shop's own rewards settings are neither read nor changeable. */
   rewardsAllowed?: boolean;
 }
@@ -95,7 +96,7 @@ const deviceToken = (req: FastifyRequest) => {
   return Array.isArray(h) ? h[0] : h;
 };
 
-export async function buildApp({ config, store, db, catalog, catalogAdmin, print, logger = true, trustProxy = false, integrations, now, alertMailbox, alertWatchMs, mailboxCheckMs, imapFactory, env = process.env, platform, rewardsAllowed = true }: Deps) {
+export async function buildApp({ config, store, db, catalog, catalogAdmin, print, logger = true, trustProxy = false, integrations, now, alertMailbox, alertWatchMs, mailboxCheckMs, imapFactory, env = process.env, platform, rewardsAllowed: rewardsAtStart = true }: Deps) {
   const app = Fastify({ logger, trustProxy });
   // Logo uploads arrive as raw image bytes.
   app.addContentTypeParser(["image/png", "image/jpeg", "image/webp"], { parseAs: "buffer", bodyLimit: 300 * 1024 + 1 }, (_req, body, done) => done(null, body));
@@ -275,11 +276,19 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
 
   // The shop's own rewards rules (points, stamp card, welcome gifts), as its owner last saved them. They apply only where the platform
   // has switched rewards on for this merchant; the owner can change them while the server runs, so everything reads `config.rewards` afresh.
-  if (db && rewardsAllowed) {
-    const saved = (await db.query("SELECT value FROM merchant_settings WHERE merchant_id=$1 AND key='rewards'", [merchantId])).rows[0]?.value;
-    const ok = saved ? cleanRewards(saved, config.rewards) : null;
-    if (ok?.ok) config.rewards = ok.rewards;
-  }
+  // With the platform's switch off, everything is off whatever was saved; switching it on (which the platform can do while the server
+  // runs) brings back what the owner last saved, or the shop type's starting values.
+  let rewardsAllowed = rewardsAtStart;
+  const startingRewards = config.rewards;
+  const setRewardsAllowed = async (on: boolean) => {
+    rewardsAllowed = on;
+    if (!on) { config.rewards = { ...startingRewards, pointsEnabled: false, welcomePoints: 0, welcomeVoucherCents: 0, stampCard: { ...startingRewards.stampCard, enabled: false } }; return; }
+    const saved = db ? (await db.query("SELECT value FROM merchant_settings WHERE merchant_id=$1 AND key='rewards'", [merchantId])).rows[0]?.value : undefined;
+    const ok = saved ? cleanRewards(saved, startingRewards) : null;
+    config.rewards = ok?.ok ? ok.rewards : startingRewards;
+  };
+  await setRewardsAllowed(rewardsAllowed);
+  (app as unknown as { setRewardsAllowed?: typeof setRewardsAllowed }).setRewardsAllowed = setRewardsAllowed;
   const members = db ? new MemberStore(db, merchantId, () => (config.rewards.pointsEnabled ? config.rewards.welcomePoints : 0), () => config.rewards.welcomeVoucherCents, () => config.rewards) : undefined;
 
   /** Email a member once when their order is ready, if they have an email and want order updates. */
@@ -1753,13 +1762,14 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       await audit(db, merchantId, req.staff!.id, "catalog.outlet_dates", { productId: req.params.id, outlet: outletId, sellFrom: b.sellFrom ?? null, sellUntil: b.sellUntil ?? null });
       return { ok: true, version: r.version };
     });
-    app.post<{ Body: { id?: string; name?: string; category?: string; soldOut?: boolean; pointsExempt?: boolean; bcrs?: boolean; priceCents?: number; description?: string; altName?: string; names?: Record<string, string>; builder?: BuilderSpec | null; taxInclusive?: boolean | null; taxGroup?: string | null; stock?: ProductStock | null; options?: OptionGroup[]; byWeight?: boolean; bcrsUnits?: number; sellFrom?: number | null; sellUntil?: number | null } }>(
+    app.post<{ Body: { id?: string; name?: string; category?: string; subcategory?: string | null; soldOut?: boolean; pointsExempt?: boolean; bcrs?: boolean; priceCents?: number; description?: string; altName?: string; names?: Record<string, string>; builder?: BuilderSpec | null; taxInclusive?: boolean | null; taxGroup?: string | null; stock?: ProductStock | null; options?: OptionGroup[]; byWeight?: boolean; bcrsUnits?: number; sellFrom?: number | null; sellUntil?: number | null } }>(
       "/api/catalog/products",
       manage,
       async (req, reply) => {
         const b = req.body ?? {};
         if (!b.name?.trim() || !b.category?.trim()) return bad(reply, "name and category are required");
         if (b.priceCents !== undefined && !isCents(b.priceCents)) return bad(reply, "priceCents must be a whole number of cents, 0 or more");
+        if (b.subcategory !== undefined && b.subcategory !== null && (typeof b.subcategory !== "string" || b.subcategory.length > 60)) return bad(reply, "subcategory must be a string of at most 60 characters");
         if (b.names !== undefined && (!b.names || typeof b.names !== "object" || Array.isArray(b.names))) return bad(reply, "names must be an object of language code to name");
         if (b.taxInclusive !== undefined && b.taxInclusive !== null && typeof b.taxInclusive !== "boolean") return bad(reply, "taxInclusive must be true, false or null");
         if (b.stock) {
@@ -1771,7 +1781,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
         if (b.taxGroup !== undefined && b.taxGroup !== null && (typeof b.taxGroup !== "string" || b.taxGroup.length > 40)) return bad(reply, "taxGroup must be a short name or null");
         if (b.builder !== undefined && b.builder !== null && (typeof b.builder !== "object" || Array.isArray(b.builder))) return bad(reply, "builder must be an object with groups or variants, or null to remove it");
         return changed(req, reply, "product", () =>
-          cat.upsertProduct({ id: b.id, name: b.name!.trim(), category: b.category!.trim(), soldOut: b.soldOut, pointsExempt: b.pointsExempt, bcrs: b.bcrs, priceCents: b.priceCents, description: b.description, altName: b.altName, names: b.names, builder: b.builder, taxInclusive: b.taxInclusive, taxGroup: b.taxGroup, stock: b.stock, options: b.options, ...(typeof b.byWeight === "boolean" ? { byWeight: b.byWeight } : {}), ...(b.bcrsUnits !== undefined ? { bcrsUnits: b.bcrsUnits } : {}), ...(b.sellFrom === null || Number.isFinite(b.sellFrom) ? { sellFrom: b.sellFrom } : {}), ...(b.sellUntil === null || Number.isFinite(b.sellUntil) ? { sellUntil: b.sellUntil } : {}) }),
+          cat.upsertProduct({ id: b.id, name: b.name!.trim(), category: b.category!.trim(), ...(b.subcategory !== undefined ? { subcategory: b.subcategory } : {}), soldOut: b.soldOut, pointsExempt: b.pointsExempt, bcrs: b.bcrs, priceCents: b.priceCents, description: b.description, altName: b.altName, names: b.names, builder: b.builder, taxInclusive: b.taxInclusive, taxGroup: b.taxGroup, stock: b.stock, options: b.options, ...(typeof b.byWeight === "boolean" ? { byWeight: b.byWeight } : {}), ...(b.bcrsUnits !== undefined ? { bcrsUnits: b.bcrsUnits } : {}), ...(b.sellFrom === null || Number.isFinite(b.sellFrom) ? { sellFrom: b.sellFrom } : {}), ...(b.sellUntil === null || Number.isFinite(b.sellUntil) ? { sellUntil: b.sellUntil } : {}) }),
         );
       },
     );
@@ -2135,6 +2145,8 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     await audit(db, merchantId, req.staff!.id, "settings.credit", rules);
     return rules;
   });
+  // The merchant's own accounts with Google, Microsoft, YeahPay, Stripe and Resend, in place before the first request is answered.
+  if (db && integrations) await registerProviderKeys(app, { db, merchantId, integ: integrations, env, needs, brandWide: async (req) => (await visibleOutletIds(db, merchantId, req.staff!)) === null });
   /** Points, the stamp card and welcome gifts: the shop's own rules. `allowed` is the platform's switch for this merchant; with it off nothing can be turned on here. */
   app.get("/api/settings/rewards", { preHandler: needs("wallet.read") }, async () => ({ allowed: !!db && rewardsAllowed, rewards: config.rewards }));
   app.put<{ Body: Record<string, unknown> }>("/api/settings/rewards", { preHandler: needs("staff.manage") }, async (req, reply) => {
@@ -2284,6 +2296,36 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     });
 
     /** One member as the till shows them: who they are, their credit and points, and their last orders (customer history at the POS). */
+    /** A member's vouchers, and staff giving one by hand (goodwill, a prize, a make-good). It may be good for named items or categories only. */
+    app.get<{ Params: { id: string } }>("/api/members/:id/vouchers", { preHandler: needs("wallet.read") }, async (req, reply) => {
+      if (!/^[0-9a-f-]{36}$/i.test(req.params.id) || !(await members.byId(req.params.id))) return reply.code(404).send({ error: "member_not_found" });
+      return { vouchers: await members.coupons(req.params.id) };
+    });
+    app.post<{ Params: { id: string }; Body: { title?: string; amountCents?: number; minSpendCents?: number; validDays?: number; productIds?: unknown; categories?: unknown; note?: string; idempotencyKey?: string } }>("/api/members/:id/vouchers", { preHandler: needs("wallet.refund") }, async (req, reply) => {
+      if (!rewardsAllowed) return reply.code(409).send({ error: "rewards_off", message: "Rewards are not switched on for this shop." });
+      const b = req.body ?? {};
+      const note = String(b.note ?? "").trim().slice(0, 120);
+      const amount = b.amountCents, min = b.minSpendCents ?? 0, days = b.validDays ?? 0;
+      const list = (v: unknown) => (Array.isArray(v) ? [...new Set(v.filter((x): x is string => typeof x === "string" && !!x.trim()).map((x) => x.trim()))].slice(0, 200) : []);
+      const productIds = list(b.productIds), categories = list(b.categories);
+      if (!Number.isSafeInteger(amount) || amount! < 1 || amount! > 1_000_000 || !Number.isSafeInteger(min) || min < 0 || min > 100_000_000 || !Number.isInteger(days) || days < 0 || days > 3660 || !b.idempotencyKey || !note)
+        return reply.code(400).send({ error: "bad_voucher", message: "An amount, a reason and (if set) a whole number of days and a minimum spend are needed." });
+      if (!/^[0-9a-f-]{36}$/i.test(req.params.id) || !(await members.byId(req.params.id))) return reply.code(404).send({ error: "member_not_found" });
+      const cat = await catalog.load();
+      const unknown = productIds.filter((id) => !cat.products.some((p) => p.id === id));
+      if (unknown.length) return reply.code(400).send({ error: "unknown_item", message: `Not on the menu: ${unknown.join(", ")}` });
+      const title = String(b.title ?? "").trim().slice(0, 60) || `Voucher ${formatMoney(amount!)} off`;
+      const made = await members.grantCoupon(req.params.id, `staff:${String(b.idempotencyKey).slice(0, 80)}`, { title, amountCents: amount!, minSpendCents: min, ...(days > 0 ? { expiresAt: new Date(Date.now() + days * 86_400_000) } : {}), productIds, categories });
+      if (made) await audit(db, merchantId, req.staff!.id, "member.voucher", { memberId: req.params.id, title, amountCents: amount, minSpendCents: min, validDays: days, productIds, categories, note });
+      return { ok: true, replayed: !made, vouchers: await members.coupons(req.params.id) };
+    });
+    /** Take back a voucher that has not been used. */
+    app.delete<{ Params: { id: string; voucherId: string } }>("/api/members/:id/vouchers/:voucherId", { preHandler: needs("wallet.refund") }, async (req, reply) => {
+      const gone = await members.removeCoupon(req.params.id, req.params.voucherId);
+      if (!gone) return reply.code(404).send({ error: "voucher_not_found", message: "That voucher is used already, or is not this member's." });
+      await audit(db, merchantId, req.staff!.id, "member.voucher_removed", { memberId: req.params.id, title: gone.title, amountCents: gone.amountCents });
+      return { ok: true, vouchers: await members.coupons(req.params.id) };
+    });
     app.get<{ Params: { id: string }; Querystring: { order?: string } }>("/api/members/:id/summary", { preHandler: needs("wallet.read") }, async (req, reply) => {
       const m = /^[0-9a-f-]{36}$/i.test(req.params.id) ? await members.byId(req.params.id) : null;
       if (!m) return reply.code(404).send({ error: "member_not_found" });
