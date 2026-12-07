@@ -51,6 +51,13 @@ export const printedAt = (ms: number, timeZone = "Asia/Singapore"): string => {
 const where = (o: OrderState) => (o.fulfilment === "dine_in" ? o.spot ?? o.channelName : o.channelName) ?? (o.fulfilment === "takeaway" ? "Take away" : "Delivery");
 const liveLines = (o: OrderState) => o.lines.filter((l) => l.qty > 0);
 
+/** "Cashier selects" promotions (Addendum 1): the ticket says which item the cashier put the discount on, and who chose. */
+function pickedNote(order: Pick<OrderState, "lines">, p: { pickedLineId?: string; pickedByName?: string }): string | null {
+  if (!p.pickedLineId) return null;
+  const name = order.lines.find((l) => l.lineId === p.pickedLineId)?.name;
+  return name ? `  on ${name.slice(0, 22)}${p.pickedByName ? `, chosen by ${p.pickedByName.slice(0, 16)}` : ""}` : null;
+}
+
 /**
  * Customer receipt, laid out like the 7-Eleven Singapore receipt (TengSern, Q44): outlet name and address, TAX Invoice and GST lines when the
  * shop is GST registered, a line per item in capitals, a BCRS deposit line under each deposit item, the total (and GST amount), what was paid
@@ -93,7 +100,7 @@ export function receipt(order: OrderState, config: BusinessConfig, ctx: PrintCon
   b.push({ t: "rule" });
   if (adjusted) b.push({ t: "cols", left: "Subtotal", right: money(t.subtotal - rp.total) });
   // Money taken off reads as a trailing minus, as on the 7-Eleven receipt.
-  for (const p of order.promos ?? []) { const c = p.kind === "reprice" ? 0 : Math.min(p.savingCents, t.promoDiscount); if (c > 0) b.push({ t: "cols", left: p.name.slice(0, 28), right: `${money(p.savingCents)}-` }); }
+  for (const p of order.promos ?? []) { const c = p.kind === "reprice" ? 0 : Math.min(p.savingCents, t.promoDiscount); if (c > 0) { b.push({ t: "cols", left: p.name.slice(0, 28), right: `${money(p.savingCents)}-` }); const on = pickedNote(order, p); if (on) b.push({ t: "text", text: on }); } }
   if (t.couponDiscount) b.push({ t: "cols", left: "Coupon", right: `${money(t.couponDiscount)}-` });
   if (t.voucherDiscount) b.push({ t: "cols", left: `Voucher${(order.vouchersRedeemed?.length ?? 0) > 1 ? `s x${order.vouchersRedeemed!.length}` : ""}`, right: `${money(t.voucherDiscount)}-` });
   if (t.discountCents) b.push({ t: "cols", left: "Discount", right: `${money(t.discountCents)}-` });
@@ -177,7 +184,7 @@ export function guestCheck(order: OrderState, config: BusinessConfig, ctx: Print
     b.push({ t: "cols", left: "Balance due", right: money(Math.max(0, check.totalCents - paid)), bold: true });
   } else {
     b.push({ t: "cols", left: "Subtotal", right: money(t.subtotal - rp2.total) });
-    for (const p of order.promos ?? []) { const c = p.kind === "reprice" ? 0 : Math.min(p.savingCents, t.promoDiscount); if (c > 0) b.push({ t: "cols", left: p.name.slice(0, 28), right: `${money(p.savingCents)}-` }); }
+    for (const p of order.promos ?? []) { const c = p.kind === "reprice" ? 0 : Math.min(p.savingCents, t.promoDiscount); if (c > 0) { b.push({ t: "cols", left: p.name.slice(0, 28), right: `${money(p.savingCents)}-` }); const on = pickedNote(order, p); if (on) b.push({ t: "text", text: on }); } }
     if (t.couponDiscount) b.push({ t: "cols", left: "Coupon", right: `${money(t.couponDiscount)}-` });
     if (t.discountCents) b.push({ t: "cols", left: "Discount", right: `${money(t.discountCents)}-` });
     if (t.pointsDiscount) b.push({ t: "cols", left: "Points", right: `${money(t.pointsDiscount)}-` });

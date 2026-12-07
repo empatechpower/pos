@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 process.env.ORDER_LIMIT_IP = "10";
 process.env.QUEUE_CACHE_MS = "0"; // the queue position is always fresh in these tests
 import { PRESETS, newId, orderTotals, plainText, receipt, reduceOrder, visibleToKitchen } from "@pos/core";
+import { eventTrail } from "../src/orderTrail.js";
 import { buildApp } from "../src/app.js";
 import { createStaff } from "../src/auth.js";
 import { PgCatalogStore } from "../src/catalog.js";
@@ -573,6 +574,19 @@ describe("promotions: limits, the audit trail and the settlement report", () => 
     expect((await staffCall(`/api/orders/${a.json.orderId}/void`, { body: { reason: "Customer left" } })).status).toBe(200);
     expect((await list()).find((p) => p.id === "test-limit")?.usedUp).toBeUndefined();
     expect((await order({ channelId: "take-away", items: [kaya(2)] })).json.totalCents).toBe(200);
+  });
+
+  it("B6 run 3: a discount the cashier placed is in the audit log and on the order's record", async () => {
+    const r = await order({ channelId: "take-away", items: [kaya(2)] });
+    const o = reduceOrder(r.json.orderId, await events(r.json.orderId))!;
+    const lineId = o.lines[0]!.lineId;
+    await tillPush(o.orderId, { type: "PromotionsApplied", byName: "Sam", applied: [{ promotionId: "test-pick", name: "Second item 50% off", kind: "bxgy", savingCents: 100, lines: [{ lineId, cents: 100 }], pickedLineId: lineId, pickedByName: "Sam", merchantCents: 100, supplierCents: 0 }] });
+    expect(reduceOrder(o.orderId, await events(o.orderId))!.promos![0]).toMatchObject({ pickedLineId: lineId, pickedByName: "Sam" });
+    const entries = (await staffCall("/api/audit")).json.entries as Array<{ action: string; detail?: { orderId?: string; after?: Array<{ promotionId: string; cashierPlacedOnLineId?: string; cashierPlacedBy?: string }> } }>;
+    const mine = entries.find((e) => e.action === "order.promotions" && e.detail?.orderId === o.orderId && e.detail.after?.some((p) => p.promotionId === "test-pick"));
+    expect(mine?.detail?.after?.[0]).toMatchObject({ cashierPlacedOnLineId: lineId, cashierPlacedBy: "Sam" });
+    const trail = eventTrail(await events(o.orderId), () => "Till 1");
+    expect(trail.find((t) => t.text.includes("cashier's choice"))).toMatchObject({ text: "Second item 50% off: discount placed on Kaya Toast (cashier's choice)", who: "Sam" });
   });
 
   it("M4: a promotion carries a version that goes up only when it changes, and an order keeps the version it was given", async () => {

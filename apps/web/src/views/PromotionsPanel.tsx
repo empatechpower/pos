@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import {
-  PROMO_EXAMPLES, evaluatePromotions, proposeTarget, formatMoney, menuFor, promotionStatus, recommendMechanic, validatePromotion,
-  type Catalog, type PromoFunder, type PromoMechanic, type Promotion,
+  PROMO_EXAMPLES, discountOnOf, evaluatePromotions, proposeTarget, formatMoney, menuFor, promotionStatus, recommendMechanic, validatePromotion,
+  type Catalog, type DiscountOn, type PromoFunder, type PromoMechanic, type Promotion,
 } from "@pos/core";
 import { staffFetch } from "../auth";
 
@@ -23,7 +23,7 @@ function describe(p: Promotion): string {
   switch (m.kind) {
     case "discount": return `${m.percent !== undefined ? `${m.percent}%` : formatMoney(m.amountCents ?? 0)} off ${m.scope === "bill" ? "the whole bill" : m.percent !== undefined ? "the items" : "each item"}`;
     case "reprice": return `Items ring at ${formatMoney(m.priceCents)}`;
-    case "bxgy": return `Buy ${m.buy}, get ${m.get} ${m.percentOff === 100 ? "free" : `at ${m.percentOff}% off`} (${m.freeRule === "named" ? "a named product" : "cheapest free"})`;
+    case "bxgy": return `Buy ${m.buy}, get ${m.get} ${m.percentOff === 100 ? "free" : `at ${m.percentOff}% off`} (${m.freeRule === "named" ? "a named product" : m.percentOff === 100 ? "cheapest free" : ON_LABEL[discountOnOf(m) ?? "cheapest"]})`;
     case "pool": return `Any ${m.qty} for ${formatMoney(m.priceCents)}`;
     case "voucher": return `Spend ${formatMoney(m.thresholdCents)} or more, get a ${formatMoney(m.voucherCents)} voucher valid from ${m.validAfterDays === 1 ? "the next day" : `${m.validAfterDays} days later`} for ${m.validDays} days`;
     case "pwp": return `Spend ${formatMoney(m.thresholdCents)} or more on other items, then the chosen items are ${formatMoney(m.priceCents)} each${p.maxPerOrder ? ` (up to ${p.maxPerOrder})` : ""}`;
@@ -32,6 +32,9 @@ function describe(p: Promotion): string {
 }
 
 /** One choice with its impact in plain words; the recommended path is marked (handbook 4.3). */
+/** Where a "buy X get Y at % off" discount lands (Addendum 1), in a few words. */
+const ON_LABEL: Record<DiscountOn, string> = { dearest: "on the most expensive item", added: "on the item added last", cheapest: "on the cheapest item", cashier: "cashier chooses the item" };
+
 function Choice({ picked, onPick, title, impact, recommended }: { picked: boolean; onPick: () => void; title: string; impact: string; recommended?: boolean }) {
   return (
     <label style={{ display: "flex", gap: 10, alignItems: "flex-start", padding: "10px 12px", border: `1.5px solid ${picked ? "var(--orange, #e8590c)" : "var(--line, #ddd)"}`, borderRadius: 10, marginBottom: 8, cursor: "pointer" }}>
@@ -238,7 +241,7 @@ export function PromotionsPanel({ catalog, outletId }: { catalog: Catalog; outle
           )}
           {m.kind === "pwp" && <div style={{ marginBottom: 10 }}>{num("Spend at least $", dollars(m.thresholdCents), (v) => setM({ thresholdCents: cents(v) ?? 0 }))}{num("then each chosen item is $", dollars(m.priceCents), (v) => setM({ priceCents: cents(v) ?? 0 }))}<p className="muted">The spend is counted on the other items in the same order, never on the special-price items themselves, and two orders cannot be added together. If the order drops below the amount, the items go back to their normal price by themselves.</p></div>}
           {m.kind === "reprice" && <div style={{ marginBottom: 10 }}>{num("Each rings at $", dollars(m.priceCents), (v) => setM({ priceCents: cents(v) ?? 0 }))}</div>}
-          {m.kind === "bxgy" && <div style={{ marginBottom: 10 }}>{num("Buy", String(m.buy), (v) => setM({ buy: Number(v) || 0 }), 50)}{num("get", String(m.get), (v) => setM({ get: Number(v) || 0 }), 50)}{m.freeRule === "cheapest" && num("at % off (100 = free)", String(m.percentOff), (v) => setM({ percentOff: Number(v) || 0 }), 60)}</div>}
+          {m.kind === "bxgy" && <div style={{ marginBottom: 10 }}>{num("Buy", String(m.buy), (v) => setM({ buy: Number(v) || 0 }), 50)}{num("get", String(m.get), (v) => setM({ get: Number(v) || 0 }), 50)}{m.freeRule === "cheapest" && num("at % off (100 = free)", String(m.percentOff), (v) => { const pct = Number(v) || 0; setM({ percentOff: pct, ...(pct >= 100 ? { discountOn: undefined } : !draft.id && !m.discountOn ? { discountOn: "dearest" as const } : {}) }); }, 60)}</div>}
           {m.kind === "pool" && <div style={{ marginBottom: 10 }}>{num("Any", String(m.qty), (v) => setM({ qty: Number(v) || 0 }), 50)}{num("for $", dollars(m.priceCents), (v) => setM({ priceCents: cents(v) ?? 0 }))}<p className="muted">The set price applies only when it is cheaper for the customer than the items' normal prices.</p></div>}
         </div>
       )}
@@ -261,10 +264,23 @@ export function PromotionsPanel({ catalog, outletId }: { catalog: Catalog; outle
         <div>
           {m.kind === "bxgy" && (
             <>
-              <h4>Which unit is free?</h4>
-              <Choice picked={m.freeRule === "cheapest"} onPick={() => setM({ freeRule: "cheapest", namedProductId: undefined })} recommended title="The cheapest qualifying unit" impact={`The customer must have all ${m.buy + m.get} in the basket; the cheapest ${m.get === 1 ? "one" : `${m.get}`} of each set of ${m.buy + m.get} ${m.get === 1 ? "is" : "are"} free. It costs you less than a named product, and nobody can swap in a dearer item to get it free. With several sets, the dearest items are grouped together, so adding an item never makes the customer's bill worse.`} />
-              <Choice picked={m.freeRule === "named"} onPick={() => setM({ freeRule: "named", percentOff: 100 })} title="A named product" impact={`Buying ${m.buy} adds the product you name at $0, even if the customer did not ask for it. Simple to advertise ("free Coke"), but it gives away that product every time, so it costs more when the named product is dear.`} />
-              {m.freeRule === "named" && <label style={{ display: "block", marginBottom: 10 }}>The free product<select value={m.namedProductId ?? ""} onChange={(e) => setM({ namedProductId: e.target.value || undefined })}><option value="">Choose…</option>{catalog.products.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</select></label>}
+              {m.freeRule === "cheapest" && m.percentOff > 0 && m.percentOff < 100 ? (
+                <>
+                  <h4>Which item does the {m.percentOff}% off land on?</h4>
+                  <p className="muted" style={{ marginTop: -4 }}>A promotion is there to make the customer keep buying. You choose, for this promotion only.</p>
+                  <Choice picked={(m.discountOn ?? "cheapest") === "dearest"} onPick={() => setM({ discountOn: "dearest" })} recommended title="The most expensive qualifying item" impact="The discount lands on the dearer item, so adding it is a clear bargain. This is what makes the extra item attractive, and it gives away the most per sale." />
+                  <Choice picked={m.discountOn === "added"} onPick={() => setM({ discountOn: "added" })} title="The item added to trigger the reward" impact="The discount lands on whatever was rung up last: the extra item your staff just offered. Easy to say at the counter: add one more, it is half price. The saving depends on the order the items were entered." />
+                  <Choice picked={(m.discountOn ?? "cheapest") === "cheapest"} onPick={() => setM({ discountOn: "cheapest" })} title="The cheapest qualifying item" impact="The discount lands on what the customer was already buying. Customers are less likely to add the extra item. It costs you the least per sale." />
+                  <Choice picked={m.discountOn === "cashier"} onPick={() => setM({ discountOn: "cashier" })} title="The cashier selects at the till" impact="Your staff tap the item that carries the discount, so the customer feels the offer was made for them. Their choice is printed on the ticket and kept in the order's record. Until they tap, and on the kiosk and online shop where there is no cashier, it lands on the most expensive item." />
+                </>
+              ) : (
+                <>
+                <h4>Which unit is free?</h4>
+                <Choice picked={m.freeRule === "cheapest"} onPick={() => setM({ freeRule: "cheapest", namedProductId: undefined })} recommended title="The cheapest qualifying unit" impact={`The customer must have all ${m.buy + m.get} in the basket; the cheapest ${m.get === 1 ? "one" : `${m.get}`} of each set of ${m.buy + m.get} ${m.get === 1 ? "is" : "are"} free. It costs you less than a named product, and nobody can swap in a dearer item to get it free. With several sets, the dearest items are grouped together, so adding an item never makes the customer's bill worse.`} />
+                <Choice picked={m.freeRule === "named"} onPick={() => setM({ freeRule: "named", percentOff: 100 })} title="A named product" impact={`Buying ${m.buy} adds the product you name at $0, even if the customer did not ask for it. Simple to advertise ("free Coke"), but it gives away that product every time, so it costs more when the named product is dear.`} />
+                {m.freeRule === "named" && <label style={{ display: "block", marginBottom: 10 }}>The free product<select value={m.namedProductId ?? ""} onChange={(e) => setM({ namedProductId: e.target.value || undefined })}><option value="">Choose…</option>{catalog.products.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</select></label>}
+                </>
+              )}
             </>
           )}
           <h4>Can it combine with other promotions?</h4>

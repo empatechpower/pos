@@ -18,6 +18,12 @@ import { DEFAULT_TIME_ZONE, localParts, zonedToEpoch } from "./windows.js";
 /** Which items a promotion is about. Nothing listed = every item. */
 export interface PromoTarget { productIds?: string[]; categories?: string[] }
 
+/** Which item a "buy X get Y at % off" discount lands on (Addendum 1). */
+export type DiscountOn = "dearest" | "added" | "cheapest" | "cashier";
+export const DISCOUNT_ON: readonly DiscountOn[] = ["dearest", "added", "cheapest", "cashier"];
+/** The rule in force for a promotion: only a percentage reward has the choice; a free unit follows Ruling 1 (cheapest, or a named product). */
+export const discountOnOf = (m: PromoMechanic): DiscountOn | null => (m.kind === "bxgy" && m.freeRule === "cheapest" && m.percentOff < 100 ? (m.discountOn ?? "cheapest") : null);
+
 export type PromoMechanic =
   /** Percentage or amount off: on each qualifying item (an amount is per unit), or on the bill. */
   | { kind: "discount"; scope: "item" | "bill"; percent?: number; amountCents?: Cents }
@@ -26,8 +32,10 @@ export type PromoMechanic =
   /**
    * Buy `buy`, get `get` at `percentOff` (100 = free). `freeRule` (Ruling 1): "cheapest" = the cheapest qualifying units in the basket are
    * the reward; "named" = `namedProductId` is given free (one already in the basket becomes free, otherwise it is added at 0).
+   * `discountOn` (Addendum 1, 7 Dec 2026): when the reward is a percentage off, not free, which item of the set carries it is the
+   * merchant's choice: the dearest, the one added last (the upsell), the cheapest, or the line the cashier taps. Missing = cheapest.
    */
-  | { kind: "bxgy"; buy: number; get: number; percentOff: number; freeRule: "cheapest" | "named"; namedProductId?: string }
+  | { kind: "bxgy"; buy: number; get: number; percentOff: number; freeRule: "cheapest" | "named"; namedProductId?: string; discountOn?: DiscountOn }
   /** Any `qty` from the pool for `priceCents`. Applies to a set only when that is cheaper than the set's normal prices. */
   | { kind: "pool"; qty: number; priceCents: Cents }
   /** Spend `thresholdCents` or more in one order (on the running total), get a percentage or an amount off. */
@@ -143,6 +151,7 @@ export function validatePromotion(p: Promotion): string[] {
       if (m.freeRule !== "cheapest" && m.freeRule !== "named") out.push("Choose the free-unit rule: cheapest free, or a named free product.");
       if (m.freeRule === "named" && !m.namedProductId) out.push("Choose the product that is given free.");
       if (m.freeRule === "named" && m.percentOff !== 100) out.push("A named product is given free (100% off).");
+      if (m.discountOn !== undefined && !DISCOUNT_ON.includes(m.discountOn)) out.push("Choose which item the discount lands on.");
       break;
     case "pool":
       if (!whole(m.qty, 2, 99)) out.push("A pool needs a quantity of 2 or more.");
@@ -188,6 +197,8 @@ export interface PromoContext {
   priceOf?: (productId: string) => Cents | undefined;
   /** Promotions that reached a redemption limit (counted by the server). */
   exhausted?: ReadonlySet<string>;
+  /** "Cashier selects" promotions: the line the cashier chose to carry the discount, by promotion id. Without one it lands on the dearest item. */
+  picks?: Readonly<Record<string, string>>;
 }
 
 export interface PromoApplied {
@@ -200,6 +211,8 @@ export interface PromoApplied {
   lines: Array<{ key: string; cents: Cents }>;
   /** Multi-buy and pools: every line of the qualifying set (the units bought and the units rewarded). A split bill keeps them on one check unless the merchant allows sharing. */
   set?: string[];
+  /** "Cashier selects" (Addendum 1): the lines the cashier may put the discount on, and the one they chose, if they have. */
+  choice?: { keys: string[]; picked?: string };
   /** A bounce-back voucher this order earns when it is paid (it takes nothing off this order). */
   voucher?: VoucherTerms;
   /** Named free products added at 0, with what they would have cost. */
@@ -297,19 +310,36 @@ function multiBuy(p: Promotion, w: Work, ctx: PromoContext): { fired: Fired; tak
   if (m.freeRule === "cheapest") {
     // Sets are made from the dearest units down, and the cheapest of EACH set is the reward. Adding an item can then never make the
     // bill worse (taking the cheapest units of the whole basket would let a few cheap extras replace dear free ones).
+    // A percentage reward lands where the merchant chose (Addendum 1): the dearest of each set, the units added last, the cheapest, or
+    // the line the cashier tapped (the dearest until they have).
     const desc = [...asc].reverse();
     const size = m.buy + m.get;
-    const rewarded: Unit[] = [], bought: Unit[] = [];
+    const on = discountOnOf(m) ?? "cheapest";
+    let rewarded: Unit[] = [], bought: Unit[] = [];
+    let choice: Fired["choice"];
     for (let i = 0; i + size <= desc.length && rewarded.length < cap; i += size) {
       const set = desc.slice(i, i + size);
-      const give = set.slice(m.buy).slice(-Math.min(m.get, cap - rewarded.length));
+      const n = Math.min(m.get, cap - rewarded.length);
+      const give = on === "cheapest" ? set.slice(m.buy).slice(-n) : set.slice(0, n);
       rewarded.push(...give);
       bought.push(...set.filter((u) => !give.includes(u)));
+    }
+    if (rewarded.length && (on === "added" || on === "cashier")) {
+      const all = [...rewarded, ...bought];
+      const pick = on === "cashier" ? ctx.picks?.[p.id] : undefined;
+      const picked = pick !== undefined && pool.some((u) => u.key === pick) ? pick : undefined;
+      // The preferred units first: the ones added last, or the cashier's line; then the dearest, as before.
+      const first = on === "added" ? [...pool].sort((x, y) => w.units.indexOf(y) - w.units.indexOf(x)) : picked ? pool.filter((u) => u.key === picked) : [];
+      const want = [...first, ...all.filter((u) => !first.includes(u))].slice(0, rewarded.length);
+      // The set keeps its size: the units paid in full are the dearest of the rest.
+      const rest = [...pool].filter((u) => !want.includes(u)).sort((x, y) => y.value - x.value).slice(0, bought.length);
+      rewarded = want; bought = rest;
+      if (on === "cashier") choice = { keys: [...new Set(pool.map((u) => u.key))], ...(picked ? { picked } : {}) };
     }
     if (!rewarded.length) return null;
     const lines = byKey(rewarded.map((u) => ({ key: u.key, cents: Math.round((u.value * m.percentOff) / 100) })));
     const saving = lines.reduce((n, s) => n + s.cents, 0);
-    return saving > 0 ? { fired: { ...base, savingCents: saving, lines }, take: [...rewarded, ...bought] } : null;
+    return saving > 0 ? { fired: { ...base, savingCents: saving, lines, ...(choice ? { choice } : {}) }, take: [...rewarded, ...bought] } : null;
   }
   // Named free product: one already in the basket becomes free; otherwise it is added at 0.
   const named = m.namedProductId!;
@@ -460,13 +490,13 @@ export function evaluatePromotions(lines: readonly PromoLine[], promotions: read
 }
 
 /** One promotion as it is frozen on an order (events.ts OrderPromo), from the engine's result. */
-export function toOrderPromos(r: PromoResult, promotions: readonly Promotion[]): Array<{ promotionId: string; name: string; kind: string; savingCents: Cents; lines: Array<{ lineId: string; cents: Cents }>; setLineIds?: string[]; giftCents?: Cents; repriceTo?: Cents; voucher?: VoucherTerms; merchantCents: Cents; supplierCents: Cents; funderName?: string; version?: number }> {
+export function toOrderPromos(r: PromoResult, promotions: readonly Promotion[]): Array<{ promotionId: string; name: string; kind: string; savingCents: Cents; lines: Array<{ lineId: string; cents: Cents }>; setLineIds?: string[]; pickedLineId?: string; giftCents?: Cents; repriceTo?: Cents; voucher?: VoucherTerms; merchantCents: Cents; supplierCents: Cents; funderName?: string; version?: number }> {
   return r.applied.map((a) => {
     const def = promotions.find((p) => p.id === a.promotionId);
     const f = def?.funder;
     const gift = (a.gifts ?? []).reduce((n, g) => n + g.valueCents, 0);
     const name = f && f.kind !== "merchant" ? f.name?.trim() : undefined;
-    return { promotionId: a.promotionId, name: a.name, kind: a.kind, savingCents: a.savingCents, lines: a.lines.map((l) => ({ lineId: l.key, cents: l.cents })), ...(a.set?.length ? { setLineIds: a.set } : {}), ...(gift ? { giftCents: gift } : {}), ...(a.repriceTo !== undefined ? { repriceTo: a.repriceTo } : {}), ...(a.voucher ? { voucher: a.voucher } : {}), merchantCents: a.merchantCents, supplierCents: a.supplierCents, ...(name ? { funderName: name } : {}), ...(def?.version ? { version: def.version } : {}) };
+    return { promotionId: a.promotionId, name: a.name, kind: a.kind, savingCents: a.savingCents, lines: a.lines.map((l) => ({ lineId: l.key, cents: l.cents })), ...(a.set?.length ? { setLineIds: a.set } : {}), ...(a.choice?.picked ? { pickedLineId: a.choice.picked } : {}), ...(gift ? { giftCents: gift } : {}), ...(a.repriceTo !== undefined ? { repriceTo: a.repriceTo } : {}), ...(a.voucher ? { voucher: a.voucher } : {}), merchantCents: a.merchantCents, supplierCents: a.supplierCents, ...(name ? { funderName: name } : {}), ...(def?.version ? { version: def.version } : {}) };
   });
 }
 
@@ -498,7 +528,7 @@ export function cleanPromotion(x: unknown): Promotion | null {
   switch (m.kind) {
     case "discount": mechanic = { kind: "discount", scope: m.scope === "bill" ? "bill" : "item", ...opt("percent", num(m.percent)), ...opt("amountCents", num(m.amountCents)) }; break;
     case "reprice": mechanic = { kind: "reprice", priceCents: num(m.priceCents) ?? -1 }; break;
-    case "bxgy": mechanic = { kind: "bxgy", buy: num(m.buy) ?? 0, get: num(m.get) ?? 0, percentOff: num(m.percentOff) ?? 100, freeRule: m.freeRule === "named" ? "named" : "cheapest", ...(m.freeRule === "named" && typeof m.namedProductId === "string" ? { namedProductId: m.namedProductId } : {}) }; break;
+    case "bxgy": mechanic = { kind: "bxgy", buy: num(m.buy) ?? 0, get: num(m.get) ?? 0, percentOff: num(m.percentOff) ?? 100, freeRule: m.freeRule === "named" ? "named" : "cheapest", ...(m.freeRule === "named" && typeof m.namedProductId === "string" ? { namedProductId: m.namedProductId } : {}), ...(m.freeRule !== "named" && DISCOUNT_ON.includes(m.discountOn as DiscountOn) ? { discountOn: m.discountOn as DiscountOn } : {}) }; break;
     case "pool": mechanic = { kind: "pool", qty: num(m.qty) ?? 0, priceCents: num(m.priceCents) ?? -1 }; break;
     case "voucher": mechanic = { kind: "voucher", thresholdCents: num(m.thresholdCents) ?? 0, voucherCents: num(m.voucherCents) ?? 0, validAfterDays: num(m.validAfterDays) ?? 1, validDays: num(m.validDays) ?? 14, ...opt("maxRedeem", num(m.maxRedeem)) }; break;
     case "pwp": mechanic = { kind: "pwp", thresholdCents: num(m.thresholdCents) ?? 0, priceCents: num(m.priceCents) ?? -1 }; break;
@@ -571,10 +601,14 @@ export function recommendMechanic(text: string): { mechanic: PromoMechanic; why:
   const money = (s: string | undefined) => (s ? Math.round(Number(s) * 100) : undefined);
   const pct = /(\d{1,3})\s*(%|percent)/.exec(t)?.[1];
   let m: RegExpExecArray | null;
+  // "Second item half price", "2nd one 30% off": buy 1, get 1 at a percentage off, on the dearer item unless the merchant says otherwise (Addendum 1).
+  if (/\b(second|2nd)\b/.test(t) && (/half/.test(t) || pct) && !/buy\s+\d+/.test(t)) {
+    return { mechanic: { kind: "bxgy", buy: 1, get: 1, percentOff: /half/.test(t) ? 50 : Number(pct), freeRule: "cheapest", discountOn: "dearest" }, why: "You described a second item at a lower price: that is Buy 1 Get 1 at a percentage off. Next you choose which item the discount lands on." };
+  }
   if ((m = /buy\s+(\d+).*?get\s+(\d+)/.exec(t)) || (m = /buy\s+(\d+).*?(free|half)/.exec(t))) {
     const get = /^\d+$/.test(m[2] ?? "") ? Number(m[2]) : 1;
     const half = /half|50\s*%/.test(t);
-    return { mechanic: { kind: "bxgy", buy: Number(m[1]), get, percentOff: half ? 50 : pct && !/free/.test(t) ? Number(pct) : 100, freeRule: "cheapest" }, why: "You described buying some to get more free or cheaper: that is Buy X Get Y." };
+    return { mechanic: { kind: "bxgy", buy: Number(m[1]), get, percentOff: half ? 50 : pct && !/free/.test(t) ? Number(pct) : 100, freeRule: "cheapest", ...(half || (pct && !/free/.test(t)) ? { discountOn: "dearest" as const } : {}) }, why: "You described buying some to get more free or cheaper: that is Buy X Get Y." };
   }
   if ((m = /(?:any\s+)?(\d+)\s+(?:\w+\s+){0,3}?for\s+\$?\s*(\d+(?:\.\d{1,2})?)/.exec(t))) return { mechanic: { kind: "pool", qty: Number(m[1]), priceCents: money(m[2])! }, why: "You described a number of items for one price: that is a mix-and-match pool." };
   if ((m = /spend\s+\$?\s*(\d+(?:\.\d{1,2})?)/.exec(t))) {

@@ -142,6 +142,9 @@ export interface OrderPromo {
   lines: Array<{ lineId: string; cents: Cents }>;
   /** Multi-buy and pools: the lines of the qualifying set. A split bill keeps them on one check unless the merchant allows sharing (Ruling 4). */
   setLineIds?: string[];
+  /** "Cashier selects" (Addendum 1): the line the cashier chose to carry the discount, and who chose it. */
+  pickedLineId?: string;
+  pickedByName?: string;
   /** The value of free products it added at 0. */
   giftCents?: Cents;
   repriceTo?: Cents;

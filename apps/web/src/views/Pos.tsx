@@ -119,6 +119,8 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   const [coupon, setCoupon] = useState<TillCoupon | null>(null);
   /** Bounce-back vouchers on this ticket, not yet used: they are marked used on the server when the order is paid. */
   const [vouchers, setVouchers] = useState<TillVoucher[]>([]);
+  /** "Cashier selects" promotions (Addendum 1): the line the cashier tapped to carry the discount, by promotion id, and who tapped. */
+  const [promoPicks, setPromoPicks] = useState<Record<string, { key?: string; lineId?: string; byName: string }>>({});
   const [paying, setPaying] = useState(false);
   const shift = useShift();
   const shiftRequired = useShiftRequired();
@@ -233,11 +235,12 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   /** Lines not yet sent whose item has since been marked sold out. */
   const soldOutNow = bag.filter((l) => !l.sent && !l.extra && menu.find((m) => m.id === l.item.id)?.soldOut);
   // Promotions on the bag as it stands, worked out on the device (so they apply with no network). A free product a promotion already added is left out.
+  const pickedKeys = Object.fromEntries(Object.entries(promoPicks).flatMap(([id, pk]) => { const b = bag.find((x) => (pk.key !== undefined && x.key === pk.key) || (pk.lineId !== undefined && x.sent?.lineId === pk.lineId)); return b ? [[id, b.key] as const] : []; }));
   const promo = promotionsForBasket(
     bag.map((b) => ({ lineId: b.key, productId: b.item.id, unitCents: effUnit(b), qty: b.qty, ...(b.promoGift ? { promoGift: b.promoGift } : {}) })),
     catalog.promotions,
     (id) => catalog.products.find((x) => x.id === id)?.category,
-    { at: Date.now(), member: !!memberInfo && customerId === memberInfo.member.id, ...(memberInfo && customerId === memberInfo.member.id && memberInfo.promoExhausted?.length ? { exhausted: new Set(memberInfo.promoExhausted) } : {}), priceOf: (id) => { const m = menu.find((x) => x.id === id); return m && !m.soldOut && !m.byWeight ? m.priceCents : undefined; } },
+    { at: Date.now(), picks: pickedKeys, member: !!memberInfo && customerId === memberInfo.member.id, ...(memberInfo && customerId === memberInfo.member.id && memberInfo.promoExhausted?.length ? { exhausted: new Set(memberInfo.promoExhausted) } : {}), priceOf: (id) => { const m = menu.find((x) => x.id === id); return m && !m.soldOut && !m.byWeight ? m.priceCents : undefined; } },
   );
   // A purchase-with-purchase price that was on the ticket and no longer is while its items still are (H3): say so, once.
   const pwpOn = promo.applied.filter((a) => a.kind === "pwp").map((a) => a.promotionId).join(",");
@@ -602,7 +605,9 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       const keep = Math.max(0, Math.min(b.qty, earned - before));
       if (keep !== b.qty) await record(id, { type: "ItemQtySet", lineId: b.sent!.lineId, qty: keep });
     }
-    const promosNow = toOrderPromos(promo, catalog.promotions ?? []).map((p) => ({ ...p, lines: p.lines.map((s) => ({ lineId: lineIds.get(s.lineId) ?? s.lineId, cents: s.cents })), ...(p.setLineIds ? { setLineIds: p.setLineIds.map((k) => lineIds.get(k) ?? k) } : {}) }));
+    const promosNow = toOrderPromos(promo, catalog.promotions ?? []).map((p) => ({ ...p, lines: p.lines.map((s) => ({ lineId: lineIds.get(s.lineId) ?? s.lineId, cents: s.cents })), ...(p.setLineIds ? { setLineIds: p.setLineIds.map((k) => lineIds.get(k) ?? k) } : {}), ...(p.pickedLineId ? { pickedLineId: lineIds.get(p.pickedLineId) ?? p.pickedLineId, pickedByName: promoPicks[p.promotionId]?.byName ?? staff?.name ?? "" } : {}) }));
+    // The lines now have their order ids: the cashier's choices follow them.
+    if (Object.keys(promoPicks).length) setPromoPicks((cur) => Object.fromEntries(Object.entries(cur).map(([pid, pk]) => [pid, { ...pk, ...(pk.key !== undefined && lineIds.get(pk.key) ? { lineId: lineIds.get(pk.key)! } : {}) }])));
     if (JSON.stringify(promosNow) !== JSON.stringify(linked?.promos ?? [])) await record(id, { type: "PromotionsApplied", applied: promosNow, ...(staff ? { byName: staff.name } : {}) });
     const note = orderNote.trim();
     if (note !== (linked?.note ?? "")) await record(id, { type: "OrderNoted", note, ...(staff ? { byName: staff.name } : {}) });
@@ -755,7 +760,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   const retail = config.serviceMode === "retail";
   const tableService = !prepay && !!dineChannel && !retail;
   const unsent = bag.some((l) => !l.sent) || (!orderId && bag.length > 0);
-  const resetOrder = () => { setBag([]); setBillDiscounts([]); setFees([]); setTaxOff(null); setUsePoints(false); setCoupon(null); setVouchers([]); setOrderNote(""); setPax(1); setPendingQty(1); setPayView(false); setSheetOpen(false); setOrderId(null); setPayCheckId(null); };
+  const resetOrder = () => { setBag([]); setBillDiscounts([]); setFees([]); setTaxOff(null); setUsePoints(false); setCoupon(null); setVouchers([]); setPromoPicks({}); setOrderNote(""); setPax(1); setPendingQty(1); setPayView(false); setSheetOpen(false); setOrderId(null); setPayCheckId(null); };
   /** Put what is on screen aside as a draft (a table's bill with unsent items stays with the table). */
   const parkCurrent = () => {
     if (!unsent) return false;
@@ -802,6 +807,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       };
     });
     setBag(lines);
+    setPromoPicks(Object.fromEntries((o.promos ?? []).flatMap((p) => (p.pickedLineId ? [[p.promotionId, { lineId: p.pickedLineId, byName: p.pickedByName ?? "" }] as const] : []))));
     setBillDiscounts((o.discounts ?? []).filter((d) => d.scope === "bill").map((d) => ({ id: d.id, kind: d.kind, value: d.value, reason: d.reason, existing: true })));
     setOrderNote(o.note ?? "");
     setFees((o.fees ?? []).map((f) => ({ ...f, existing: true })));
@@ -1116,6 +1122,12 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
         {row("Sub Total", formatMoney(priced.subtotal))}
         {soldOutNow.map((l) => <div className="row" key={`so:${l.key}`} role="alert"><span style={{ color: "#c62828", fontWeight: 700 }}>Sold out: {l.item.name}. Remove it to continue.</span></div>)}
         {promo.applied.map((a) => (a.savingCents > 0 ? <div className="row" key={a.promotionId}><span>{a.name}{(() => { const v = (catalog.promotions ?? []).find((x) => x.id === a.promotionId)?.version; return v ? <small className="muted" title="The version of this promotion this till holds"> v{v}</small> : null; })()}</span><span>−{formatMoney(a.savingCents)}</span></div> : null))}
+        {promo.applied.filter((a) => a.savingCents > 0 && a.choice && a.choice.keys.length > 1).map((a) => (
+          <div className="row promo-pick" key={`pick:${a.promotionId}`} role="group" aria-label={`${a.name}: which item carries the discount`} style={{ flexWrap: "wrap", gap: 6, justifyContent: "flex-start" }}>
+            <small className="muted">Discount on{a.choice!.picked ? "" : " (tap to choose)"}:</small>
+            {a.choice!.keys.map((k) => { const b = bag.find((x) => x.key === k); const on = a.lines.some((l) => l.key === k); return b ? <button key={k} className={on ? "primary sm" : "secondary sm"} style={{ padding: "3px 10px", fontSize: 12, minHeight: 0, height: "auto", lineHeight: 1.4, boxShadow: "none" }} aria-pressed={on} disabled={!staff} onClick={() => setPromoPicks((cur) => ({ ...cur, [a.promotionId]: { key: k, ...(b.sent ? { lineId: b.sent.lineId } : {}), byName: staff?.name ?? "" } }))}>{b.item.name}</button> : null; })}
+          </div>
+        ))}
         {promo.offers.map((o) => <div className="row" key={`offer:${o.promotionId}`}><span>Unlocked: {o.name} · {formatMoney(o.priceCents)} each{o.left !== null ? ` (${o.left} more)` : ""}</span></div>)}
         {giftsToAdd.map((g) => <div className="row" key={`${g.promotionId}:${g.productId}`}><span>Free: {menu.find((x) => x.id === g.productId)?.name ?? "item"} ×{g.qty}</span><span>{formatMoney(0)}</span></div>)}
         {row("Discounts", formatMoney(priced.discountCents), priced.discountCents > 0)}

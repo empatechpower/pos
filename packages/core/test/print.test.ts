@@ -116,6 +116,20 @@ describe("ESC/POS", () => {
 describe("receipt and kitchen ticket", () => {
   const ctx = { merchantName: "Bailey & Patch", outletName: "Enabling Village", now: NOW };
 
+  it("B6 run 3: a discount the cashier placed prints which item it is on and who chose it", () => {
+    const o = order();
+    const ev: OrderEvent[] = [
+      { orderId: o.orderId, deviceId: "A", id: "e1", ts: 1, seq: 1, type: "OrderOpened", fulfilment: "takeaway", channelId: "take", channelName: "Take away", serviceCharge: false, queueNumber: "A008" },
+      { orderId: o.orderId, deviceId: "A", id: "e2", ts: 2, seq: 2, type: "ItemAdded", lineId: "crab", productId: "crab", name: "Crab Sticks", unitCents: 1600, qty: 1 },
+      { orderId: o.orderId, deviceId: "A", id: "e3", ts: 3, seq: 3, type: "ItemAdded", lineId: "chicken", productId: "chicken", name: "Chicken Fillet", unitCents: 2400, qty: 1 },
+      { orderId: o.orderId, deviceId: "A", id: "p1", ts: 5, seq: 5, type: "PromotionsApplied", applied: [{ promotionId: "s", name: "Second item 50% off", kind: "bxgy", savingCents: 1200, lines: [{ lineId: "chicken", cents: 1200 }], setLineIds: ["crab", "chicken"], pickedLineId: "chicken", pickedByName: "Sam", merchantCents: 1200, supplierCents: 0 }] },
+    ] as unknown as OrderEvent[];
+    const state = reduceOrder(o.orderId, ev)!;
+    expect(state.promos![0]).toMatchObject({ pickedLineId: "chicken", pickedByName: "Sam" });
+    const text = plainText(receipt(state, config, ctx), 42).join("\n");
+    expect(text).toMatch(/Second item 50% off\s+S\$12\.00-\n\s*on Chicken Fillet, chosen by Sam/);
+  });
+
   it("A3: a re-priced item prints at its new price, with no discount line", () => {
     const o = order();
     const ev = { orderId: o.orderId, deviceId: "A", id: "p1", ts: 5, seq: 5, type: "PromotionsApplied", applied: [{ promotionId: "r", name: "Kaya at 1.50", kind: "reprice", savingCents: 100, lines: [{ lineId: "l1", cents: 100 }], repriceTo: 150, merchantCents: 100, supplierCents: 0 }] } as unknown as OrderEvent;

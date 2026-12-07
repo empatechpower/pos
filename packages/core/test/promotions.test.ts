@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_PRICING, voucherWindow, priceOrder, totalsLines, allocate, promoSettlement, dividedSet, splitByItem, evaluatePromotions, recommendMechanic, proposeTarget, promotionRuns, promotionStatus, validatePromotion, zonedToEpoch, type PromoLine, type PromoMechanic, type Promotion } from "../src/index.js";
+import { DEFAULT_PRICING, voucherWindow, priceOrder, totalsLines, allocate, promoSettlement, dividedSet, splitByItem, evaluatePromotions, toOrderPromos, cleanPromotion, recommendMechanic, proposeTarget, promotionRuns, promotionStatus, validatePromotion, zonedToEpoch, type PromoLine, type PromoMechanic, type Promotion } from "../src/index.js";
 
 // Rezein Promotion Engine handbook (6 Dec 2026), section 9: the test plan's cases, with its sample prices. Totals must be exact.
 const TZ = "Asia/Singapore";
@@ -73,6 +73,65 @@ describe("B. buy X get Y", () => {
     expect(run(basket("coffee", "juice", "coke"), [p]).itemsCents).toBe(900);
     const r = run(basket("coffee", "coke"), [p]);
     expect(r).toMatchObject({ itemsCents: 700, savingCents: 0, applied: [] });
+  });
+});
+
+describe("B6. which item the discount lands on is the merchant's choice (Addendum 1, 7 Dec 2026)", () => {
+  // Crab sticks 16.00, chicken fillet 24.00, "second item 50% off". The crab sticks were rung up first; the chicken is the upsell.
+  const snack: PromoLine[] = [{ key: "crab", productId: "crab", unitCents: 1600, qty: 1 }, { key: "chicken", productId: "chicken", unitCents: 2400, qty: 1 }];
+  const second = (discountOn?: "dearest" | "added" | "cheapest" | "cashier") => promo({ kind: "bxgy", buy: 1, get: 1, percentOff: 50, freeRule: "cheapest", ...(discountOn ? { discountOn } : {}) }, { target: { productIds: ["crab", "chicken"] } });
+  const bill = (r: ReturnType<typeof run>) => 4000 - r.savingCents;
+
+  it("run 1, most expensive: 50% off the chicken, bill 28.00", () => {
+    const r = run(snack, [second("dearest")]);
+    expect(r.applied[0]!.lines).toEqual([{ key: "chicken", cents: 1200 }]);
+    expect(bill(r)).toBe(2800);
+  });
+  it("run 2, cheapest: 50% off the crab sticks, bill 32.00; a promotion saved before the addendum keeps this rule", () => {
+    const r = run(snack, [second("cheapest")]);
+    expect(r.applied[0]!.lines).toEqual([{ key: "crab", cents: 800 }]);
+    expect(bill(r)).toBe(3200);
+    expect(bill(run(snack, [second()]))).toBe(3200);
+  });
+  it("run 3, cashier selects: the tapped chicken line carries it, bill 28.00, and the choice is recorded for the ticket", () => {
+    const p = second("cashier");
+    const r = evaluatePromotions(snack, [p], { at: NOW, timeZone: TZ, picks: { [p.id]: "chicken" } });
+    expect(r.applied[0]!.lines).toEqual([{ key: "chicken", cents: 1200 }]);
+    expect(bill(r)).toBe(2800);
+    expect(r.applied[0]!.choice).toEqual({ keys: ["crab", "chicken"], picked: "chicken" });
+    expect(toOrderPromos(r, [p])[0]).toMatchObject({ pickedLineId: "chicken" });
+    // the cashier taps the crab sticks instead: the same basket, a different bill
+    const other = evaluatePromotions(snack, [p], { at: NOW, timeZone: TZ, picks: { [p.id]: "crab" } });
+    expect(other.applied[0]!.lines).toEqual([{ key: "crab", cents: 800 }]);
+    // before any tap (and on a kiosk, where nobody taps) it sits on the most expensive item; a tap on a line that left the basket is ignored
+    for (const picks of [undefined, { [p.id]: "gone" }]) {
+      const none = evaluatePromotions(snack, [p], { at: NOW, timeZone: TZ, ...(picks ? { picks } : {}) });
+      expect(none.applied[0]!.lines).toEqual([{ key: "chicken", cents: 1200 }]);
+      expect(none.applied[0]!.choice).toEqual({ keys: ["crab", "chicken"] });
+    }
+  });
+  it("the item added to trigger the reward: whichever was rung up last carries the discount", () => {
+    expect(run(snack, [second("added")]).applied[0]!.lines).toEqual([{ key: "chicken", cents: 1200 }]);
+    expect(run([...snack].reverse(), [second("added")]).applied[0]!.lines).toEqual([{ key: "crab", cents: 800 }]);
+  });
+  it("two sets: each set's dearest item carries it; with a cap of one, only one item does", () => {
+    const four: PromoLine[] = [{ key: "chicken", productId: "chicken", unitCents: 2400, qty: 2 }, { key: "crab", productId: "crab", unitCents: 1600, qty: 2 }];
+    // sets from the dearest down: (24, 24) and (16, 16)
+    expect(run(four, [second("dearest")]).savingCents).toBe(1200 + 800);
+    expect(run(four, [second("dearest")].map((p) => ({ ...p, maxPerOrder: 1 }))).savingCents).toBe(1200);
+  });
+  it("a free unit keeps Ruling 1 whatever is stored: the choice is only for a percentage off", () => {
+    const free = promo({ kind: "bxgy", buy: 1, get: 1, percentOff: 100, freeRule: "cheapest", discountOn: "dearest" }, { target: { productIds: ["crab", "chicken"] } });
+    expect(run(snack, [free]).applied[0]!.lines).toEqual([{ key: "crab", cents: 1600 }]);
+  });
+  it("the wizard understands 'second item half price' and proposes the most expensive item", () => {
+    expect(recommendMechanic("Second item half price")!.mechanic).toEqual({ kind: "bxgy", buy: 1, get: 1, percentOff: 50, freeRule: "cheapest", discountOn: "dearest" });
+    expect(recommendMechanic("2nd snack 30% off")!.mechanic).toMatchObject({ kind: "bxgy", buy: 1, get: 1, percentOff: 30, discountOn: "dearest" });
+    expect(recommendMechanic("Buy 2 get 1 free")!.mechanic).not.toHaveProperty("discountOn");
+  });
+  it("is kept through saving, and an unknown rule is refused", () => {
+    expect(cleanPromotion(second("cashier"))!.mechanic).toMatchObject({ discountOn: "cashier" });
+    expect(validatePromotion({ ...second(), mechanic: { kind: "bxgy", buy: 1, get: 1, percentOff: 50, freeRule: "cheapest", discountOn: "random" as never } })).toContain("Choose which item the discount lands on.");
   });
 });
 

@@ -407,7 +407,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       const all = (await store.eventsForOrder(a.event.orderId)).filter((e) => e.type === "PromotionsApplied");
       const at = all.findIndex((e) => e.id === a.event.id);
       const before = at > 0 ? (all[at - 1] as typeof a.event).applied : [];
-      const brief = (xs: typeof a.event.applied) => (xs ?? []).map((p) => ({ promotionId: p.promotionId, name: p.name, savingCents: p.savingCents + (p.giftCents ?? 0) }));
+      const brief = (xs: typeof a.event.applied) => (xs ?? []).map((p) => ({ promotionId: p.promotionId, name: p.name, savingCents: p.savingCents + (p.giftCents ?? 0), ...(p.pickedLineId ? { cashierPlacedOnLineId: p.pickedLineId, cashierPlacedBy: p.pickedByName ?? null } : {}) }));
       const total = (xs: typeof a.event.applied) => (xs ?? []).reduce((n, p) => n + p.savingCents + (p.giftCents ?? 0), 0);
       await audit(db, merchantId, null, "order.promotions", { orderId: a.event.orderId, by: a.event.byName ?? (a.event.deviceId === "shop" || a.event.deviceId === "server" ? a.event.deviceId : null), before: brief(before), after: brief(a.event.applied), beforeCents: total(before), afterCents: total(a.event.applied) });
     }

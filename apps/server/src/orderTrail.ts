@@ -11,7 +11,11 @@ const METHOD: Record<string, string> = { cash: "cash", credit: "member credit", 
 /** One plain line for each thing that happened to an order, with who did it where the record says. */
 export function eventTrail(events: readonly OrderEvent[], deviceName: (id: string) => string): TrailEntry[] {
   const out: TrailEntry[] = [];
+  const lineName = new Map<string, string>();
+  /** The cashier's last choice per promotion, so the same choice is listed once. */
+  const placed = new Map<string, string>();
   for (const e of events) {
+    if (e.type === "ItemAdded") lineName.set(e.lineId, e.name);
     const x = e as OrderEvent & Record<string, any>;
     const dev = deviceName(e.deviceId);
     const add = (kind: string, text: string, who = dev) => out.push({ at: e.ts, kind, text, who });
@@ -26,6 +30,14 @@ export function eventTrail(events: readonly OrderEvent[], deviceName: (id: strin
       case "OrderVoided": add("void", `Order voided · ${x.reason}`, `${x.approvedByName} (approved)`); break;
       case "DiscountApplied": add("discount", `Discount ${x.kind === "percent" ? `${x.value}%` : formatMoney(x.value)} on ${x.scope === "bill" ? "the bill" : "an item"} · ${x.reason}`, `${x.byName ?? dev}${x.approvedByName ? `, approved by ${x.approvedByName}` : ""}`); break;
       case "DiscountRemoved": add("discount", "Discount removed", x.byName ?? dev); break;
+      // "Cashier selects" promotions (Addendum 1): which item the cashier put the discount on.
+      case "PromotionsApplied":
+        for (const p of (Array.isArray(x.applied) ? x.applied : []) as Array<{ promotionId: string; name: string; pickedLineId?: string; pickedByName?: string }>) {
+          if (!p?.pickedLineId || placed.get(p.promotionId) === p.pickedLineId) continue;
+          placed.set(p.promotionId, p.pickedLineId);
+          add("discount", `${p.name}: discount placed on ${lineName.get(p.pickedLineId) ?? "an item"} (cashier's choice)`, p.pickedByName || x.byName || dev);
+        }
+        break;
       case "LinePriceOverridden": add("price", `Price set to ${formatMoney(x.unitCents)} · ${x.reason}`, `${x.byName ?? dev}${x.approvedByName ? `, approved by ${x.approvedByName}` : ""}`); break;
       case "TaxRemovalSet": add("tax", x.removed ? `Tax removed · ${x.reason}` : "Tax put back", `${x.byName ?? dev}${x.approvedByName ? `, approved by ${x.approvedByName}` : ""}`); break;
       case "LinesReady": add("kitchen", `Kitchen finished ${x.lineIds?.length ?? 0} item${x.lineIds?.length === 1 ? "" : "s"}${x.station ? ` · ${x.station}` : ""}`, x.byName ?? dev); break;
