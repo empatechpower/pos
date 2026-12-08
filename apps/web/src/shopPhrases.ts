@@ -1,6 +1,9 @@
 /** Translations for the shop's sentences. Each English phrase maps to [ms, id, zh, ja, fr, de, ta]; English is the phrase itself.
  *  Names that come from the shop's own menu (items, descriptions) are not here: they are shown as the shop wrote them. */
 export const PHRASES: Record<string, string[]> = {
+ "Make it a meal?": ["Jadikan set hidangan?", "Jadikan paket?", "升级为套餐？", "セットにしますか？", "En faire un menu ?", "Als Menü nehmen?", "செட் உணவாக மாற்றவா?"],
+ "{item} comes in a set meal too.": ["{item} juga ada dalam set hidangan.", "{item} juga tersedia dalam paket.", "{item} 也有套餐可选。", "{item} はセットでもご注文いただけます。", "{item} existe aussi en menu.", "{item} gibt es auch als Menü.", "{item} செட் உணவாகவும் கிடைக்கும்."],
+ "No thanks, just the {item}": ["Tidak, {item} sahaja", "Tidak, {item} saja", "不用了，只要{item}", "いいえ、{item}だけ", "Non merci, seulement {item}", "Nein danke, nur {item}", "வேண்டாம், {item} மட்டும்"],
  "Saved in your account": ["Disimpan dalam akaun anda", "Tersimpan di akun Anda", "已保存在您的账户中", "アカウントに保存済み", "Enregistré dans votre compte", "In Ihrem Konto gespeichert", "உங்கள் கணக்கில் சேமிக்கப்பட்டது"],
  "Table": ["Meja", "Meja", "桌子", "テーブル", "Table", "Tisch", "மேசை"],
  "Bar Tab": ["Bar", "Bar", "吧台", "バー", "Bar", "Bar", "பார்"],

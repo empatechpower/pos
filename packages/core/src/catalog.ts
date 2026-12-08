@@ -1,7 +1,7 @@
 import { validateProductStock, type ProductStock } from "./stock.js";
 import type { Cents } from "./money.js";
 import { hasBuilder, validateBuilderSpec, type BuilderSpec } from "./builder.js";
-import { OPTION_PREFIXES, PART_SEP, SPLIT_MAX_PARTS, SPLIT_MIN_PARTS, defaultSelection, type ChosenOptionInput, type OptionGroup } from "./options.js";
+import { OPTION_PREFIXES, PART_SEP, SPLIT_MAX_PARTS, SPLIT_MIN_PARTS, defaultSelection, resolveOptions, withPartDefaults, type ChosenOptionInput, type OptionGroup } from "./options.js";
 import type { Availability } from "./windows.js";
 import type { Promotion } from "./promotions.js";
 
@@ -545,6 +545,7 @@ export function validateOptions(productId: string, groups: readonly OptionGroup[
       if (!g.choices?.some((c) => c.productId)) at(`option group "${g.name}": only a set of a combo (choices that are menu items) has an allocation`);
       else if (!Number.isSafeInteger(g.allocCents) || g.allocCents < 0) at(`option group "${g.name}": the set's allocation must be an amount of 0 or more`);
     }
+    if (g.upsell !== undefined && (typeof g.upsell !== "boolean" || (g.upsell && (g.kind !== "single" || !g.choices?.some((c) => c.productId))))) at(`option group "${g.name}": only a choose-one set of a combo (choices that are menu items) can be offered as a meal`);
     gids.add(g.id);
     if (!g.name?.trim() || g.name.length > 60) at(`option group "${g.id}" needs a name of up to 60 characters`);
     if (!["single", "multi", "qty"].includes(g.kind)) at(`option group "${g.name}" has an unknown kind`);
@@ -584,6 +585,35 @@ export function validateOptions(productId: string, groups: readonly OptionGroup[
     }
     if (defaults > 1 || (defaults && g.kind !== "single")) at(`option group "${g.name}": only a choose-one group can have one default`);
     if (g.required && g.kind === "single" && !(g.choices ?? []).some((c) => !c.soldOut)) at(`"${g.name}" is required but every choice is sold out`);
+  }
+  return out;
+}
+
+/** One "Make it a meal?" offer for an item just chosen: the combo, where the item sits in it, and what it costs on top of the item. */
+export interface UpsellOffer { combo: MenuEntry; groupId: string; choiceId: string; extraCents: Cents; selection: ChosenOptionInput[] }
+
+/**
+ * Upsell combos (kickoff specification C3.17): the combos to offer when this item is added on its own. A combo offers itself through a
+ * set marked `upsell` that has the item as one of its parts. The offer starts with the item already chosen in that set and the other
+ * sets at their usual parts; `extraCents` is what that meal costs over the item alone, so the screen can say "+S$4.00". Saying no is
+ * always possible: the caller then adds the item as it would have. Nothing is offered for an item weighed or built to order, or for a
+ * combo, a part or a price that cannot be sold here right now.
+ */
+export function upsellOffers(menu: readonly MenuEntry[], item: Pick<MenuEntry, "id" | "priceCents" | "byWeight" | "builder" | "options">): UpsellOffer[] {
+  if (item.byWeight || hasBuilder(item.builder) || item.options?.some((g) => g.choices.some((c) => c.productId))) return [];
+  const out: UpsellOffer[] = [];
+  for (const combo of menu) {
+    if (combo.id === item.id || combo.soldOut || combo.byWeight || (combo.availability && combo.availability.state !== "ORDERABLE")) continue;
+    for (const g of combo.options ?? []) {
+      if (!g.upsell || g.kind !== "single") continue;
+      const c = g.choices.find((x) => x.productId === item.id && !x.soldOut);
+      if (!c) continue;
+      const selection = withPartDefaults(combo.options, [...defaultSelection(combo.options).filter((s) => s.groupId !== g.id && !s.groupId.startsWith(`${g.id}${PART_SEP}`)), { groupId: g.id, choiceId: c.id }]);
+      const r = resolveOptions(combo.options, selection);
+      if (!r.ok) continue;
+      out.push({ combo, groupId: g.id, choiceId: c.id, extraCents: combo.priceCents + r.extraCents - item.priceCents, selection });
+      break;
+    }
   }
   return out;
 }

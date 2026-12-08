@@ -252,6 +252,21 @@ describe("paying for an order with member credit", () => {
     await call("/api/catalog/products", { staff: mgr, body: { id: "teh", name: teh.name, category: teh.category, soldOut: false } });
   });
 
+  // Kickoff specification C3.17: a combo can offer itself when one of a set's items is chosen on its own ("Make it a meal?").
+  it("an upsell combo: the setting is saved with the set, served to the shop, and refused on a group that is not a set", async () => {
+    const part = (id: string, name: string) => ({ id, name, priceCents: 0, productId: id, default: true });
+    const made = await call("/api/catalog/products", { staff: mgr, body: { id: "set-up", name: "Toast Set", category: "Combos", priceCents: 400, options: [
+      { id: "main", name: "Main", kind: "single", required: true, upsell: true, choices: [part("kaya-toast", "Kaya Toast")] },
+      { id: "drink", name: "Drink", kind: "single", required: true, choices: [part("kopi", "Coffee")] },
+    ] } });
+    expect(made.status).toBe(200);
+    const served = ((await call("/api/catalog")).json.products as any[]).find((p) => p.id === "set-up");
+    expect(served.options.map((g: any) => [g.id, g.upsell ?? false])).toEqual([["main", true], ["drink", false]]);
+    const wrong = await call("/api/catalog/products", { staff: mgr, body: { id: "plain-up", name: "Plain", category: "Food", priceCents: 300, options: [{ id: "x", name: "Extras", kind: "multi", required: false, upsell: true, choices: [{ id: "egg", name: "Egg", priceCents: 50 }] }] } });
+    expect(wrong.status).toBe(400);
+    expect((await call("/api/catalog/products/set-up", { method: "DELETE", staff: mgr })).status).toBeLessThan(500);
+  });
+
   // 14 Nov handout 1.5: a part's own options are chosen inside the combo and charged on top; each set can carry its own figure; and what
   // each part sold for alone is kept on the order, so the combo's price can be shared back to its parts.
   it("a combo part with options of its own: chosen inside the combo, charged, and the shares kept with the order", async () => {

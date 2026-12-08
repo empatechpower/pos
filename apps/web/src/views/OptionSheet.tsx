@@ -12,6 +12,8 @@ interface Props {
   groups: OptionGroup[];
   /** Start from this selection (e.g. when editing); otherwise the defaults. */
   initial?: ChosenOptionInput[];
+  /** Begin a new line from these choices (a meal offered for an item just chosen). */
+  start?: ChosenOptionInput[];
   /** Start the Special request box with this text (when editing). */
   initialNote?: string;
   cta?: string;
@@ -35,8 +37,8 @@ const colourOf = (g: OptionGroup, choiceId: string) => PART_COLOURS[Math.max(0, 
  * The customise screen: choose-one groups as pills, "pick any" as toggles, extras as steppers. The total and
  * the Add button follow the same rules the server applies, so what is shown is what is charged.
  */
-export function OptionSheet({ name, description, photoUrl, baseCents, groups, initial, initialNote, cta = "Add to bag", notes, kiosk, till, onAdd, onClose }: Props) {
-  const [sel, setSelRaw] = useState<ChosenOptionInput[]>(initial ?? defaultSelection(groups));
+export function OptionSheet({ name, description, photoUrl, baseCents, groups, initial, start, initialNote, cta = "Add to bag", notes, kiosk, till, onAdd, onClose }: Props) {
+  const [sel, setSelRaw] = useState<ChosenOptionInput[]>(initial ?? start ?? defaultSelection(groups));
   // A set meal: choosing a part brings in that part's own options (the burger's extra cheese), each with its usual starting choice.
   const setSel = (f: (cur: ChosenOptionInput[]) => ChosenOptionInput[]) => setSelRaw((cur) => withPartDefaults(groups, f(cur)));
   const shown = useMemo(() => shownGroups(groups, sel), [groups, sel]);

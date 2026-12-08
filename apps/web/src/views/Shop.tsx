@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { bySubcategory, subcategoryKey, buildTicketLines, couponWorth, cleanNote, comboSaving, defaultSelection, formatMoney, hasBuilder, isCombo, menuFor, optionLines, priceBuild, priceRange, quoteOrder, readableOn, resolveOptions, type BuildInput, type BusinessConfig, type Catalog, type ChosenOptionInput, type MenuEntry, type ShopStatus } from "@pos/core";
+import { upsellOffers, type UpsellOffer, bySubcategory, subcategoryKey, buildTicketLines, couponWorth, cleanNote, comboSaving, defaultSelection, formatMoney, hasBuilder, isCombo, menuFor, optionLines, priceBuild, priceRange, quoteOrder, readableOn, resolveOptions, type BuildInput, type BusinessConfig, type Catalog, type ChosenOptionInput, type MenuEntry, type ShopStatus } from "@pos/core";
 import { OptionSheet } from "./OptionSheet";
 import { BuilderSheet } from "./BuilderSheet";
 import { RollMoney } from "./RollMoney";
@@ -505,7 +505,11 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
   const bagKey = useRef(bagKeyFor(table)).current;
   const saved = useRef(loadBag(bagKey)).current;
   const [bag, setBag] = useState<BagLine[]>(saved?.bag ?? []);
-  const [picking, setPicking] = useState<MenuEntry | null>(null);
+  const [picking, setPickingRaw] = useState<MenuEntry | null>(null);
+  // "Make it a meal?": the combos offered for an item just chosen, and the choices a chosen meal starts from.
+  const [meal, setMeal] = useState<{ item: MenuEntry; offers: UpsellOffer[]; then: () => void } | null>(null);
+  const [pickStart, setPickStart] = useState<ChosenOptionInput[] | undefined>(undefined);
+  const setPicking = (m: MenuEntry | null) => { setPickStart(undefined); setPickingRaw(m); };
   const [promo, setPromo] = useState<AppliedPromo | null>(null);
   const stores = useStores();
   // A brand's own address with no outlet in it (rezein.com/sgd/soi19) opens on its list of outlets, when it has more than one.
@@ -734,6 +738,8 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
   const ctx = { outletId: info.outletId ?? info.outletName, channelId, member: !!member };
   // Items sold by weight are weighed at the till only: not offered here.
   const menu = useMemo(() => menuFor(catalog, ctx).filter((m) => !m.byWeight), [catalog, info.outletId, info.outletName, channelId, !!member]);
+  // An item that a combo offers itself for is first asked about ("Make it a meal?"); saying no carries on as the customer meant.
+  const choose = (m: MenuEntry, then: () => void) => { const offers = upsellOffers(menu, m); if (offers.length) setMeal({ item: m, offers, then }); else then(); };
   const byId = useMemo(() => new Map(menu.map((m) => [m.id, m])), [menu]);
   const channel = channels.find((c) => c.id === channelId);
   const categories = useMemo(() => ["All", ...new Set(menu.map((m) => m.category))], [menu]);
@@ -1320,11 +1326,11 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
             const hasOpts = !!m.options?.length || hasBuilder(m.builder) || bag.some((l) => l.productId === m.id && !!l.note);
             const card = (
               <div key={m.id} className={`sc ${n ? "in" : ""} ${m.soldOut ? "out" : ""}`}>
-                <div className="sc-photo" onClick={() => { if (!m.soldOut) setPicking(m); }}>
+                <div className="sc-photo" onClick={() => { if (!m.soldOut) choose(m, () => setPicking(m)); }}>
                   {img ? <img src={img} alt="" loading="lazy" /> : <span className="sc-noimg" />}
                   {n > 0 && <span className="sc-badge">×{n} {tx("in bag")}</span>}
                 </div>
-                <div className="sc-main" onClick={() => { if (!m.soldOut) setPicking(m); }}>
+                <div className="sc-main" onClick={() => { if (!m.soldOut) choose(m, () => setPicking(m)); }}>
                   <b>{itemName(m)}</b>
                   <span className="muted">{m.description ?? m.subcategory ?? m.category}</span>
                   <span className="sc-price">{m.soldOut ? "Sold out" : cardPrice(m, isCombo(m.options) ? comboSaving(m.priceCents, m.options, (id) => menu.find((x) => x.id === id)?.priceCents ?? null) : 0)}{!m.soldOut && m.listPriceCents !== undefined && <em className="bcrs-badge" title={tx("Member price")}>{tx("Member price")} · <s>{formatMoney(m.listPriceCents)}</s></em>}{!m.soldOut && m.bcrs && <em className="bcrs-badge"><Icon name="can" size={11} />+{config.pricing.bcrsDepositCents}c BCRS Deposit</em>}</span>
@@ -1335,7 +1341,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
                       // The same capsule for every item in the bag. With choices (Hot / Iced, extras) the + opens the chooser again and the − takes one off the last one added.
                       <span className="sc-step"><button className="minus" aria-label={`Fewer ${m.name}`} onClick={() => (hasOpts ? fewerOf(m) : addSimple(m, -1))}>−</button><b>{n}</b><button className="plus" aria-label={`More ${m.name}`} onClick={() => (hasOpts ? setPicking(m) : addSimple(m, 1))}>+</button></span>
                     ) : (
-                      <button className="sc-add" aria-label={`Add ${m.name}`} onClick={() => (hasOpts ? setPicking(m) : addSimple(m, 1))}>+</button>
+                      <button className="sc-add" aria-label={`Add ${m.name}`} onClick={() => choose(m, () => (hasOpts ? setPicking(m) : addSimple(m, 1)))}>+</button>
                     )}
                   </div>
                 )}
@@ -1967,6 +1973,24 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
       {storesOpen && stores && <StoresSheet stores={stores} currentId={info.outletId} onClose={() => setStoresOpen(false)} onPick={(id) => { try { sessionStorage.setItem("pos.outlet", id); } catch { /* ignore */ } window.location.href = MERCHANT_BASE ? `${MERCHANT_BASE}/${encodeURIComponent(id.toLowerCase())}` : `/shop?outlet=${encodeURIComponent(id)}`; }} />}
       {langSheet}
       {tableDialog}
+      {meal && (
+        <div className="popup-back" onClick={(e) => { if (e.target === e.currentTarget) setMeal(null); }}>
+          <div className="popup-wrap">
+            <div className="popup-card" role="dialog" aria-modal="true" aria-label={tx("Make it a meal?")}>
+              <h3>{tx("Make it a meal?")}</h3>
+              <p className="lead">{tx("{item} comes in a set meal too.", { item: itemName(meal.item) })}</p>
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {meal.offers.map((o) => (
+                  <button key={o.combo.id} className="opt-cta" onClick={() => { setPickingRaw(o.combo); setPickStart(o.selection); setMeal(null); }}>
+                    {itemName(o.combo)} · {o.extraCents >= 0 ? `+${formatMoney(o.extraCents)}` : formatMoney(o.combo.priceCents)}
+                  </button>
+                ))}
+                <button className="secondary" onClick={() => { const go = meal.then; setMeal(null); go(); }}>{tx("No thanks, just the {item}", { item: itemName(meal.item) })}</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
       {picking && hasBuilder(picking.builder) && (
         <BuilderSheet
           name={itemName(picking)}
@@ -1986,6 +2010,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
           photoUrl={photo(picking)}
           baseCents={picking.priceCents}
           groups={picking.options ?? []}
+          start={pickStart}
           onClose={() => setPicking(null)}
           onAdd={(sel, note) => { addLine(picking, sel, 1, note); setPicking(null); }}
         />

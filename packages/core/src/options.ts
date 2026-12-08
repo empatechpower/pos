@@ -81,6 +81,11 @@ export interface OptionGroup {
    * reports only: it never changes what the customer pays. Without one, the combo's price is shared by what the parts sell for alone.
    */
   allocCents?: Cents;
+  /**
+   * Combos: offer this combo when one of this set's items is added on its own (kickoff specification C3.17, "Make it a Meal?"). The
+   * customer or cashier may always say no and keep the single item.
+   */
+  upsell?: boolean;
   /** Set by `shownGroups` on a combo part's own group: the part it belongs to. */
   partOf?: string;
   choices: OptionChoice[];
@@ -102,7 +107,7 @@ export function shownGroups(groups: readonly OptionGroup[] | undefined, sel: rea
     for (const c of g.choices) {
       if (!c.partOptions?.length || !sel.some((s) => s.groupId === g.id && s.choiceId === c.id)) continue;
       for (const sub of c.partOptions) {
-        const { variant: _v, split: _s, allocCents: _a, ...rest } = sub;
+        const { variant: _v, split: _s, allocCents: _a, upsell: _u, ...rest } = sub;
         out.push({ ...rest, id: [g.id, c.id, sub.id].join(PART_SEP), name: `${c.name}: ${sub.name}`, partOf: c.productId ?? c.id, choices: sub.choices.map(({ partOptions: _p, aloneCents: _c, taxGroup: _t, ...x }) => x) });
       }
     }

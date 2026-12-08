@@ -38,7 +38,7 @@ import { ChecksBoard, SplitDialog } from "../till/Split";
 import { askForBill, courseProgress, fireNextCourse, isSeatedOrder, mergeTables, tableInfo, transferTable } from "../till/tableOps";
 import { RefundPanel } from "./RefundPanel";
 import { BuilderSheet } from "./BuilderSheet";
-import { groupedBuild, hasBuilder, priceBuild, type BuildInput, type StoredBuild } from "@pos/core";
+import { groupedBuild, hasBuilder, priceBuild, upsellOffers, type BuildInput, type StoredBuild, type UpsellOffer } from "@pos/core";
 import { simulatePayment, usePaySound } from "../paySound";
 
 const startOfDay = () => new Date().setHours(0, 0, 0, 0);
@@ -299,6 +299,9 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   }
 
   const [picking, setPicking] = useState<MenuEntry | null>(null);
+  // "Make it a meal?": the combos offered for an item just tapped, and the choices a chosen meal starts from.
+  const [meal, setMeal] = useState<{ item: MenuEntry; offers: UpsellOffer[] } | null>(null);
+  const [pickStart, setPickStart] = useState<ChosenOptionInput[] | undefined>(undefined);
   /** The bag line whose choices are being changed (hot to iced, an extra added). */
   const [editing, setEditing] = useState<BagLine | null>(null);
 
@@ -556,7 +559,9 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   // An item with options (hot or cold, extras...) or a build-your-own item asks first; a plain one goes straight in.
   // An item sold by weight is weighed first (its price is per kg); anything else as before.
   const [weighing, setWeighing] = useState<MenuEntry | null>(null);
-  const add = (item: MenuEntry) => (splitLocked() ? notify(SPLIT_LOCKED) : item.byWeight ? setWeighing(item) : item.options?.length || hasBuilder(item.builder) ? setPicking(item) : addWith(item, []));
+  const addAsItIs = (item: MenuEntry) => { setPickStart(undefined); return item.byWeight ? setWeighing(item) : item.options?.length || hasBuilder(item.builder) ? setPicking(item) : addWith(item, []); };
+  // An item that a combo offers itself for is first asked about ("Make it a meal?"); saying no adds the item as usual.
+  const add = (item: MenuEntry) => { if (splitLocked()) return notify(SPLIT_LOCKED); const offers = upsellOffers(menu, item); return offers.length ? setMeal({ item, offers }) : addAsItIs(item); };
   /** A weighed item: its own line (every weighing is a separate line), quantity 1, at the weight times the price per kg. */
   const addWeighed = (item: MenuEntry, grams: number, manual: boolean) => {
     if (splitLocked()) return notify(SPLIT_LOCKED);
@@ -1310,6 +1315,19 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       {dialog === "invoice" && <InvoiceDialog title={`Invoice · ${linked?.queueNumber ? `Order ${linked.queueNumber}` : spot && channel.kind === "dine_in" ? spot : "New order"}`} lines={invoiceLines()} onClose={() => setDialog(null)} />}
       {dialog === "giftcards" && <GiftCardDialog canSwitch={hasPerm(staff, "wallet.refund")} onClose={() => setDialog(null)} />}
       {dialog === "handover" && <HandoverDialog find={findForHandover} onHandOver={handOver} onClose={() => setDialog(null)} />}
+      {meal && (
+        <ProtoModal title="Make it a meal?" onClose={() => setMeal(null)}>
+          <p className="muted">{meal.item.name} is part of {meal.offers.length === 1 ? "a set meal" : "these set meals"}. The customer can have the meal, or just the {meal.item.name}.</p>
+          <div className="actions" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
+            {meal.offers.map((o) => (
+              <button key={o.combo.id} className="primary" onClick={() => { setPickStart(o.selection); setPicking(o.combo); setMeal(null); }}>
+                {o.combo.name} · {o.extraCents >= 0 ? `+${formatMoney(o.extraCents)}` : formatMoney(o.combo.priceCents)}
+              </button>
+            ))}
+            <button id="noMeal" onClick={() => { const it = meal.item; setMeal(null); addAsItIs(it); }}>No meal, just the {meal.item.name}</button>
+          </div>
+        </ProtoModal>
+      )}
       {weighing && <WeighDialog item={weighing} perKgCents={unitOf(weighing, 0).unitCents} onWeighed={(g, manual) => { addWeighed(weighing, g, manual); setWeighing(null); }} onClose={() => setWeighing(null)} />}
       {dialog === "tax" && <TaxDialog name={config.pricing.taxName ?? "GST"} current={taxOff} onSet={(t) => setTaxOff(t && taxApprover ? { ...t, approver: taxApprover } : t)} onClose={() => setDialog(null)} />}
       {dialog === "fee" && <FeeDialog fees={fees} subtotalCents={unfeed.subtotal - unfeed.couponDiscount - unfeed.discountCents} onAdd={(kind, value, label) => setFees((cur) => [...cur, { id: newId(), kind, value, label }])} onRemove={(id) => setFees((cur) => cur.filter((f) => f.id !== id))} onClose={() => setDialog(null)} />}
@@ -1567,6 +1585,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
           description={picking.description}
           baseCents={picking.priceCents}
           groups={picking.options!}
+          start={pickStart}
           onClose={() => setPicking(null)}
           onAdd={(sel) => {
             addWith(picking, sel);

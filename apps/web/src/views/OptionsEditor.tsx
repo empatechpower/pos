@@ -87,6 +87,7 @@ export function OptionsEditor({ product, catalog, onSave, onClose }: Props) {
         variant: rest.kind === "single" && rest.required && rest.variant ? true : undefined,
         // Splitting into parts is for choose-one and choose-any groups that are not the item's size; only a size sets its own number of parts.
         allocCents: rest.choices.some((c) => c.productId) ? rest.allocCents : undefined,
+        upsell: rest.upsell && rest.kind === "single" && rest.choices.some((c) => c.productId) ? true : undefined,
         split: rest.split && rest.kind !== "qty" && !(rest.kind === "single" && rest.required && rest.variant) && !rest.choices.some((c) => c.productId) ? rest.split : undefined,
         choices: rest.choices.map((c) => ({ ...c, name: c.name.trim(), default: rest.kind === "single" && rest.required ? c.default : undefined, splitParts: rest.kind === "single" && rest.required && rest.variant && anySplit ? c.splitParts : undefined })),
       };
@@ -179,6 +180,13 @@ export function OptionsEditor({ product, catalog, onSave, onClose }: Props) {
                 </div>
               )}
               {slot && <div className="muted oe-note">Customer picks one. The ● part is what they get unless they change it. One part only = a fixed part. If a part has options of its own (Hot or Iced, extra cheese), the customer chooses them here inside the combo.</div>}
+              {slot && g.kind === "single" && (
+                <div className="oe-row">
+                  <label title="When a customer or cashier picks one of this slot's items on its own, they are asked whether to make it this combo, with the extra price shown. They can always say no and keep the single item.">
+                    <input type="checkbox" checked={!!g.upsell} onChange={(e) => patch(gi, (x) => ({ ...x, upsell: e.target.checked || undefined }))} /> Offer this combo when one of these items is chosen on its own ("Make it a meal?")
+                  </label>
+                </div>
+              )}
               {slot && (
                 <div className="oe-row">
                   <label title="For reports only: how much of the combo's price belongs to this slot (Main S$7, Side S$3, Drink S$2). It never changes what the customer pays. Leave empty and the combo's price is shared by what the parts sell for alone.">

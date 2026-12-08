@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { menuFor, optionPriceKey, consumptionPlan, productMix, variantMix, optionLines, shownGroups, withPartDefaults, comboAllocation, comboPartsMix, comboSaving, defaultSelection, isCombo, resolveOptions, splitComboLine, validateCatalog, withComboAvailability, type Catalog, type OptionGroup, type OrderState } from "../src/index.js";
+import { upsellOffers, menuFor, optionPriceKey, consumptionPlan, productMix, variantMix, optionLines, shownGroups, withPartDefaults, comboAllocation, comboPartsMix, comboSaving, defaultSelection, isCombo, resolveOptions, splitComboLine, validateCatalog, withComboAvailability, type Catalog, type OptionGroup, type OrderState } from "../src/index.js";
 
 const slot = (id: string, name: string, choices: Array<[string, string, number, boolean?]>): OptionGroup => ({
   id, name, kind: "single", required: true,
@@ -330,5 +330,64 @@ describe("combo allocation: a set whose parts have no price of their own (kickof
     ] };
     // Main 700, Sides 301 split 151 / 150 (the earlier part wins the odd cent); the 1 cent short of 1000 goes by standalone price, to the burger.
     expect(comboAllocation(line).map((p) => p.cents)).toEqual([699, 151, 150]);
+  });
+});
+
+describe("upsell combos: Make it a meal? (kickoff specification C3.17)", () => {
+  const shop = (over: Partial<OptionGroup> = {}): Catalog => ({
+    version: 1, defaultPricebookId: "std",
+    products: [
+      { id: "beef", name: "Beef Burger", category: "Burgers" }, { id: "chicken", name: "Chicken Burger", category: "Burgers", options: [{ id: "x", name: "Extras", kind: "multi", required: false, choices: [{ id: "ch", name: "Cheese", priceCents: 100 }] }] },
+      { id: "fries", name: "Fries", category: "Sides" }, { id: "coke", name: "Coke", category: "Drinks" },
+      { id: "meal", name: "Burger Meal", category: "Combos", options: [
+        { id: "main", name: "Main", kind: "single", required: true, upsell: true, choices: [{ id: "b", name: "Beef Burger", priceCents: 0, productId: "beef", default: true }, { id: "c", name: "Chicken Burger", priceCents: 50, productId: "chicken" }], ...over },
+        { id: "side", name: "Side", kind: "single", required: true, choices: [{ id: "f", name: "Fries", priceCents: 0, productId: "fries" }] },
+        { id: "drink", name: "Drink", kind: "single", required: true, choices: [{ id: "k", name: "Coke", priceCents: 0, productId: "coke" }] },
+      ] },
+    ],
+    pricebooks: [{ id: "std", name: "Standard", missing: "hide", prices: { beef: 900, chicken: 950, fries: 300, coke: 250, meal: 1300 } }],
+    channels: [], assignments: [],
+  });
+  const menu = (c = shop()) => menuFor(withComboAvailability(c), { outletId: "EV", channelId: "" });
+  const item = (id: string, c = shop()) => menu(c).find((m) => m.id === id)!;
+
+  it("offers the meal for an item in the marked set, with the item already chosen and the price on top", () => {
+    const [o, ...rest] = upsellOffers(menu(), item("beef"));
+    expect(rest).toEqual([]);
+    expect(o!.combo.id).toBe("meal");
+    expect(o!.extraCents).toBe(400); // 13.00 for the meal, 9.00 for the burger alone
+    expect(o!.selection).toEqual(expect.arrayContaining([{ groupId: "main", choiceId: "b" }, { groupId: "side", choiceId: "f" }, { groupId: "drink", choiceId: "k" }]));
+  });
+
+  it("chooses the item that was tapped, not the set's usual one, and counts its upcharge", () => {
+    const [o] = upsellOffers(menu(), item("chicken"));
+    expect(o!.selection).toContainEqual({ groupId: "main", choiceId: "c" });
+    expect(o!.selection).not.toContainEqual({ groupId: "main", choiceId: "b" });
+    expect(o!.extraCents).toBe(1300 + 50 - 950);
+    expect(resolveOptions(o!.combo.options, o!.selection).ok).toBe(true);
+  });
+
+  it("offers nothing for an item in a set that is not marked, or for the combo itself", () => {
+    expect(upsellOffers(menu(), item("fries"))).toEqual([]);
+    expect(upsellOffers(menu(), item("meal"))).toEqual([]);
+  });
+
+  it("offers nothing when the set is not marked at all", () => {
+    const c = shop({ upsell: undefined });
+    expect(upsellOffers(menu(c), item("beef", c))).toEqual([]);
+  });
+
+  it("offers nothing when the combo is sold out, or the item is sold out inside it", () => {
+    const a = shop(); a.products.find((p) => p.id === "meal")!.soldOut = true;
+    expect(upsellOffers(menu(a), item("beef", a))).toEqual([]);
+    const b = shop(); b.products.find((p) => p.id === "coke")!.soldOut = true; // the only drink: the meal cannot be made
+    expect(upsellOffers(menu(b), item("beef", b))).toEqual([]);
+  });
+
+  it("only a choose-one set of a combo can be marked", () => {
+    const c = shop();
+    c.products.find((p) => p.id === "chicken")!.options![0]!.upsell = true;
+    expect(validateCatalog(c).join(" ")).toMatch(/can be offered as a meal/);
+    expect(validateCatalog(shop())).toEqual([]);
   });
 });

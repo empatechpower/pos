@@ -15,8 +15,8 @@ const label = (c: OptionChoice) => (c.prefix ? `${PREFIX_LABEL[c.prefix]} ${c.na
  * priced buttons, then one tab per modifier group with its rule, its choices as tiles, and the price with Cancel and Add pinned to the foot.
  * The selection is checked and priced by the same call the server uses, so what is shown is what is charged.
  */
-export function TillOptions({ name, description, baseCents, groups, initial, onAdd, onClose }: { name: string; description?: string; baseCents: number; groups: OptionGroup[]; /** The line's present choices, when changing them. */ initial?: ChosenOptionInput[]; onAdd: (selection: ChosenOptionInput[]) => void; onClose: () => void }) {
-  const [sel, setSelRaw] = useState<ChosenOptionInput[]>(initial ?? defaultSelection(groups));
+export function TillOptions({ name, description, baseCents, groups, initial, start, onAdd, onClose }: { name: string; description?: string; baseCents: number; groups: OptionGroup[]; /** The line's present choices, when changing them. */ initial?: ChosenOptionInput[]; /** Begin a new line from these choices (a meal offered for an item just tapped). */ start?: ChosenOptionInput[]; onAdd: (selection: ChosenOptionInput[]) => void; onClose: () => void }) {
+  const [sel, setSelRaw] = useState<ChosenOptionInput[]>(initial ?? start ?? defaultSelection(groups));
   // A set meal: choosing a part brings in that part's own options (the burger's extra cheese), each with its usual starting choice.
   const setSel = (f: (cur: ChosenOptionInput[]) => ChosenOptionInput[]) => setSelRaw((cur) => withPartDefaults(groups, f(cur)));
   const shown = useMemo(() => shownGroups(groups, sel), [groups, sel]);
