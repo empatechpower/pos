@@ -119,7 +119,7 @@ export function quoteOrder(catalog: Catalog, config: BusinessConfig, ctx: PriceC
     if (m) lines.push({ productId: m.id, name: m.name, unitCents: 0, qty: g.qty, pointsExempt: true, bcrs: !!m.bcrs, ...(m.bcrs && containersPer(m.bcrsUnits) > 1 ? { bcrsUnits: containersPer(m.bcrsUnits) } : {}), key: `q${lines.length}`, promoGift: g.promotionId, options: [] });
   }
   const fulfilment = fulfilmentOf(channel.kind);
-  const priced = priceOrder({ lines: lines.map((l) => ({ name: l.name, unitCents: l.unitCents, qty: l.qty, promoCents: promo.lines[l.key]?.savingCents, pointsExempt: l.pointsExempt, bcrs: l.bcrs, bcrsUnits: l.bcrsUnits, taxInclusive: l.taxInclusive, taxGroup: l.taxGroup })), fulfilment, serviceCharge: channel.serviceCharge, points: points ?? null, coupon: coupon ?? null, promoCents: promo.savingCents, ...(voucherCents ? { voucherCents } : {}), config: config.pricing });
+  const priced = priceOrder({ lines: lines.map((l) => ({ name: l.name, unitCents: l.unitCents, qty: l.qty, promoCents: promo.lines[l.key]?.savingCents, pointsExempt: l.pointsExempt, bcrs: l.bcrs, bcrsUnits: l.bcrsUnits, taxInclusive: l.taxInclusive, taxGroup: l.taxGroup, options: l.options })), fulfilment, serviceCharge: channel.serviceCharge, points: points ?? null, coupon: coupon ?? null, promoCents: promo.savingCents, ...(voucherCents ? { voucherCents } : {}), config: config.pricing });
   return { ok: true, channel, fulfilment, lines, priced, promos };
 }
 

@@ -4,6 +4,7 @@ import type { Db } from "./db/pool.js";
 import { createEnrollmentCode } from "./devices.js";
 import { ensureDefaultOutlet } from "./tenant.js";
 import { getMerchant, listMerchants, saveMerchant, shopPath } from "./tenants.js";
+import { DEFAULT_KEEP_MONTHS, MAX_KEEP_MONTHS, cleanKeepMonths, keepMonths, setKeepMonths } from "./retention.js";
 
 /**
  * Rezein's own screen for putting a merchant in (TengSern asked for multi-tenant on 1 Dec 2026; this replaces doing it from the
@@ -41,7 +42,9 @@ export function registerPlatform(app: FastifyInstance, d: PlatformDeps) {
     const owners = new Map((await db.query("SELECT merchant_id, count(*)::int AS n FROM staff WHERE role='owner' AND active GROUP BY 1")).rows.map((r) => [r.merchant_id as string, Number(r.n)]));
     // Who last verified each merchant's tax setup, and when (Contract Addendum 2.5). Nothing else about a merchant's books shows here.
     const verified = new Map((await db.query("SELECT DISTINCT ON (merchant_id) merchant_id, verified_by, firm, to_char(verified_on,'YYYY-MM-DD') AS verified_on FROM tax_verifications ORDER BY merchant_id, recorded_at DESC, id DESC")).rows.map((r) => [r.merchant_id as string, { by: r.verified_by as string, firm: (r.firm as string | null) ?? null, on: r.verified_on as string }]));
-    return (await listMerchants(db)).map((m) => ({ ...m, path: shopPath(m), rewardsLive: !!d.setRewards, devices: counts.get(m.id) ?? 0, owners: owners.get(m.id) ?? 0, running: d.running(m.id), taxVerified: verified.get(m.id) ?? null }));
+    // The merchant's storage tier: how many months its documents are kept before the monthly review deletes them (six unless raised).
+    const kept = new Map((await db.query("SELECT merchant_id, value FROM merchant_settings WHERE key='retention.months'")).rows.map((r) => [r.merchant_id as string, cleanKeepMonths(r.value) ?? DEFAULT_KEEP_MONTHS]));
+    return (await listMerchants(db)).map((m) => ({ ...m, keepMonths: kept.get(m.id) ?? DEFAULT_KEEP_MONTHS, path: shopPath(m), rewardsLive: !!d.setRewards, devices: counts.get(m.id) ?? 0, owners: owners.get(m.id) ?? 0, running: d.running(m.id), taxVerified: verified.get(m.id) ?? null }));
   };
 
   app.get("/api/platform/merchants", { preHandler: admin }, async () => ({ first: firstId, merchants: await view(), startsByItself: d.several() }));
@@ -68,6 +71,20 @@ export function registerPlatform(app: FastifyInstance, d: PlatformDeps) {
     if (typeof b.rewards === "boolean" && b.rewards !== m.rewards) await d.setRewards?.(m.id, b.rewards);
     await audit(db, firstId, who(req).id, "platform.merchant_changed", { merchant: m.id, ...b });
     return { ok: true, merchant: await getMerchant(db, m.id) };
+  });
+
+  // A merchant's storage tier (owner, 8 Dec 2026): documents are kept six months unless Rezein raises the period for that merchant.
+  app.put<{ Params: { id: string }; Body: { months?: number } | undefined }>("/api/platform/merchants/:id/storage", { preHandler: admin }, async (req, reply) => {
+    // The first merchant has no row in the merchants list, but its documents follow the same rule.
+    const m = req.params.id === firstId ? { id: firstId } : await getMerchant(db, req.params.id);
+    if (!m) return reply.code(404).send({ error: "not_found" });
+    const months = cleanKeepMonths(req.body?.months);
+    if (months === null) return reply.code(400).send({ error: "invalid", problems: [`Documents are kept for ${DEFAULT_KEEP_MONTHS} to ${MAX_KEEP_MONTHS} whole months.`] });
+    const before = await keepMonths(db, m.id);
+    await setKeepMonths(db, m.id, months);
+    await audit(db, firstId, who(req).id, "platform.storage_tier", { merchant: m.id, from: before, to: months });
+    await audit(db, m.id, null, "retention.period", { from: before, to: months });
+    return { ok: true, keepMonths: months };
   });
 
   // The merchant's first owner. The PIN is typed here by the person setting the merchant up and is kept only as a hash.

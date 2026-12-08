@@ -408,7 +408,9 @@ export function menuFor(catalog: Catalog, ctx: PriceContext): MenuEntry[] {
         const alone = partPrice?.priceCents;
         // The part's own options, at the prices of the list the part itself is sold under here. An item cut into parts (a pizza in halves) is not split inside a combo.
         const own = bookOptions(part.options ?? [], part.id, partPrice ? books!.get(partPrice.pricebookId) : book).filter((x) => !x.split);
-        return { ...c, ...(alone !== undefined ? { aloneCents: alone } : {}), ...(own.length ? { partOptions: own } : {}) };
+        // The tax group the part's own item is sold under here, for countries that tax a set part by part.
+        const partTax = taxGroupFor(catalog, part, { pricebookId: partPrice?.pricebookId ?? r.pricebookId, channelId: ctx.channelId }) ?? STANDARD_TAX;
+        return { ...c, ...(alone !== undefined ? { aloneCents: alone } : {}), ...(own.length ? { partOptions: own } : {}), taxGroup: partTax };
       }) } : g));
     }
     out.push(e);

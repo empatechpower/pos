@@ -6,6 +6,7 @@ import { formatMoney, cleanRewards, pointsForPaid, stampsForOrder, outletPricebo
 import { canDo, permissionsOf, PERMISSION_OPTIONS, loadRolePermissions, rolePermissions, saveRolePermissions, setRolePermissions, CASHIER_TOPUP_LIMIT_CENTS, audit, checkStaffPin, authenticate, authenticateAgent, can, createAgent, createConnectCode, redeemConnectCode, createStaff, listAgents, login, loginByPhone, logout, normalisePhone, setStaffPhone, recentAudit, revokeAgent, type Permission, type Role, type Staff, checkStaffBy, customRoles, setCustomRoles } from "./auth.js";
 import type { CatalogStore, ChangeResult, PgCatalogStore } from "./catalog.js";
 import type { Db } from "./db/pool.js";
+import { retentionView, runMonthlyReview } from "./retention.js";
 import { adjustTo, topupBonusCents, sweepLapsed, balanceOf, cleanCreditRules, creditBlockedFor, creditExemptIds, creditFrozen, creditSpendable, creditState, loadCreditRules, refund, saveCreditRules, setCreditExempt, setCreditFrozen, spend, topUp, writeOffLapsed } from "./ledger.js";
 import { authenticateDevice, createEnrollmentCode, enroll, markPrintPoll, setSmsNumber, issueStreamTicket, listDevices, redeemStreamTicket, revokeDevice, type Device, approveDevice, activeDevices, addPairedDevice, deviceLimit, resetPending, CLEAR_SITE, DeviceLimitReached, reportedVersion } from "./devices.js";
 import { BrandStore } from "./brand.js";
@@ -1386,6 +1387,8 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   registerDiscountPolicy(app, { db, merchantId, needs });
   registerOrderTrail(app, { db, merchantId, store, needs, kds, print });
   if (db) registerHubRelay(app, { db, merchantId, needsDevice });
+  // What is kept and for how long, for the merchant to read. The period itself is Rezein's to set (the storage tier).
+  if (db) app.get("/api/retention", { preHandler: needs("audit.read") }, async () => retentionView(db, merchantId));
   if (db && platform?.adminCodes.length) registerPlatform(app, { db, firstId: merchantId, needs, ...platform });
   if (db && terminals) registerTerminals(app, terminals, terminalDeps!);
   if (kds) {
@@ -1412,6 +1415,8 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     const sweep = () => {
       void sweepLapsed(db, merchantId).then((r) => { if (r.wallets) app.log.info({ wallets: r.wallets, cents: r.cents }, "lapsed credit written off"); }).catch(() => undefined);
       void members?.sweepExpiredPoints().then((r) => { if (r.members) app.log.info(r, "lapsed points written off"); }).catch(() => undefined);
+      // The monthly review of stored documents (owner, 8 Dec 2026): it does its work on the first check of each month and nothing after.
+      void runMonthlyReview(db, merchantId).then((r) => { if (r) app.log.info(r, "monthly storage review"); }).catch(() => undefined);
     };
     const first = setTimeout(sweep, 60_000); first.unref();
     const hourly = setInterval(sweep, 3_600_000); hourly.unref();

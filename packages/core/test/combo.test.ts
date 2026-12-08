@@ -320,3 +320,15 @@ describe("combos", () => {
     });
   });
 });
+
+describe("combo allocation: a set whose parts have no price of their own (kickoff specification C3.15)", () => {
+  it("splits that set's allocation equally between its parts, and still adds up exactly", () => {
+    const line = { qty: 1, unitCents: 1000, options: [
+      { group: "Main", name: "Burger", qty: 1, priceCents: 0, productId: "burger", aloneCents: 900, setCents: 700 },
+      { group: "Sides", name: "Sauce", qty: 1, priceCents: 0, productId: "sauce", aloneCents: 0, setCents: 301 },
+      { group: "Sides", name: "Dip", qty: 1, priceCents: 0, productId: "dip", aloneCents: 0, setCents: 301 },
+    ] };
+    // Main 700, Sides 301 split 151 / 150 (the earlier part wins the odd cent); the 1 cent short of 1000 goes by standalone price, to the burger.
+    expect(comboAllocation(line).map((p) => p.cents)).toEqual([699, 151, 150]);
+  });
+});

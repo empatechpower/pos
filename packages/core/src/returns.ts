@@ -96,7 +96,7 @@ export function simulateReturn(order: OrderState, asks: readonly ReturnAsk[], ca
   const priced = kept.length
     ? priceOrder({
         lines: [
-          ...kept.map((k) => ({ name: k.name, unitCents: k.unitCents, qty: k.qty, promoCents: promo.lines[k.key]?.savingCents, pointsExempt: k.line.pointsExempt, bcrs: k.line.bcrs, bcrsUnits: k.line.bcrsUnits, taxInclusive: k.line.taxInclusive, taxGroup: k.line.taxGroup, ...(k.line.serviceCharge !== undefined ? { serviceCharge: k.line.serviceCharge } : {}) })),
+          ...kept.map((k) => ({ name: k.name, unitCents: k.unitCents, qty: k.qty, promoCents: promo.lines[k.key]?.savingCents, pointsExempt: k.line.pointsExempt, bcrs: k.line.bcrs, bcrsUnits: k.line.bcrsUnits, taxInclusive: k.line.taxInclusive, taxGroup: k.line.taxGroup, ...(k.line.options ? { options: k.line.options } : {}), ...(k.line.serviceCharge !== undefined ? { serviceCharge: k.line.serviceCharge } : {}) })),
           ...gifts.map((g) => { const e = menuOf(home).get(g.productId); return { name: g.name, unitCents: 0, qty: g.qty, pointsExempt: true, bcrs: !!e?.bcrs, ...(e?.bcrs && containersPer(e.bcrsUnits) > 1 ? { bcrsUnits: containersPer(e.bcrsUnits) } : {}) }; }),
         ],
         fulfilment: order.fulfilment, serviceCharge: order.serviceCharge, promoCents: promo.savingCents, config: config.pricing,

@@ -1,5 +1,6 @@
 import { type Cents, percentOf } from "./money.js";
-import { roundTotal, type RoundingRule } from "./taxPacks.js";
+import { roundTotal, type ComboTax, type RoundingRule } from "./taxPacks.js";
+import { comboAllocation, isComboPart, type ChosenOption } from "./options.js";
 
 /**
  * Price engine. Ported from the Bailey & Patch prototype rules (all in integer cents).
@@ -38,6 +39,8 @@ export interface PricingConfig {
   taxName?: string;
   rounding?: RoundingRule;
   taxRemovable?: boolean;
+  /** From the country's pack: a set meal taxed as one supply ("single", also when missing) or part by part ("components"). */
+  comboTax?: ComboTax;
   /** From the country's pack: the steps an outlet may round a payment to. And the outlet's own choice by tender: { cash: 5 }. */
   roundingSteps?: number[];
   tenderRounding?: Record<string, number>;
@@ -69,6 +72,8 @@ export interface PricedLine {
   taxInclusive?: boolean;
   /** Which tax group this line belongs to (see `taxGroups`). Default: the GST rate. */
   taxGroup?: string;
+  /** The line's chosen options. Only read for a set meal where the country taxes it part by part: each part's share and tax group come from here. */
+  options?: readonly ChosenOption[];
   /**
    * Set on a line sold through another dining channel than the order's (one item take away on a dine-in order): whether THAT channel
    * carries the service charge. Missing = the line follows the order. (Handout section 6: service charge on service channels only.)
@@ -163,20 +168,44 @@ export function depositContainers(l: { name: string; qty: number; bcrs?: boolean
 
 /**
  * Tax, per group. Prices that EXCLUDE tax have it added on top (rate x base). Prices that INCLUDE tax contain it already: the tax portion is
- * gross x rate / (1 + rate), shown but never added (S$30.00 including 9% GST holds S$2.48 of tax). The deposit is never taxed. The bill
+ * gross x rate / (1 + rate), shown but never added (S$30.00 including 9% GST holds S$2.48 of tax). The deposit is never taxed: it is not
+ * a tax and is never part of the taxable amount, for a single item or a set. The bill
  * discount and the service charge are shared between the lines in proportion to what each line is worth, so every cent is accounted for.
  */
+/**
+ * The amounts one line is taxed on, by tax group. Almost always one piece: the whole line under its own group. A set meal in a country that
+ * taxes sets part by part ("components") gives one piece per part: the part's allocated share of what the set was charged (`comboAllocation`,
+ * which adds up exactly to the line) under the tax group that part's own item is sold under. A part with no group kept at the sale (sold
+ * before this existed) stays under the set's group. Whether the price includes tax is the set's own: it is one price.
+ */
+function taxPieces(l: PricedLine, cfg: PricingConfig): Array<{ group: string; cents: Cents }> {
+  const whole = [{ group: l.taxGroup ?? DEFAULT_TAX_GROUP, cents: l.unitCents * l.qty }];
+  if (cfg.comboTax !== "components" || !l.options?.some(isComboPart) || l.unitCents * l.qty <= 0) return whole;
+  const parts = l.options.filter(isComboPart);
+  const shares = comboAllocation(l);
+  if (shares.length !== parts.length) return whole;
+  return parts.map((o, i) => ({ group: o.taxGroup ?? l.taxGroup ?? DEFAULT_TAX_GROUP, cents: shares[i]!.cents }));
+}
+
 function taxOf(lines: PricedLine[], subtotal: Cents, service: Cents, discount: Cents, cfg: PricingConfig): { added: Cents; included: Cents; taxes: TaxLine[] } {
   if (!cfg.gstOn || subtotal <= 0) return { added: 0, included: 0, taxes: [] };
   const buckets = new Map<string, { group: string; inclusive: boolean; gross: Cents; own: Cents }>();
   for (const l of lines) {
-    const group = l.taxGroup ?? DEFAULT_TAX_GROUP;
     const inclusive = l.taxInclusive ?? cfg.taxInclusive ?? false;
-    const key = `${group}|${inclusive ? "i" : "x"}`;
-    const b = buckets.get(key) ?? { group, inclusive, gross: 0, own: 0 };
-    b.gross += l.unitCents * l.qty;
-    b.own += Math.min(Math.max(0, Math.round(l.promoCents ?? 0)), l.unitCents * l.qty);
-    buckets.set(key, b);
+    const gross = l.unitCents * l.qty;
+    const own = Math.min(Math.max(0, Math.round(l.promoCents ?? 0)), gross);
+    let ownLeft = own;
+    const pieces = taxPieces(l, cfg);
+    pieces.forEach((piece, i) => {
+      const key = `${piece.group}|${inclusive ? "i" : "x"}`;
+      const b = buckets.get(key) ?? { group: piece.group, inclusive, gross: 0, own: 0 };
+      // The line's own promotion share follows its parts by value; the last part takes the rounding remainder.
+      const mine = i === pieces.length - 1 ? ownLeft : gross > 0 ? Math.min(ownLeft, Math.round((own * piece.cents) / gross)) : 0;
+      ownLeft -= mine;
+      b.gross += piece.cents;
+      b.own += mine;
+      buckets.set(key, b);
+    });
   }
   // Share the discount and the service charge across the buckets by value; the last bucket takes the rounding remainder.
   const list = [...buckets.values()];

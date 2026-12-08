@@ -1,4 +1,5 @@
 import type { Cents } from "./money.js";
+import type { ChosenOption } from "./options.js";
 import { DEFAULT_PRICING, containersPer, priceOrder, type PricingConfig } from "./pricing.js";
 import { shareProRata } from "./tab.js";
 
@@ -26,6 +27,8 @@ export interface TabLineIn {
   bcrsUnits?: number;
   taxInclusive?: boolean;
   taxGroup?: string;
+  /** The line's chosen options, for a set meal taxed part by part. */
+  options?: readonly ChosenOption[];
   /** What promotions took off this line (its allocated share, frozen on the round's order). The line is worth its price less this. */
   promoCents?: Cents;
   /** Shared between these people (Share this item). Empty or missing = not shared. */
@@ -81,7 +84,7 @@ export interface TabBill {
 export function tabBill(lines: readonly TabLineIn[], opts: TabOpts, couponCents = 0): TabBill {
   const cfg = opts.pricing ?? DEFAULT_PRICING;
   const r = priceOrder({
-    lines: lines.filter((l) => l.qty > 0).map((l) => ({ name: l.name, unitCents: l.unitCents, qty: l.qty, bcrs: l.bcrs ?? false, ...(l.bcrsUnits ? { bcrsUnits: l.bcrsUnits } : {}), taxInclusive: l.taxInclusive, taxGroup: l.taxGroup })),
+    lines: lines.filter((l) => l.qty > 0).map((l) => ({ name: l.name, unitCents: l.unitCents, qty: l.qty, bcrs: l.bcrs ?? false, ...(l.bcrsUnits ? { bcrsUnits: l.bcrsUnits } : {}), taxInclusive: l.taxInclusive, taxGroup: l.taxGroup, ...(l.options ? { options: l.options } : {}) })),
     fulfilment: "dine_in",
     serviceCharge: opts.serviceCharge,
     coupon: couponCents > 0 ? { amountCents: couponCents, minSpendCents: 0 } : null,

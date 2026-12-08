@@ -222,7 +222,7 @@ export class TabService {
     const promoOf = (o: NonNullable<(typeof rounds)[number]["order"]>) => { const m = new Map<string, number>(); for (const p of o.promos ?? []) for (const s of p.lines) m.set(s.lineId, (m.get(s.lineId) ?? 0) + s.cents); return m; };
     const toLines = (rs: typeof rounds): TabLineIn[] => rs.filter((r) => r.order && r.order.stage !== "cancelled").flatMap((r) => { const promo = promoOf(r.order!); return r.order!.lines.filter((l) => l.qty > 0).map((l) => ({
       lineId: l.lineId, round: r.roundNo, name: l.name, unitCents: l.unitCents, qty: l.qty, ownerId: r.participantId, bcrs: !!l.bcrs, ...(l.bcrsUnits ? { bcrsUnits: l.bcrsUnits } : {}),
-      ...(l.taxInclusive !== undefined ? { taxInclusive: l.taxInclusive } : {}), ...(l.taxGroup ? { taxGroup: l.taxGroup } : {}),
+      ...(l.taxInclusive !== undefined ? { taxInclusive: l.taxInclusive } : {}), ...(l.taxGroup ? { taxGroup: l.taxGroup } : {}), ...(l.options ? { options: l.options } : {}),
       ...(promo.get(l.lineId) ? { promoCents: promo.get(l.lineId)! } : {}),
       ...(shares.get(l.lineId)?.length ? { sharedWith: shares.get(l.lineId)! } : {}),
     })); });

@@ -265,7 +265,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   const promoByLine = new Map(Object.entries(promo.lines).map(([key, v]) => [orderLineId(key), v.savingCents]));
   const promoSets = promo.applied.filter((a) => a.set && a.set.length > 0).map((a) => ({ name: a.name, lineIds: [...a.set!.map(orderLineId), ...bag.filter((b) => b.promoGift === a.promotionId).map((b) => b.sent?.lineId ?? b.key)] })).filter((k) => k.lineIds.length > 1);
   const priceInput = {
-    lines: bag.map((b) => ({ name: b.item.name, unitCents: effUnit(b), qty: b.qty, promoCents: promo.lines[b.key]?.savingCents, pointsExempt: b.item.pointsExempt, bcrs: !!b.item.bcrs, bcrsUnits: b.item.bcrsUnits, taxInclusive: b.item.taxInclusive, taxGroup: b.item.taxGroup, ...lineService(b) })),
+    lines: bag.map((b) => ({ name: b.item.name, unitCents: effUnit(b), qty: b.qty, promoCents: promo.lines[b.key]?.savingCents, pointsExempt: b.item.pointsExempt, bcrs: !!b.item.bcrs, bcrsUnits: b.item.bcrsUnits, taxInclusive: b.item.taxInclusive, taxGroup: b.item.taxGroup, options: b.options, ...lineService(b) })),
     fulfilment,
     serviceCharge: channel.serviceCharge,
     promoCents: promo.savingCents,
@@ -825,7 +825,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     setHeld((cur) => [...cur.filter((x) => x.id !== id), ...mine]);
     setBag(h.bag); setBillDiscounts(h.billDiscounts); setOrderNote(h.orderNote); setChosenChannel(h.channelId); setSpot(h.spot); setPax(h.pax); setCustomerId(h.customerId); setOrderId(h.orderId ?? null); setFees(h.fees ?? []); setTaxOff(h.taxOff ?? null); setPayView(false); setFlash(null); setView("order");
   };
-  const heldTotal = (h: HeldOrder) => priceOrder({ lines: h.bag.map((b) => ({ name: b.item.name, unitCents: effUnit(b), qty: b.qty, pointsExempt: b.item.pointsExempt, bcrs: !!b.item.bcrs, bcrsUnits: b.item.bcrsUnits, taxInclusive: b.item.taxInclusive, taxGroup: b.item.taxGroup })), fulfilment: fulfilmentOf((channels.find((c) => c.id === h.channelId) ?? channel).kind), serviceCharge: (channels.find((c) => c.id === h.channelId) ?? channel).serviceCharge, config: config.pricing }).total;
+  const heldTotal = (h: HeldOrder) => priceOrder({ lines: h.bag.map((b) => ({ name: b.item.name, unitCents: effUnit(b), qty: b.qty, pointsExempt: b.item.pointsExempt, bcrs: !!b.item.bcrs, bcrsUnits: b.item.bcrsUnits, taxInclusive: b.item.taxInclusive, taxGroup: b.item.taxGroup, options: b.options })), fulfilment: fulfilmentOf((channels.find((c) => c.id === h.channelId) ?? channel).kind), serviceCharge: (channels.find((c) => c.id === h.channelId) ?? channel).serviceCharge, config: config.pricing }).total;
   const cancelOrder = () => {
     if (splitLocked()) return notify("This bill is split into checks. Refund any payments and clear the split before cancelling.");
     if (orderId) {

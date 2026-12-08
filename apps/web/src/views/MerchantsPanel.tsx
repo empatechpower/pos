@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { ADDRESS_CURRENCIES } from "@pos/core";
 import { staffFetch } from "../auth";
 
-interface Merchant { id: string; name: string; outletName: string; mode: string; host: string; currency: string; path: string; active: boolean; rewards?: boolean; rewardsLive?: boolean; devices: number; owners: number; running: boolean; taxVerified?: { by: string; firm: string | null; on: string } | null }
+interface Merchant { id: string; name: string; outletName: string; mode: string; host: string; currency: string; path: string; active: boolean; rewards?: boolean; rewardsLive?: boolean; devices: number; owners: number; running: boolean; keepMonths?: number; taxVerified?: { by: string; firm: string | null; on: string } | null }
 const MODES: Array<[string, string]> = [["fastServe", "Quick service (pay first)"], ["restaurant", "Table service (pay after)"], ["delivery", "Delivery"]];
 
 /**
@@ -62,6 +62,12 @@ export function MerchantsPanel() {
     setMsg("res" in r && r.res.ok ? `Rewards for ${m.name} are switched ${m.rewards ? "off" : "on"}${m.rewardsLive && m.running ? "" : ". This takes effect when its shop next starts"}${m.rewards ? "." : ". The shop's owner sets the rules in Settings."}` : "That could not be changed.");
     void load();
   });
+  // The storage tier: how long this merchant's documents are kept before the monthly review deletes them (owner, 8 Dec 2026).
+  const setStorage = (m: Merchant, months: number) => run(async () => {
+    const r = await staffFetch(`/api/platform/merchants/${m.id}/storage`, { method: "PUT", body: { months } });
+    setMsg("res" in r && r.res.ok ? `${m.name}'s documents are now kept for ${months} months. The monthly review deletes anything older.` : "That could not be saved.");
+    void load();
+  });
   const ok = /^[a-z0-9][a-z0-9-]{1,39}$/.test(f.id) && f.name.trim() && f.outletName.trim() && (!f.host || f.host.includes("."));
 
   return (
@@ -89,6 +95,11 @@ export function MerchantsPanel() {
             <button className="secondary sm" disabled={busy} onClick={() => setOwner({ for: m.id, code: "", name: "", pin: "" })}>Add an owner</button>
             <button className="secondary sm" disabled={busy || !m.active} onClick={() => void deviceCode(m)}>Code for first device</button>
             <button className="secondary sm" disabled={busy} title="Points, stamp card and welcome gifts. The shop's owner then sets the rules in Settings." onClick={() => void toggleRewards(m)}>{m.rewards ? "Rewards: on" : "Rewards: off"}</button>
+            <label className="muted" title="How long delivery slips and other stored documents are kept. A review once a month deletes anything older. Audit records are never deleted.">Documents kept{" "}
+              <select aria-label={`Documents kept for ${m.name}`} disabled={busy} value={m.keepMonths ?? 6} onChange={(e) => void setStorage(m, Number(e.target.value))}>
+                {[...new Set([6, 12, 24, 36, 60, 84, 120, m.keepMonths ?? 6])].sort((a, b) => a - b).map((n) => <option key={n} value={n}>{n === 6 ? "6 months (standard)" : n % 12 === 0 ? `${n / 12} year${n === 12 ? "" : "s"}` : `${n} months`}</option>)}
+              </select>
+            </label>
             <button className="secondary sm" disabled={busy} onClick={() => void toggle(m)}>{m.active ? "Switch off" : "Switch on"}</button>
           </div>
         </div>

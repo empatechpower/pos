@@ -40,6 +40,8 @@ export interface OptionChoice {
    */
   aloneCents?: Cents;
   partOptions?: OptionGroup[];
+  /** Combos, filled in when the menu is served: the tax group the part's own item is sold under here ("default" = the standard rate). */
+  taxGroup?: string;
   /** In a variant group (a size): how many parts an item of this size is cut into, when it differs from the split group's own number (a small cake in 4, a large one in 8). */
   splitParts?: number;
 }
@@ -101,7 +103,7 @@ export function shownGroups(groups: readonly OptionGroup[] | undefined, sel: rea
       if (!c.partOptions?.length || !sel.some((s) => s.groupId === g.id && s.choiceId === c.id)) continue;
       for (const sub of c.partOptions) {
         const { variant: _v, split: _s, allocCents: _a, ...rest } = sub;
-        out.push({ ...rest, id: [g.id, c.id, sub.id].join(PART_SEP), name: `${c.name}: ${sub.name}`, partOf: c.productId ?? c.id, choices: sub.choices.map(({ partOptions: _p, aloneCents: _c, ...x }) => x) });
+        out.push({ ...rest, id: [g.id, c.id, sub.id].join(PART_SEP), name: `${c.name}: ${sub.name}`, partOf: c.productId ?? c.id, choices: sub.choices.map(({ partOptions: _p, aloneCents: _c, taxGroup: _t, ...x }) => x) });
       }
     }
   }
@@ -146,6 +148,8 @@ export interface ChosenOption {
   /** Combos, kept as they were at the sale: what this part sold for alone, and its set's allocation. The combo's price is shared back to the parts from these (`comboAllocation`). */
   aloneCents?: Cents;
   setCents?: Cents;
+  /** Combos, kept as it was at the sale: the tax group this part's own item was sold under ("default" = the standard rate). Used where the country taxes a set part by part. */
+  taxGroup?: string;
   /** A choice made for one part of a combo (the burger's extra cheese): that part's item. */
   partOf?: string;
   /** Kept as they were at the sale: what this choice cost the shop, and the stock it used, for one unit of it. */
@@ -287,7 +291,7 @@ function resolveFlat(groups: readonly OptionGroup[] | undefined, input: readonly
       const free = freeBy.get(g.id)?.get(c.id) ?? 0;
       const ps = split?.get(c.id);
       const price = ps ? shares[splitChoices.indexOf(c)]! : c.priceCents;
-      options.push({ group: g.name, name: c.name, qty: q, priceCents: price, ...(c.productId ? { productId: c.productId } : {}), ...(c.productId && !g.partOf && c.aloneCents !== undefined ? { aloneCents: c.aloneCents } : {}), ...(c.productId && !g.partOf && g.allocCents !== undefined ? { setCents: g.allocCents } : {}), ...(g.partOf ? { partOf: g.partOf } : {}), ...(c.costCents ? { costCents: c.costCents } : {}), ...(c.uses?.length ? { uses: c.uses } : {}), ...(free ? { freeQty: free } : {}), ...(c.prefix ? { prefix: c.prefix } : {}), ...(g.variant ? { variant: true } : {}), ...(ps ? { parts: ps, ofParts: n } : {}) });
+      options.push({ group: g.name, name: c.name, qty: q, priceCents: price, ...(c.productId ? { productId: c.productId } : {}), ...(c.productId && !g.partOf && c.aloneCents !== undefined ? { aloneCents: c.aloneCents } : {}), ...(c.productId && !g.partOf && g.allocCents !== undefined ? { setCents: g.allocCents } : {}), ...(c.productId && !g.partOf && c.taxGroup ? { taxGroup: c.taxGroup } : {}), ...(g.partOf ? { partOf: g.partOf } : {}), ...(c.costCents ? { costCents: c.costCents } : {}), ...(c.uses?.length ? { uses: c.uses } : {}), ...(free ? { freeQty: free } : {}), ...(c.prefix ? { prefix: c.prefix } : {}), ...(g.variant ? { variant: true } : {}), ...(ps ? { parts: ps, ofParts: n } : {}) });
       extra += price * (q - free);
       keyParts.push(`${g.id}:${c.id}:${q}${ps ? `@${ps.join(".")}/${n}` : ""}`);
     }
@@ -434,7 +438,8 @@ export const isComboPart = (o: Pick<ChosenOption, "productId" | "partOf">): bool
 
 /**
  * Combo allocation (14 Nov handout 1.5, the one method): what was charged for a combo line, shared back to its parts for reporting.
- *  - Each set first receives its set allocation, split inside the set by what its chosen parts sell for alone.
+ *  - Each set first receives its set allocation, split inside the set by what its chosen parts sell for alone (equally when none of
+ *    them has a price: kickoff specification C3.15).
  *  - Any difference from what was charged (upgrades, the parts' own options, a combo price that differs from the sets' figures) is
  *    spread over all the parts by what they sell for alone.
  *  - Shares are whole cents rounded by largest remainder, so they add up exactly to the charge. Earlier parts win a tie.
@@ -451,14 +456,15 @@ export function comboAllocation(line: { qty: number; unitCents: Cents; options?:
   if (weights.every((w) => w === 0)) weights = parts.map((o) => Math.max(1, o.qty));
   const all = weights.reduce((n, w) => n + w, 0);
   // Each set's figure (for every unit of the line), split inside the set by the parts' own prices.
-  const sets = new Map<string, { cents: Cents; weight: number }>();
+  const sets = new Map<string, { cents: Cents; weight: number; units: number }>();
   parts.forEach((o, i) => {
     if (o.setCents === undefined) return;
-    const x = sets.get(o.group) ?? { cents: Math.max(0, o.setCents) * line.qty, weight: 0 };
+    const x = sets.get(o.group) ?? { cents: Math.max(0, o.setCents) * line.qty, weight: 0, units: 0 };
     x.weight += weights[i]!;
+    x.units += Math.max(1, o.qty);
     sets.set(o.group, x);
   });
-  const first = parts.map((o, i) => { const x = o.setCents === undefined ? undefined : sets.get(o.group); return x ? (x.weight > 0 ? (x.cents * weights[i]!) / x.weight : 0) : 0; });
+  const first = parts.map((o, i) => { const x = o.setCents === undefined ? undefined : sets.get(o.group); return x ? (x.weight > 0 ? (x.cents * weights[i]!) / x.weight : (x.cents * Math.max(1, o.qty)) / x.units) : 0; });
   const difference = charged - first.reduce((n, x) => n + x, 0);
   let exact = first.map((x, i) => x + (difference * weights[i]!) / all);
   if (exact.some((x) => x < 0)) exact = weights.map((w) => (charged * w) / all);
