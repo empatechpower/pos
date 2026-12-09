@@ -42,7 +42,7 @@ export async function reconcileOrderStock(db: Db, merchantId: string, outletId: 
     const want = new Map<string, number>();
     if (order.stage !== "cancelled") {
       for (const l of order.lines) {
-        for (const u of consumptionPlan(catalog, { productId: l.productId, qty: Math.max(0, l.qty), options: l.options, build: l.build })) want.set(`${l.lineId}|${u.itemId}`, -u.qty);
+        for (const u of consumptionPlan(catalog, { productId: l.productId, qty: Math.max(0, l.qty), options: l.options, build: l.build, ...(l.weight ? { weight: l.weight } : {}) })) want.set(`${l.lineId}|${u.itemId}`, -u.qty);
       }
     }
     for (const key of new Set([...have.keys(), ...want.keys()])) {

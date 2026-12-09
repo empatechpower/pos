@@ -562,7 +562,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   const addAsItIs = (item: MenuEntry) => { setPickStart(undefined); return item.byWeight ? setWeighing(item) : item.options?.length || hasBuilder(item.builder) ? setPicking(item) : addWith(item, []); };
   // An item that a combo offers itself for is first asked about ("Make it a meal?"); saying no adds the item as usual.
   const add = (item: MenuEntry) => { if (splitLocked()) return notify(SPLIT_LOCKED); const offers = upsellOffers(menu, item); return offers.length ? setMeal({ item, offers }) : addAsItIs(item); };
-  /** A weighed item: its own line (every weighing is a separate line), quantity 1, at the weight times the price per kg. */
+  /** A weighed item: its own line (weighings are never grouped, even at the same weight), quantity 1, at the weight times the price per kg. */
   const addWeighed = (item: MenuEntry, grams: number, manual: boolean) => {
     if (splitLocked()) return notify(SPLIT_LOCKED);
     const u = unitOf(item, 0);
@@ -570,8 +570,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   };
   const change = (key: string, d: number) => {
     if (splitLocked()) return notify(SPLIT_LOCKED);
-    // A weighed line is one weighing: another one is weighed as its own line; taking it off removes it.
-    if (d > 0 && bag.find((l) => l.key === key)?.weight) return notify("Weigh it again to add more: each weighing is its own line.");
+    // A weighed line: +1 means another pack of exactly that weight (TengSern, 9 Dec 2026). A different weight is weighed as its own line.
     setBag((cur) => cur.map((l) => (l.key === key ? { ...l, qty: l.qty + d } : l)).filter((l) => l.qty > 0));
   };
 

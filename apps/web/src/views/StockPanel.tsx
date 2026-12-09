@@ -108,6 +108,16 @@ function StockEditor({ product, items, onSave }: { product: Product; items: Item
           <option value="recipe">Ingredients (made from a recipe)</option>
         </select>
       </label>
+      {product.byWeight && basis !== "none" && (() => {
+        const chosen = items.find((i) => i.id === itemId);
+        return (
+          <p className="muted" style={{ fontSize: 13 }}>
+            {basis === "finished"
+              ? <>This item is sold by weight, so its stock is counted in <b>grams</b> (1 kg = 1000): a sale of 0.452 kg takes 452 off. Choose a stock item whose unit is g, and enter counts and deliveries in grams.{chosen && !/^(g|gram|grams)$/i.test(chosen.unit) ? <b style={{ color: "var(--danger, #b00020)" }}> {chosen.name} is counted in {chosen.unit}: change it to g, or choose another.</b> : null}</>
+              : <>This item is sold by weight, so the recipe is what <b>one kilogram</b> uses. A sale of 0.452 kg takes 45.2% of each ingredient, rounded to its whole unit.</>}
+          </p>
+        );
+      })()}
       {basis === "finished" && (
         <label className="field">Stock item
           <select value={itemId} onChange={(e) => setItemId(e.target.value)}><option value="">Choose…</option>{items.map((i) => <option key={i.id} value={i.id}>{i.name}</option>)}</select>

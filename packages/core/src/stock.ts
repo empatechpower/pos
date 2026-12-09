@@ -62,8 +62,12 @@ const merge = (uses: StockUse[]): StockUse[] => {
 /**
  * The single consumption plan for one order line: the product's own use, plus the use of every product it links to (combo parts, linked and
  * build-your-own options), plus what each chosen option uses itself (a variant's or a mapped modifier's), all multiplied by the line's quantity. Totals are merged per stock item, so each element deducts exactly once.
+ *
+ * Sold by weight (TengSern, 9 Dec 2026): the line's weight, not its quantity, is how much was sold. Finished Stock: the stock item is
+ * counted in grams and the line uses its grams, times its quantity (packs of that weight). Made From Recipe: the recipe is what ONE
+ * KILOGRAM uses, so the line uses that in proportion to its weight (rounded to the stock item's whole unit), times its quantity.
  */
-export function consumptionPlan(catalog: Pick<Catalog, "products">, line: { productId: string; qty: number; options?: readonly ChosenOption[]; build?: Pick<StoredBuild, "selections"> }): StockUse[] {
+export function consumptionPlan(catalog: Pick<Catalog, "products">, line: { productId: string; qty: number; options?: readonly ChosenOption[]; build?: Pick<StoredBuild, "selections">; weight?: { grams: number } }): StockUse[] {
   if (!(line.qty > 0)) return [];
   const byId = new Map(catalog.products.map((p) => [p.id, p]));
   const uses: StockUse[] = [];
@@ -71,7 +75,10 @@ export function consumptionPlan(catalog: Pick<Catalog, "products">, line: { prod
     const p = productId ? byId.get(productId) : undefined;
     for (const u of unitUse(p)) uses.push({ itemId: u.itemId, qty: u.qty * times });
   };
-  add(line.productId, line.qty);
+  const own = byId.get(line.productId);
+  const grams = own?.byWeight && line.weight && line.weight.grams > 0 ? line.weight.grams : 0;
+  if (grams) for (const u of unitUse(own)) uses.push({ itemId: u.itemId, qty: (own!.stock?.basis === "finished" ? grams : Math.round((u.qty * grams) / 1000)) * line.qty });
+  else add(line.productId, line.qty);
   for (const o of line.options ?? []) {
     if (o.productId) add(o.productId, line.qty * Math.max(1, o.qty));
     // What the choice itself uses, as it was set at the sale: a larger size's extra ingredients, an add-on's, or (negative) what a "No" leaves out.
@@ -82,7 +89,7 @@ export function consumptionPlan(catalog: Pick<Catalog, "products">, line: { prod
 }
 
 /** The plan for a whole order: every line's plan, merged. */
-export function orderConsumption(catalog: Pick<Catalog, "products">, lines: ReadonlyArray<{ productId: string; qty: number; options?: readonly ChosenOption[]; build?: Pick<StoredBuild, "selections"> }>): StockUse[] {
+export function orderConsumption(catalog: Pick<Catalog, "products">, lines: ReadonlyArray<{ productId: string; qty: number; options?: readonly ChosenOption[]; build?: Pick<StoredBuild, "selections">; weight?: { grams: number } }>): StockUse[] {
   return merge(lines.flatMap((l) => consumptionPlan(catalog, l)));
 }
 

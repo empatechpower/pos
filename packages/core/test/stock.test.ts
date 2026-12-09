@@ -21,6 +21,21 @@ describe("stock", () => {
     expect(consumptionPlan(catalog, { productId: "kaya", qty: 0 })).toEqual([]);
   });
 
+  it("sold by weight: stock comes down by the weight, times the quantity, never by the quantity alone (TengSern, 9 Dec 2026)", () => {
+    const rice: Product = { id: "rice", name: "Loose Rice", category: "Rice", byWeight: true, stock: { basis: "finished", itemId: "rice-g" } };
+    const nuts: Product = { id: "nuts", name: "Nut Mix", category: "Nuts", byWeight: true, stock: { basis: "recipe", recipe: [{ itemId: "almond", qty: 600 }, { itemId: "cashew", qty: 400 }, { itemId: "bag", qty: 1 }] } };
+    const cat = { products: [rice, nuts, coke] };
+    // Finished stock is counted in grams: 0.452 kg takes 452; two packs of that weight (+1 on the line) take 904.
+    expect(consumptionPlan(cat, { productId: "rice", qty: 1, weight: { grams: 452 } })).toEqual([{ itemId: "rice-g", qty: 452 }]);
+    expect(consumptionPlan(cat, { productId: "rice", qty: 2, weight: { grams: 452 } })).toEqual([{ itemId: "rice-g", qty: 904 }]);
+    // A recipe is what one kilogram uses: 0.250 kg takes a quarter of each ingredient, rounded to its whole unit (a quarter of one bag rounds to none).
+    expect(consumptionPlan(cat, { productId: "nuts", qty: 1, weight: { grams: 250 } })).toEqual([{ itemId: "almond", qty: 150 }, { itemId: "cashew", qty: 100 }]);
+    expect(consumptionPlan(cat, { productId: "nuts", qty: 3, weight: { grams: 1000 } })).toEqual([{ itemId: "almond", qty: 1800 }, { itemId: "cashew", qty: 1200 }, { itemId: "bag", qty: 3 }]);
+    // Two separate weighings of the same item are two lines, and the order's use is their sum.
+    expect(orderConsumption(cat, [{ productId: "rice", qty: 1, weight: { grams: 452 } }, { productId: "rice", qty: 1, weight: { grams: 1210 } }])).toEqual([{ itemId: "rice-g", qty: 1662 }]);
+    // A weight on an item that is not sold by weight is ignored: it is counted by the piece as before.
+    expect(consumptionPlan(cat, { productId: "coke", qty: 2, weight: { grams: 452 } })).toEqual([{ itemId: "coke-can", qty: 2 }]);
+  });
   it("a combo's shell never consumes; the chosen part deducts its own product's stock, once", () => {
     const line = { productId: "meal", qty: 2, options: [{ group: "Drink", name: "Coke", qty: 1, priceCents: 0, productId: "coke" }] };
     expect(consumptionPlan(catalog, line)).toEqual([{ itemId: "coke-can", qty: 2 }]);

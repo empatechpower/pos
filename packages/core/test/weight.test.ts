@@ -33,4 +33,10 @@ describe("sold by weight", () => {
     expect(quoteOrder(catalog, config, { outletId: "EV", channelId: "take-away" }, [{ productId: "banana", qty: 1 }], null, null)).toMatchObject({ ok: false, error: "unavailable", productId: "banana" });
     expect(quoteOrder(catalog, config, { outletId: "EV", channelId: "take-away" }, [{ productId: "kopi", qty: 1 }], null, null).ok).toBe(true);
   });
+  it("the weight is its own value on the line; the quantity is how many packs of that weight (TengSern, 9 Dec 2026)", () => {
+    expect(weightText({ grams: 452, perKgCents: 320 })).toBe("0.452 kg x S$3.20/kg");
+    expect(weightText({ grams: 452, perKgCents: 320 }, 1)).toBe("0.452 kg x S$3.20/kg");
+    expect(weightText({ grams: 452, perKgCents: 320 }, 2)).toBe("2 x 0.452 kg x S$3.20/kg");
+    expect(weightText({ grams: 452, perKgCents: 320, manual: true }, 3)).toBe("3 x 0.452 kg x S$3.20/kg (typed)");
+  });
 });

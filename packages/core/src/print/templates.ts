@@ -83,7 +83,7 @@ export function receipt(order: OrderState, config: BusinessConfig, ctx: PrintCon
     const what = (l.options ?? []).filter((o) => o.variant).map((o) => o.name).join(" ") || ctx.categoryOf?.[l.productId] || "";
     b.push({ t: "cols", left: `  ${what}`.trimEnd() || " ", right: `${String(l.qty).padStart(3)}  ${money(l.unitCents * l.qty - (rp.byLine.get(l.lineId) ?? 0)).padStart(9)}` });
     if (rp.byLine.get(l.lineId)) b.push({ t: "text", text: `  Promotion price (usual ${money(l.unitCents)} each)` });
-    if (l.weight) b.push({ t: "text", text: `  ${weightText(l.weight)}` });
+    if (l.weight) b.push({ t: "text", text: `  ${weightText(l.weight, l.qty)}` });
     if (opts.printModifiers) {
       // Options sit under the item, marked with a dash (leading spaces would be collapsed when wrapping). Free ones print by name, never as S$0.00.
       if (l.build) {
@@ -312,7 +312,7 @@ export function kitchenTicket(order: OrderState, ctx: PrintContext, opts: Kitche
   for (const l of lines) {
     // The item is big and bold. Its choices (Hot, Iced, Big) are plain and smaller. A customer's special request stays big and bold so it is not missed.
     b.push({ t: "text", text: `${l.qty} x ${l.name}`, bold: true, size: 2 });
-    if (l.weight) b.push({ t: "text", text: `- ${kg(l.weight.grams)} kg`, size: 1.4 });
+    if (l.weight) b.push({ t: "text", text: `- ${kg(l.weight.grams)} kg${l.qty > 1 ? " each" : ""}`, size: 1.4 });
     if (l.build) {
       for (const o of buildTicketLines(l.build, false, formatMoney)) b.push({ t: "text", text: o.startsWith("  ") ? `- ${o.trim()}` : o, size: 1.4 });
       for (const o of optionLines(l.options).filter((x) => x.startsWith("Note: "))) b.push({ t: "text", text: `- ${o}`, bold: true, size: 2 });

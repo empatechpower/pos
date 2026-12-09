@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { PRESETS, findByBarcode, findPriceColumns, mapItemColumns, newId, parseCsv, rowsToItems } from "@pos/core";
 import { buildApp } from "../src/app.js";
 import { createStaff } from "../src/auth.js";
@@ -291,5 +291,25 @@ describe("the container deposit when an import renames items (kickoff specificat
     expect((await deposit())["Lemon Tea"]).toBe(false);
     // The answer applies only to items that lost BCRS from the name: nothing else is switched off.
     expect((await deposit())["Cola 330ml BCRS"]).toBe(true);
+  });
+});
+
+describe("stock for an item sold by weight (TengSern, 9 Dec 2026)", () => {
+  it("comes down by the weight sold, times the quantity, and goes back when a pack is taken off", async () => {
+    const banana = ((await menu()).products as any[]).find((p) => p.name === "Banana");
+    // Its stock item is counted in grams; 40 kg arrive.
+    expect((await call("/api/inventory/banana-g", { method: "PUT", body: { name: "Banana (loose)", unit: "g" }, ...as(mgr) })).status).toBe(200);
+    expect((await call("/api/catalog/products", { body: { id: banana.id, name: banana.name, category: banana.category, stock: { basis: "finished", itemId: "banana-g" } }, ...as(mgr) })).status).toBe(200);
+    expect((await call("/api/inventory/banana-g/movements", { body: { reason: "receive", qty: 40_000 }, ...as(mgr) })).json).toMatchObject({ ok: true, onHand: 40_000 });
+    // One weighing of 0.452 kg, and a second line of two packs of 1.210 kg each (+1 pressed on that line).
+    const orderId = newId(); const e = (x: object) => ({ id: `w${++n}`, orderId, deviceId: till.id, ts: Date.now(), seq: n, ...x });
+    const w = (grams: number) => ({ grams, perKgCents: 320 });
+    expect((await call("/api/sync/push", { body: { events: [
+      e({ type: "OrderOpened", fulfilment: "takeaway", channelId: "take-away", channelName: "Take away", serviceCharge: false, queueNumber: `W${n}` }),
+      e({ type: "ItemAdded", lineId: "wa", productId: banana.id, name: "Banana", unitCents: 145, qty: 1, weight: w(452) }),
+      e({ type: "ItemAdded", lineId: "wb", productId: banana.id, name: "Banana", unitCents: 387, qty: 2, weight: w(1210) }),
+      e({ type: "PaymentRecorded", paymentId: `wp${n}`, method: "cash", amountCents: 145 + 387 * 2, confirmed: true }),
+    ] }, device: till.token })).status).toBe(200);
+    await vi.waitFor(async () => expect((await stock())["Banana (loose)"].onHand).toBe(40_000 - 452 - 2 * 1210), { timeout: 5000 });
   });
 });
