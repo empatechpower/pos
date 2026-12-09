@@ -261,3 +261,35 @@ describe("sold by weight", () => {
   });
 });
 
+describe("the container deposit when an import renames items (kickoff specification C5.2)", () => {
+  const rows = (list: Array<[string, string]>) => list.map(([name, barcode]) => ({ name, category: "Drinks", priceCents: 200, barcode }));
+  const deposit = async () => Object.fromEntries(((await menu()).products as any[]).filter((x) => x.category === "Drinks").map((x) => [x.name, !!x.bcrs]));
+  it("turns it on by itself when a name gains BCRS, and never off without one answer for all", async () => {
+    await importRows(rows([["Cola 330ml", "9990000000011"], ["Lemon Tea BCRS", "9990000000028"], ["Water BCRS", "9990000000035"], ["Juice BCRS", "9990000000042"]]), true);
+    expect(await deposit()).toEqual({ "Cola 330ml": false, "Lemon Tea BCRS": true, "Water BCRS": true, "Juice BCRS": true });
+    // A manual OFF on an item still named BCRS.
+    const juice = ((await menu()).products as any[]).find((x) => x.name === "Juice BCRS");
+    expect((await call("/api/catalog/products", { body: { id: juice.id, name: juice.name, category: juice.category, bcrs: false }, ...as(mgr) })).status).toBe(200);
+
+    const renamed = rows([["Cola 330ml BCRS", "9990000000011"], ["Lemon Tea", "9990000000028"], ["Still Water BCRS", "9990000000035"], ["Juice", "9990000000042"]]);
+    const preview = (await importRows(renamed)).json;
+    expect(preview.depositOn.map((x: any) => x.name)).toEqual(["Cola 330ml BCRS"]); // rename-in: on, listed
+    expect(preview.depositReview.map((x: any) => x.name)).toEqual(["Lemon Tea"]); // rename-out while on: one review; Juice was already off, so no question
+    expect(await deposit()).toMatchObject({ "Cola 330ml": false }); // a preview writes nothing
+
+    // Applied with no answer given (as an unattended import would): rename-ins are on, rename-outs are left on.
+    const done = (await importRows(renamed, true)).json;
+    expect(done).toMatchObject({ applied: true, depositOff: false });
+    expect(await deposit()).toEqual({ "Cola 330ml BCRS": true, "Lemon Tea": true, "Still Water BCRS": true, "Juice": false });
+
+    // BCRS name to BCRS name changed nothing; back in while already on is not listed; out again with the one answer "off" turns it off.
+    const back = (await importRows(rows([["Lemon Tea BCRS", "9990000000028"]]), true)).json;
+    expect(back.depositOn).toEqual([]);
+    const off = await call("/api/catalog/import", { body: { rows: rows([["Lemon Tea", "9990000000028"]]), apply: true, depositOff: true }, ...as(mgr) });
+    expect(off.json).toMatchObject({ applied: true, depositOff: true });
+    expect(off.json.depositReview.map((x: any) => x.name)).toEqual(["Lemon Tea"]);
+    expect((await deposit())["Lemon Tea"]).toBe(false);
+    // The answer applies only to items that lost BCRS from the name: nothing else is switched off.
+    expect((await deposit())["Cola 330ml BCRS"]).toBe(true);
+  });
+});

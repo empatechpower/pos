@@ -35,7 +35,7 @@ import { isTraining } from "../training";
 import { loadFloor, saveFloor, tableNames, useFloor } from "../floor";
 import { TableMap } from "../till/TableMap";
 import { ChecksBoard, SplitDialog } from "../till/Split";
-import { askForBill, courseProgress, fireNextCourse, isSeatedOrder, mergeTables, tableInfo, transferTable } from "../till/tableOps";
+import { askForBill, courseProgress, fireNextCourse, isSeatedOrder, mergeTables, tableInfo, transferTable, unmergeProblem, unmergeTables } from "../till/tableOps";
 import { RefundPanel } from "./RefundPanel";
 import { BuilderSheet } from "./BuilderSheet";
 import { groupedBuild, hasBuilder, priceBuild, upsellOffers, type BuildInput, type StoredBuild, type UpsellOffer } from "@pos/core";
@@ -1234,6 +1234,17 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
             onOpen={openTable} onNewTab={startTab}
             onTransfer={(o, to) => transferTable(o, to, staff?.name)}
             onMerge={(from, into) => mergeTables(from, into, staff?.name)}
+            onUnmerge={async (into, fromId) => {
+              const bad = unmergeProblem(into, fromId, orders, config);
+              if (bad) return bad;
+              const back = into.mergedFrom?.find((x) => x.orderId === fromId)?.spot ?? "the other table";
+              // Reversible by a manager (kickoff specification C4.3): someone who may void items, or their code and PIN on this till.
+              const approver = hasPerm(staff, "item.void") || hasPerm(staff, "order.refund") ? { id: staff!.code, name: staff!.name } : await askManager("item.void", "undo a table merge", `Undoing the merge of ${back} into ${into.spot ?? "this table"}`);
+              if (!approver) return null;
+              const e = await unmergeTables(into, fromId, orders, config, { byName: staff?.name, approvedBy: approver.id, approvedByName: approver.name });
+              if (!e) notify(`Merge undone. ${back} is open again as it was.`);
+              return e;
+            }}
             onFire={async (o) => { if (await fireNextCourse(o, staff?.name)) notify("Course fired."); }}
             onBill={async (o) => { await askForBill(o, staff?.name); notify("Guest check requested."); }}
             onBack={() => setView("order")}

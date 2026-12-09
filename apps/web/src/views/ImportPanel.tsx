@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { findPriceColumns, formatMoney, mapItemColumns, parseCsv, parseXlsx, pricesLookLikeCents, rowsToItems, type Catalog, type ImportItem, type ImportProblem, type ItemField } from "@pos/core";
 import { staffFetch } from "../auth";
 
-interface Preview { applied: boolean; counts: { new: number; change: number; same: number; problems: number }; items: Array<{ row: number; name: string; what: "new" | "change"; changes: string[] }>; problems: ImportProblem[] }
+interface Preview { applied: boolean; counts: { new: number; change: number; same: number; problems: number }; items: Array<{ row: number; name: string; what: "new" | "change"; changes: string[] }>; problems: ImportProblem[]; /** Items whose container deposit the import turns on (the new name says BCRS), and those whose name lost BCRS while the deposit is on. */ depositOn?: Array<{ row: number; name: string }>; depositReview?: Array<{ row: number; name: string }>; depositOff?: boolean }
 const FIELD: Record<ItemField, string> = { name: "Name", variant: "Size or variation", description: "Description", category: "Category", subcategory: "Subcategory", price: "Price", barcode: "Barcode", sku: "SKU", cost: "Cost", stock: "In stock", low: "Low-stock level", unit: "Unit" };
 
 /**
@@ -17,6 +17,8 @@ export function ImportPanel({ catalog, outletId, onChanged }: { catalog: Catalog
   const [preview, setPreview] = useState<Preview | null>(null);
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
+  // One answer for every item whose name lost "BCRS": off only when ticked (kickoff specification C5.2).
+  const [depositOff, setDepositOff] = useState(false);
 
   const cols = useMemo(() => (table ? mapItemColumns(table[0] ?? []) : {}), [table]);
   // Price columns that name a price list ("Price [Take away]"), apart from the one read as the price.
@@ -39,13 +41,17 @@ export function ImportPanel({ catalog, outletId, onChanged }: { catalog: Catalog
   }
   async function send(apply: boolean) {
     setBusy(true); setMsg("");
-    const r = await staffFetch("/api/catalog/import", { body: { rows: read.items, apply, outletId } });
+    const r = await staffFetch("/api/catalog/import", { body: { rows: read.items, apply, outletId, ...(apply && depositOff ? { depositOff: true } : {}) } });
     setBusy(false);
     if (!("res" in r)) return setMsg(r.problem);
     const j = (await r.res.json().catch(() => ({}))) as Preview & { error?: string; problems?: unknown };
     if (!r.res.ok) return setMsg(r.res.status === 403 ? "Only someone who manages the menu can import items." : `Not imported: ${Array.isArray(j.problems) ? (j.problems as unknown as Array<string | ImportProblem>).slice(0, 3).map((x) => (typeof x === "string" ? x : x.text)).join("; ") : j.error ?? "check the file"}.`);
     setPreview(j);
-    if (apply) { setMsg(`Done: ${j.counts.new} item${j.counts.new === 1 ? "" : "s"} added, ${j.counts.change} changed.`); setTable(null); setFileName(""); onChanged?.(); }
+    if (apply) {
+      const on = j.depositOn?.length ?? 0, rev = j.depositReview?.length ?? 0;
+      const deposit = `${on ? ` Container deposit turned ON for ${on} item${on === 1 ? "" : "s"} now named BCRS.` : ""}${rev ? ` Container deposit ${j.depositOff ? "turned OFF" : "left ON"} for ${rev} item${rev === 1 ? "" : "s"} no longer named BCRS${j.depositOff ? "" : ": check them under Prices"}.` : ""}`;
+      setMsg(`Done: ${j.counts.new} item${j.counts.new === 1 ? "" : "s"} added, ${j.counts.change} changed.${deposit}`); setTable(null); setFileName(""); setDepositOff(false); onChanged?.();
+    }
   }
   // Row 1 is the heading row: a problem there is about a whole column (a price list that does not exist), not about an item.
   const columns = (preview?.problems ?? []).filter((x) => x.row === 1);
@@ -80,6 +86,15 @@ export function ImportPanel({ catalog, outletId, onChanged }: { catalog: Catalog
           <p><b>{preview.counts.new}</b> new, <b>{preview.counts.change}</b> changed, {preview.counts.same} already as in the file{problems.length ? <>, <b style={{ color: "var(--danger, #b00020)" }}>{problems.length} row{problems.length === 1 ? "" : "s"} left out</b></> : ""}.</p>
           {preview.items.slice(0, 60).map((i) => <div key={i.row} className="muted" style={{ fontSize: 13 }}>Row {i.row}: <b>{i.name}</b> {i.what === "new" ? `is new${sizesOf(i.row) ? `, with ${sizesOf(i.row)!.length} sizes` : ""}` : `changes (${i.changes.join("; ")})`}</div>)}
           {preview.counts.new + preview.counts.change > 60 && <div className="muted" style={{ fontSize: 13 }}>and {preview.counts.new + preview.counts.change - Math.min(60, preview.items.length)} more.</div>}
+          {(preview.depositOn?.length ?? 0) > 0 && (
+            <p style={{ fontSize: 13, marginTop: 8 }}>The container deposit (S$0.10 each) will be turned <b>ON</b> for {preview.depositOn!.length} item{preview.depositOn!.length === 1 ? "" : "s"} whose new name says BCRS: {preview.depositOn!.slice(0, 20).map((x) => x.name).join(", ")}{preview.depositOn!.length > 20 ? ` and ${preview.depositOn!.length - 20} more` : ""}.</p>
+          )}
+          {(preview.depositReview?.length ?? 0) > 0 && (
+            <div className="editor" style={{ marginTop: 8 }}>
+              <p style={{ fontSize: 13 }}><b>{preview.depositReview!.length} item{preview.depositReview!.length === 1 ? "" : "s"}</b> will no longer have BCRS in the name, and the container deposit is ON for {preview.depositReview!.length === 1 ? "it" : "them"}: {preview.depositReview!.slice(0, 20).map((x) => x.name).join(", ")}{preview.depositReview!.length > 20 ? ` and ${preview.depositReview!.length - 20} more` : ""}.</p>
+              <label style={{ fontSize: 13 }}><input type="checkbox" checked={depositOff} onChange={(e) => setDepositOff(e.target.checked)} /> Turn the S$0.10 deposit OFF for {preview.depositReview!.length === 1 ? "this item" : `these ${preview.depositReview!.length} items`}. Left unticked, the deposit stays ON.</label>
+            </div>
+          )}
           <div className="row" style={{ marginTop: 8 }}>
             <button className="primary sm" disabled={busy || preview.counts.new + preview.counts.change === 0} onClick={() => void send(true)}>{busy ? "Importing…" : `Import ${preview.counts.new + preview.counts.change} item${preview.counts.new + preview.counts.change === 1 ? "" : "s"}`}</button>
             <button className="secondary sm" disabled={busy} onClick={() => { setPreview(null); setTable(null); setFileName(""); }}>Cancel</button>

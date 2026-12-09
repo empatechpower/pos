@@ -59,6 +59,9 @@ export function eventTrail(events: readonly OrderEvent[], deviceName: (id: strin
       case "BillRequested": add("stage", "Guest check printed", x.byName ?? dev); break;
       case "TableCleared": add("table", "Table cleared", x.byName ?? dev); break;
       case "OrderMerged": add("table", `Merged into ${x.intoSpot ?? "another table"}`, x.byName ?? dev); break;
+      case "MergeReceived": add("table", `${x.fromSpot ?? "Another table"} merged in · ${x.lines?.length ?? 0} item line${x.lines?.length === 1 ? "" : "s"}`, x.byName ?? dev); break;
+      case "MergeReturned": add("table", "Merge undone · the items that came in went back to their table", `${x.byName ?? dev}${x.approvedByName ? `, approved by ${x.approvedByName}` : ""}`); break;
+      case "MergeUndone": add("table", "Merge undone · this table is open again", `${x.byName ?? dev}${x.approvedByName ? `, approved by ${x.approvedByName}` : ""}`); break;
       case "SplitCreated": add("payment", `Bill split into ${x.checks?.length ?? 0} checks (${x.method})`, x.byName ?? dev); break;
       case "SplitCleared": add("payment", "Split bill cleared", x.byName ?? dev); break;
       case "CouponApplied": add("discount", `Coupon · ${x.title}`); break;

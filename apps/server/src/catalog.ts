@@ -629,7 +629,7 @@ export class PgCatalogStore implements CatalogStore {
    * menu is checked once at the end, not once per item, and either every item goes in or none does. A barcode is set where given;
    * `tracked` items get a finished-stock link to the stock item of the same id (made by the caller).
    */
-  importProducts(list: ReadonlyArray<{ id: string; name: string; category: string; subcategory?: string; priceCents: number; barcode?: string; tracked?: boolean; description?: string; options?: OptionGroup[]; bookPrices?: Record<string, number>; byWeight?: boolean; bcrsUnits?: number }>) {
+  importProducts(list: ReadonlyArray<{ id: string; name: string; category: string; subcategory?: string; priceCents: number; barcode?: string; tracked?: boolean; description?: string; options?: OptionGroup[]; bookPrices?: Record<string, number>; byWeight?: boolean; bcrsUnits?: number; /** Set the container deposit on an item already here (a rename brought "BCRS" in, or the importer chose to turn it off). Missing = left as it is. */ bcrs?: boolean }>) {
     return this.change(async (c) => {
       const m = this.merchantId;
       const def = (await c.query("SELECT default_pricebook_id FROM catalog_meta WHERE merchant_id=$1", [m])).rows[0].default_pricebook_id as string;
@@ -657,6 +657,7 @@ export class PgCatalogStore implements CatalogStore {
         if (p.description !== undefined) await c.query("UPDATE products SET description=$3 WHERE merchant_id=$1 AND id=$2", [m, p.id, p.description]);
         if (p.byWeight !== undefined) await c.query("UPDATE products SET by_weight=$3 WHERE merchant_id=$1 AND id=$2", [m, p.id, p.byWeight]);
         // A pack of containers (a 6-pack): the deposit is on each of them, so the item carries the deposit.
+        if (p.bcrs !== undefined && !r.rows[0]?.fresh) await c.query("UPDATE products SET bcrs=$3 WHERE merchant_id=$1 AND id=$2", [m, p.id, p.bcrs]);
         if (p.bcrsUnits !== undefined) await c.query("UPDATE products SET bcrs=true, bcrs_units=$3 WHERE merchant_id=$1 AND id=$2", [m, p.id, p.bcrsUnits]);
         if (p.options !== undefined) await c.query("UPDATE products SET options=$3 WHERE merchant_id=$1 AND id=$2", [m, p.id, JSON.stringify(p.options)]);
         for (const [book, cents] of Object.entries(p.bookPrices ?? {})) {

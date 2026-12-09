@@ -30,6 +30,12 @@ export interface PlannedItem extends ImportItem {
   bookPrices?: Record<string, number>;
   /** Sold by weight (the file's unit is kg). */
   byWeight?: boolean;
+  /**
+   * The container deposit when the file renames an item (kickoff specification C5.2). "on": the new name says BCRS, so the deposit is
+   * switched on by itself. "review": the name no longer says BCRS while the deposit is on. It is never switched off by itself: it stays
+   * on unless the person importing chooses, once for all such items, to turn it off.
+   */
+  deposit?: "on" | "review";
 }
 export interface ImportPlan { items: PlannedItem[]; problems: ImportProblem[]; counts: { new: number; change: number; same: number; problems: number } }
 
@@ -111,7 +117,7 @@ export function planImport(rows: readonly ImportItem[], catalog: Pick<Catalog, "
     // No category in the file: an item already here stays in its category, a new one goes under Other.
     if (!r.category) r = { ...r, category: existing?.category ?? "Other" };
     const changes: string[] = [];
-    const extra: Pick<PlannedItem, "options" | "bookPrices" | "byWeight"> = {};
+    const extra: Pick<PlannedItem, "options" | "bookPrices" | "byWeight" | "deposit"> = {};
     if (r.sizes) {
       const z = withSizes(existing, r);
       if ("problem" in z) { bad(z.problem); continue; }
@@ -126,6 +132,10 @@ export function planImport(rows: readonly ImportItem[], catalog: Pick<Catalog, "
     if (existing) {
       if (r.description !== undefined && (existing.description ?? "") !== r.description) changes.push(`description: ${existing.description ? "changed" : "added"}`);
       if (existing.name !== r.name) changes.push(`name: ${existing.name} to ${r.name}`);
+      // The deposit follows the name one way only: a name that gains "BCRS" switches it on; a name that loses it never switches it off by itself.
+      const was = /bcrs/i.test(existing.name), now = /bcrs/i.test(r.name);
+      if (!was && now && !existing.bcrs) { extra.deposit = "on"; changes.push("container deposit: turned ON, because the name now says BCRS"); }
+      if (was && !now && existing.bcrs) { extra.deposit = "review"; changes.push("the name no longer says BCRS: the container deposit stays ON unless you choose to turn it off"); }
       if (existing.category !== r.category) changes.push(`category: ${existing.category} to ${r.category}`);
       if (prices[id] !== r.priceCents) changes.push(`price: ${prices[id] === undefined ? "none" : money(prices[id]!)} to ${money(r.priceCents)}`);
       if (r.barcode && existing.barcode !== r.barcode) changes.push(`barcode: ${existing.barcode ?? "none"} to ${r.barcode}`);
@@ -209,12 +219,15 @@ export function registerImport(app: FastifyInstance, d: ImportDeps) {
    * Show what an import would do (`apply` not set), or do it. Doing it re-works the plan from the menu as it is now, so what is
    * applied is what would be shown at that moment. Rows with problems are left out; the rest go in together or not at all.
    */
-  app.post<{ Body: { rows?: unknown; apply?: boolean; outletId?: string } | undefined }>("/api/catalog/import", { ...manage, bodyLimit: 8 * 1024 * 1024 }, async (req, reply) => {
+  app.post<{ Body: { rows?: unknown; apply?: boolean; outletId?: string; /** Turn the deposit off for every item whose new name no longer says BCRS (one answer for all of them). Anything else leaves it on. */ depositOff?: boolean } | undefined }>("/api/catalog/import", { ...manage, bodyLimit: 8 * 1024 * 1024 }, async (req, reply) => {
     const rows = clean(req.body?.rows);
     if (!rows) return reply.code(400).send({ error: "rows must be a list of items with a name and a price in whole cents" });
     const outlet = await d.outletOf(req.body?.outletId);
     const p = await plan(rows, outlet);
-    const sample = { ...p, items: p.items.filter((i) => i.what !== "same").slice(0, 200).map((i) => ({ row: i.row, name: i.name, what: i.what, changes: i.changes })) };
+    // Every item whose deposit the import touches or leaves for review is listed in full, however long the file (the report of the operation).
+    const dep = (w: "on" | "review") => p.items.filter((i) => i.deposit === w).map((i) => ({ row: i.row, name: i.name }));
+    const sample = { ...p, items: p.items.filter((i) => i.what !== "same").slice(0, 200).map((i) => ({ row: i.row, name: i.name, what: i.what, changes: i.changes })), depositOn: dep("on"), depositReview: dep("review") };
+    const depositOff = req.body?.depositOff === true;
     if (req.body?.apply !== true) return { applied: false, outletId: outlet, ...sample };
     const todo = p.items.filter((i) => i.what !== "same");
     if (!todo.length) return { applied: true, outletId: outlet, ...sample };
@@ -227,7 +240,7 @@ export function registerImport(app: FastifyInstance, d: ImportDeps) {
          ON CONFLICT (merchant_id, id) DO UPDATE SET name=EXCLUDED.name, low_level = COALESCE(EXCLUDED.low_level, inventory_items.low_level)`,
         [merchantId, i.id, i.name, i.unit ?? "pcs", i.lowLevel ?? null]);
     }
-    const r = await d.catalogAdmin.importProducts(todo.map((i) => ({ id: i.id, name: i.name, category: i.category, ...(i.subcategory ? { subcategory: i.subcategory } : {}), priceCents: i.priceCents, barcode: i.barcode, tracked: tracked.includes(i), description: i.description, options: i.options, bookPrices: i.bookPrices, ...(i.byWeight ? { byWeight: true } : {}) })));
+    const r = await d.catalogAdmin.importProducts(todo.map((i) => ({ id: i.id, name: i.name, category: i.category, ...(i.subcategory ? { subcategory: i.subcategory } : {}), priceCents: i.priceCents, barcode: i.barcode, tracked: tracked.includes(i), description: i.description, options: i.options, bookPrices: i.bookPrices, ...(i.byWeight ? { byWeight: true } : {}), ...(i.deposit === "on" ? { bcrs: true } : i.deposit === "review" && depositOff ? { bcrs: false } : {}) })));
     if (!r.ok) return reply.code(409).send({ error: "not_imported", problems: r.problems.slice(0, 20) });
     for (const i of todo) if (i.costCents !== undefined) await db.query("INSERT INTO product_costs (merchant_id, product_id, cost_cents) VALUES ($1,$2,$3) ON CONFLICT (merchant_id, product_id) DO UPDATE SET cost_cents=EXCLUDED.cost_cents, updated_at=now()", [merchantId, i.id, i.costCents]);
     // The stock figure in the file is a count: recorded as a movement of the difference, like any stocktake.
@@ -238,8 +251,8 @@ export function registerImport(app: FastifyInstance, d: ImportDeps) {
       if (delta) await db.query("INSERT INTO stock_movements (merchant_id, item_id, outlet_id, delta, reason, note, staff_id) VALUES ($1,$2,$3,$4,'count','imported from a spreadsheet',$5)", [merchantId, i.id, outlet, delta, req.staff!.id]);
     }
     await d.stockChanged(outlet, tracked.map((i) => i.id)).catch(() => undefined);
-    await audit(db, merchantId, req.staff!.id, "catalog.import", { rows: rows.length, added: p.counts.new, changed: p.counts.change, unchanged: p.counts.same, leftOut: p.counts.problems, outlet });
-    return { applied: true, outletId: outlet, version: r.version, ...sample };
+    await audit(db, merchantId, req.staff!.id, "catalog.import", { rows: rows.length, added: p.counts.new, changed: p.counts.change, unchanged: p.counts.same, leftOut: p.counts.problems, outlet, ...(sample.depositOn.length ? { depositTurnedOn: sample.depositOn.map((x) => x.name).slice(0, 200) } : {}), ...(sample.depositReview.length ? { [depositOff ? "depositTurnedOff" : "depositLeftOn"]: sample.depositReview.map((x) => x.name).slice(0, 200) } : {}) });
+    return { applied: true, outletId: outlet, version: r.version, ...sample, depositOff };
   });
 
   // What each item cost the shop: for staff who manage the menu, never part of the menu customers' phones read.

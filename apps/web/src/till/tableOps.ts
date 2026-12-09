@@ -93,9 +93,12 @@ export function mergeProblem(from: OrderState, into: OrderState): string | null 
 export async function mergeTables(from: OrderState, into: OrderState, byName?: string): Promise<string | null> {
   const bad = mergeProblem(from, into);
   if (bad) return bad;
+  const moved: Array<{ lineId: string; qty: number }> = [];
   for (const l of from.lines.filter((x) => x.qty > 0)) {
+    const lineId = newId();
+    moved.push({ lineId, qty: l.qty });
     await record(into.orderId, {
-      type: "ItemAdded", lineId: newId(), productId: l.productId, name: l.name, unitCents: l.unitCents, qty: l.qty,
+      type: "ItemAdded", lineId, productId: l.productId, name: l.name, unitCents: l.unitCents, qty: l.qty,
       ...(l.bcrs !== undefined ? { bcrs: l.bcrs } : {}), ...(l.bcrsUnits ? { bcrsUnits: l.bcrsUnits } : {}), ...(l.pointsExempt !== undefined ? { pointsExempt: l.pointsExempt } : {}),
       ...(l.taxInclusive !== undefined ? { taxInclusive: l.taxInclusive } : {}), ...(l.taxGroup ? { taxGroup: l.taxGroup } : {}),
       ...(l.options ? { options: l.options } : {}), ...(l.build ? { build: l.build } : {}),
@@ -103,9 +106,47 @@ export async function mergeTables(from: OrderState, into: OrderState, byName?: s
       ...(lineFired(from, l) ? { carried: true } : {}),
     });
   }
+  const paxAdded = from.pax || into.pax ? (from.pax ?? 0) : 0;
   if (from.pax || into.pax) await record(into.orderId, { type: "GuestsChanged", pax: (from.pax ?? 0) + (into.pax ?? 0), ...(byName ? { byName } : {}) });
-  if (from.note) await record(into.orderId, { type: "OrderNoted", note: [into.note, from.note].filter(Boolean).join(" | "), ...(byName ? { byName } : {}) });
+  const noteAfter = from.note ? [into.note, from.note].filter(Boolean).join(" | ").slice(0, 200) : undefined;
+  if (from.note) await record(into.orderId, { type: "OrderNoted", note: noteAfter!, ...(byName ? { byName } : {}) });
+  // What came in, so a manager can undo the merge exactly (kickoff specification C4.3: a merge is reversible).
+  await record(into.orderId, { type: "MergeReceived", from: from.orderId, ...(from.spot ? { fromSpot: from.spot } : {}), lines: moved, ...(paxAdded ? { paxAdded } : {}), ...(noteAfter !== undefined ? { noteBefore: into.note ?? "", noteAfter } : {}), ...(byName ? { byName } : {}) });
   await record(from.orderId, { type: "OrderMerged", into: into.orderId, ...(into.spot ? { intoSpot: into.spot } : {}), ...(byName ? { byName } : {}) });
+  return null;
+}
+
+/** The merges into this order that could be undone, newest first. */
+export const mergesIn = (o: OrderState) => [...(o.mergedFrom ?? [])].reverse();
+
+/**
+ * Why a merge cannot be undone, or null when it can. It is undone only while everything that came over is still exactly as it arrived
+ * and no money has been taken, so both tables go back to precisely how they were.
+ */
+export function unmergeProblem(into: OrderState, fromId: string, orders: readonly OrderState[], config: BusinessConfig): string | null {
+  const m = into.mergedFrom?.find((x) => x.orderId === fromId);
+  const from = orders.find((o) => o.orderId === fromId);
+  if (!m || !from?.mergedInto) return "That merge can no longer be undone.";
+  const back = m.spot ?? from.spot ?? "the other table";
+  if (into.payments.length > 0) return "A payment has been taken on this bill. Refund it first, then undo the merge.";
+  if (into.split) return "This bill has been split. Clear the split first.";
+  if (into.voided || into.stage === "cancelled" || into.stage === "completed") return "This order is closed.";
+  for (const x of m.lines) {
+    const l = into.lines.find((y) => y.lineId === x.lineId);
+    if (!l || l.qty !== x.qty || l.voided) return `An item that came from ${back} has been changed or voided since the merge, so the tables cannot go back exactly as they were.`;
+    if (into.discounts?.some((d) => d.scope === "line" && d.lineId === x.lineId)) return `An item that came from ${back} has a discount on it. Remove the discount first.`;
+  }
+  if (from.spot && orders.some((o) => o.orderId !== from.orderId && o.spot === from.spot && isSeatedOrder(o, config))) return `${from.spot} has new guests on it. Move them first.`;
+  return null;
+}
+
+/** Undo a merge: what came over is taken off this bill and the other table is open again as it was. Both orders keep a record of it. */
+export async function unmergeTables(into: OrderState, fromId: string, orders: readonly OrderState[], config: BusinessConfig, by: { byName?: string; approvedBy?: string; approvedByName?: string }): Promise<string | null> {
+  const bad = unmergeProblem(into, fromId, orders, config);
+  if (bad) return bad;
+  const who = { ...(by.byName ? { byName: by.byName } : {}), ...(by.approvedBy ? { approvedBy: by.approvedBy } : {}), ...(by.approvedByName ? { approvedByName: by.approvedByName } : {}) };
+  await record(into.orderId, { type: "MergeReturned", from: fromId, ...who });
+  await record(fromId, { type: "MergeUndone", ...who });
   return null;
 }
 

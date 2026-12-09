@@ -71,6 +71,12 @@ export type OrderEventBody =
   | { type: "TableCleared"; byName?: string }
   /** This table was merged into another order: its lines now live there and it is closed. */
   | { type: "OrderMerged"; into: string; intoSpot?: string; byName?: string }
+  /** On the order that received a merge: which table came in, the lines it brought (as they were added here), and what it added to the guest count and note. This is what lets the merge be undone exactly. */
+  | { type: "MergeReceived"; from: string; fromSpot?: string; lines: Array<{ lineId: string; qty: number }>; paxAdded?: number; noteBefore?: string; noteAfter?: string; byName?: string }
+  /** The merge undone, on the order that received it: the lines that came in are taken off again and the guest count and note go back. */
+  | { type: "MergeReturned"; from: string; byName?: string; approvedBy?: string; approvedByName?: string }
+  /** The merge undone, on the table that was merged away: it is open again exactly as it was. */
+  | { type: "MergeUndone"; byName?: string; approvedBy?: string; approvedByName?: string }
   /** The bill was split into checks. Each check has a fixed total (they add up to the order total) and, by item or seat, the units it carries. */
   | { type: "SplitCreated"; method: "even" | "manual" | "item" | "seat"; checks: Array<{ id: string; totalCents: Cents; seat?: number; shares?: Array<{ lineId: string; qty: number }> }>; byName?: string }
   | { type: "SplitCleared"; byName?: string }
@@ -173,6 +179,8 @@ export interface OrderLine extends PricedLine {
   course?: number;
   seat?: number;
   carried?: boolean;
+  /** It came in with a merged table and went back when the merge was undone. Its quantity is then 0. Not a void. */
+  movedBack?: boolean;
   channelId?: string;
   channelName?: string;
   /** Held from the kitchen until fired by hand. */
@@ -258,7 +266,9 @@ export interface OrderState {
   /** When staff marked the paid table as cleared. */
   clearedAt?: number;
   /** Set when this table was merged into another order. */
-  mergedInto?: { orderId: string; spot?: string; at: number };
+  mergedInto?: { orderId: string; spot?: string; at: number; /** How it stood just before, for undoing the merge. */ was?: { stage: OrderStage; closedAt?: number } };
+  /** Tables merged into this order that can still be put back: the lines each brought and what it added. */
+  mergedFrom?: Array<{ orderId: string; spot?: string; lines: Array<{ lineId: string; qty: number }>; paxAdded?: number; noteBefore?: string; noteAfter?: string; at: number }>;
   /** The bill split into checks, when it is. */
   split?: { method: "even" | "manual" | "item" | "seat"; at: number; checks: Array<{ id: string; no: number; totalCents: Cents; seat?: number; shares?: Array<{ lineId: string; qty: number }> }> };
   /** Every table move after the order was placed, oldest first. */
@@ -424,10 +434,38 @@ export function reduceOrder(orderId: string, events: readonly OrderEvent[]): Ord
         break;
       case "OrderMerged":
         if (state.mergedInto) break;
-        state.mergedInto = { orderId: e.into, ...(e.intoSpot ? { spot: e.intoSpot } : {}), at: e.ts };
+        state.mergedInto = { orderId: e.into, ...(e.intoSpot ? { spot: e.intoSpot } : {}), at: e.ts, was: { stage: state.stage, ...(state.closedAt !== undefined ? { closedAt: state.closedAt } : {}) } };
         state.stage = "cancelled";
         state.closedAt ??= e.ts;
         break;
+      case "MergeUndone": {
+        const m = state.mergedInto;
+        if (!m) break;
+        state.stage = m.was?.stage ?? "open";
+        if (m.was?.closedAt !== undefined) state.closedAt = m.was.closedAt; else delete state.closedAt;
+        delete state.mergedInto;
+        break;
+      }
+      case "MergeReceived": {
+        if (typeof e.from !== "string" || !Array.isArray(e.lines) || state.mergedFrom?.some((x) => x.orderId === e.from)) break;
+        (state.mergedFrom ??= []).push({
+          orderId: e.from, ...(e.fromSpot ? { spot: e.fromSpot } : {}),
+          lines: e.lines.filter((x) => x && typeof x.lineId === "string" && Number.isFinite(x.qty)).map((x) => ({ lineId: x.lineId, qty: x.qty })),
+          ...(e.paxAdded ? { paxAdded: e.paxAdded } : {}), ...(e.noteBefore !== undefined ? { noteBefore: e.noteBefore } : {}), ...(e.noteAfter !== undefined ? { noteAfter: e.noteAfter } : {}), at: e.ts,
+        });
+        break;
+      }
+      case "MergeReturned": {
+        const m = state.mergedFrom?.find((x) => x.orderId === e.from);
+        if (!m) break;
+        for (const x of m.lines) { const l = state.lines.find((y) => y.lineId === x.lineId); if (l) { l.qty = 0; l.movedBack = true; } }
+        if (m.paxAdded && state.pax) { const pax = state.pax - m.paxAdded; if (pax > 0) state.pax = pax; else delete state.pax; }
+        // The note goes back only if nobody has changed it since the merge.
+        if (m.noteAfter !== undefined && state.note === m.noteAfter) { if (m.noteBefore) state.note = m.noteBefore; else delete state.note; }
+        state.mergedFrom = state.mergedFrom!.filter((x) => x !== m);
+        if (!state.mergedFrom.length) delete state.mergedFrom;
+        break;
+      }
       case "SplitCreated":
         if (state.split || !e.checks?.length) break;
         state.split = { method: e.method, at: e.ts, checks: e.checks.map((c, i) => ({ id: c.id, no: i + 1, totalCents: Math.max(0, Math.round(c.totalCents)), ...(c.seat ? { seat: c.seat } : {}), ...(c.shares ? { shares: c.shares } : {}) })) };

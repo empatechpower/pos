@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { formatMoney, type BusinessConfig, type OrderState } from "@pos/core";
 import type { FloorSettings, FloorTable } from "../floor";
 import { ProtoModal } from "../proto/ProtoDialog";
-import { clearTable, courseProgress, isBarTab, isSeatedOrder, mergeProblem, orderBrief, tabLabel, tableInfo, type TableInfo } from "./tableOps";
+import { clearTable, courseProgress, isBarTab, isSeatedOrder, mergeProblem, mergesIn, orderBrief, tabLabel, tableInfo, type TableInfo } from "./tableOps";
 import type { HeldOrder } from "./types";
 
 type Pick = null | { kind: "transfer" | "merge"; from: OrderState };
@@ -15,6 +15,8 @@ export function TableMap(p: {
   floor: FloorSettings; config: BusinessConfig; orders: OrderState[]; held: HeldOrder[]; courses: boolean; canTransfer: boolean;
   onOpen: (name: string) => void; onNewTab: (name: string) => void;
   onTransfer: (o: OrderState, to: string) => Promise<void>; onMerge: (from: OrderState, into: OrderState) => Promise<string | null>;
+  /** Undo a merge into this order (a manager allows it). Gives the reason when it cannot be done, null when done or cancelled. */
+  onUnmerge?: (into: OrderState, fromId: string) => Promise<string | null>;
   staffName?: string;
   onFire: (o: OrderState) => Promise<void>; onBill: (o: OrderState) => Promise<void>; onBack: () => void;
   /** Managers can arrange the floor: drag tables, change their shape, add and remove them. */
@@ -194,6 +196,9 @@ export function TableMap(p: {
             <button className="primary" onClick={() => { const n = menu.name; setMenu(null); p.onOpen(n); }}>Open order</button>
             {p.canTransfer && <button onClick={() => { setPick({ kind: "transfer", from: menu.order! }); setMenu(null); setMsg(""); }}>Transfer table…</button>}
             {p.canTransfer && <button onClick={() => { setPick({ kind: "merge", from: menu.order! }); setMenu(null); setMsg(""); }}>Merge tables…</button>}
+            {p.canTransfer && p.onUnmerge && mergesIn(menu.order).map((m) => (
+              <button key={m.orderId} onClick={() => { const o = menu.order!; setMenu(null); void p.onUnmerge!(o, m.orderId).then((e) => setMsg(e ?? "")); }}>Undo merge{m.spot ? ` with ${m.spot}` : ""}…</button>
+            ))}
             {p.courses && courseProgress(menu.order) && <button onClick={() => { const o = menu.order!; setMenu(null); void p.onFire(o); }}>Fire Course ({courseProgress(menu.order)!.index} of {courseProgress(menu.order)!.of})</button>}
             <button onClick={() => { const o = menu.order!; setMenu(null); void p.onBill(o); }}>Print guest check</button>
             <button onClick={() => setMenu(null)}>Cancel</button>
@@ -203,7 +208,7 @@ export function TableMap(p: {
       {confirm && (
         <ProtoModal title="Merge tables?" onClose={() => setConfirm(null)}>
           <p>Move everything on <strong>{confirm.from.spot}</strong> ({orderBrief(confirm.from, p.config)}) into <strong>{confirm.into.spot}</strong> ({orderBrief(confirm.into, p.config)})?</p>
-          <p className="muted" style={{ marginTop: "0.5em" }}>{confirm.from.spot} becomes free. This cannot be undone.</p>
+          <p className="muted" style={{ marginTop: "0.5em" }}>{confirm.from.spot} becomes free. A manager can undo the merge from {confirm.into.spot} until a payment is taken.</p>
           <div className="actions"><button onClick={() => { setConfirm(null); setPick(null); }}>Cancel</button><button className="primary" onClick={() => { const c = confirm; setConfirm(null); void p.onMerge(c.from, c.into).then((e) => { setPick(null); setMsg(e ?? `${c.from.spot} merged into ${c.into.spot}.`); }); }}>Merge tables</button></div>
         </ProtoModal>
       )}

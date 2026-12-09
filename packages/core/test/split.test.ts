@@ -92,6 +92,63 @@ describe("courses, checks and merge in the order record", () => {
     expect(t.stage).toBe("cancelled");
     expect(t.mergedInto).toMatchObject({ orderId: "x", spot: "Table 9" });
   });
+  it("undoing a merge puts both tables back exactly as they were (kickoff specification C4.3)", () => {
+    const config = PRESETS.fastServe("b", "B", "O");
+    // Table 5 ("a": 2 guests, one line, a note, kitchen already preparing) is merged into Table 9 ("b": 3 guests, one line).
+    const a = [
+      ev("a", 1, { type: "OrderOpened", fulfilment: "dine_in", spot: "Table 5" }),
+      ev("a", 2, { type: "ItemAdded", lineId: "a1", productId: "p", name: "Latte", unitCents: 500, qty: 2 }),
+      ev("a", 3, { type: "GuestsChanged", pax: 2 }),
+      ev("a", 4, { type: "StageSet", stage: "preparing" }),
+    ];
+    const b = [
+      ev("b", 1, { type: "OrderOpened", fulfilment: "dine_in", spot: "Table 9" }),
+      ev("b", 2, { type: "ItemAdded", lineId: "b1", productId: "q", name: "Tea", unitCents: 300, qty: 1 }),
+      ev("b", 3, { type: "GuestsChanged", pax: 3 }),
+      ev("b", 4, { type: "OrderNoted", note: "window" }),
+    ];
+    const beforeA = reduceOrder("a", a)!, beforeB = reduceOrder("b", b)!;
+    const merged = [
+      ...b,
+      ev("b", 5, { type: "ItemAdded", lineId: "m1", productId: "p", name: "Latte", unitCents: 500, qty: 2, carried: true }),
+      ev("b", 6, { type: "GuestsChanged", pax: 5 }),
+      ev("b", 7, { type: "MergeReceived", from: "a", fromSpot: "Table 5", lines: [{ lineId: "m1", qty: 2 }], paxAdded: 2 }),
+    ];
+    const away = [...a, ev("a", 5, { type: "OrderMerged", into: "b", intoSpot: "Table 9" })];
+    const into = reduceOrder("b", merged)!;
+    expect(into.mergedFrom).toMatchObject([{ orderId: "a", spot: "Table 5", lines: [{ lineId: "m1", qty: 2 }] }]);
+    expect(orderTotals(into, config).subtotal).toBe(1300);
+    expect(reduceOrder("a", away)!.stage).toBe("cancelled");
+
+    const backB = reduceOrder("b", [...merged, ev("b", 8, { type: "MergeReturned", from: "a", approvedByName: "Mei" })])!;
+    expect(backB.lines.filter((l) => l.qty > 0).map((l) => l.lineId)).toEqual(["b1"]);
+    expect(backB.lines.find((l) => l.lineId === "m1")).toMatchObject({ qty: 0, movedBack: true });
+    expect(backB.lines.find((l) => l.lineId === "m1")!.voided).toBeUndefined();
+    expect(backB.pax).toBe(3);
+    expect(backB.note).toBe("window");
+    expect(backB.mergedFrom).toBeUndefined();
+    expect(orderTotals(backB, config).total).toBe(orderTotals(beforeB, config).total);
+
+    const backA = reduceOrder("a", [...away, ev("a", 6, { type: "MergeUndone", approvedByName: "Mei" })])!;
+    expect(backA.mergedInto).toBeUndefined();
+    expect(backA.stage).toBe("preparing");
+    expect(backA.closedAt).toBeUndefined();
+    expect(backA.pax).toBe(2);
+    expect(orderTotals(backA, config).total).toBe(orderTotals(beforeA, config).total);
+    // Undoing twice, or undoing a merge that never happened, changes nothing.
+    expect(reduceOrder("a", [...away, ev("a", 6, { type: "MergeUndone" }), ev("a", 7, { type: "MergeUndone" })])!.stage).toBe("preparing");
+    expect(reduceOrder("b", [...b, ev("b", 5, { type: "MergeReturned", from: "zz" })])!.pax).toBe(3);
+  });
+  it("undoing a merge restores the note only if it was not changed afterwards", () => {
+    const b = [
+      ev("b", 1, { type: "OrderOpened", fulfilment: "dine_in", spot: "Table 9" }),
+      ev("b", 2, { type: "ItemAdded", lineId: "b1", productId: "q", name: "Tea", unitCents: 300, qty: 1 }),
+      ev("b", 3, { type: "OrderNoted", note: "window | no nuts" }),
+      ev("b", 4, { type: "MergeReceived", from: "a", lines: [], noteBefore: "window", noteAfter: "window | no nuts" }),
+    ];
+    expect(reduceOrder("b", [...b, ev("b", 5, { type: "MergeReturned", from: "a" })])!.note).toBe("window");
+    expect(reduceOrder("b", [...b, ev("b", 5, { type: "OrderNoted", note: "birthday" }), ev("b", 6, { type: "MergeReturned", from: "a" })])!.note).toBe("birthday");
+  });
 });
 
 describe("one held item and one item sold through another channel", () => {
