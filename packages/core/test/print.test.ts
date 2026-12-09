@@ -248,6 +248,29 @@ describe("labels", () => {
     expect(texts[0]).toBe("A007");
     expect(texts[1]).toBe("Kaya Toast");
   });
+
+  it("the label fits each size: nothing runs off the edge, a long name takes two lines, and a bigger label has bigger text (Addendum L3)", () => {
+    const o = order();
+    const long = { ...o.lines[0]!, name: "Iced Brown Sugar Oat Milk Latte With Pearls" };
+    const ctx = { merchantName: "B", outletName: "O", now: NOW };
+    for (const size of [{ widthMm: 40, heightMm: 30 }, { widthMm: 50, heightMm: 30 }, { widthMm: 60, heightMm: 40 }]) {
+      const l = itemLabel(o, long, ctx, size);
+      expect(l.widthMm).toBe(size.widthMm);
+      for (const f of l.fields) {
+        if (f.t !== "text") continue;
+        expect(f.xMm + f.text.length * f.heightMm * 0.5).toBeLessThanOrEqual(size.widthMm); // across
+        expect(f.yMm + f.heightMm).toBeLessThanOrEqual(size.heightMm); // down
+      }
+    }
+    const small = itemLabel(o, long, ctx, { widthMm: 40, heightMm: 30 }).fields;
+    const big = itemLabel(o, long, ctx, { widthMm: 60, heightMm: 40 }).fields;
+    expect(small).toHaveLength(5); // the name carried on to a second line: smaller text leaves room for it
+    expect(big).toHaveLength(5);
+    expect(itemLabel(o, o.lines[0]!, ctx, { widthMm: 60, heightMm: 40 }).fields).toHaveLength(4); // a short name takes one
+    const text = (f: (typeof big)[number]) => (f as { text: string }).text;
+    expect(`${text(big[1]!)} ${text(big[2]!)}`).toContain("Iced Brown Sugar Oat Milk");
+    expect((big[0] as { heightMm: number }).heightMm).toBeGreaterThan((small[0] as { heightMm: number }).heightMm);
+  });
 });
 
 describe("kitchen ticket: who it is for", () => {

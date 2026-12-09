@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { PREFIX_LABEL, defaultSelection, formatMoney, keepValidSplits, partsLabel, partsMap, pickSplit, resolveOptions, shownGroups, splitPartsFor, withPartDefaults, type ChosenOptionInput, type OptionChoice, type OptionGroup } from "@pos/core";
+import { PREFIX_LABEL, fixVariantPair, variantDead, defaultSelection, formatMoney, keepValidSplits, partsLabel, partsMap, pickSplit, resolveOptions, shownGroups, splitPartsFor, withPartDefaults, type ChosenOptionInput, type OptionChoice, type OptionGroup } from "@pos/core";
 import { PART_COLOURS, PartsPicker } from "./PartsPicker";
 import { ProtoDialog } from "../proto/ProtoDialog";
 
@@ -32,11 +32,11 @@ export function TillOptions({ name, description, baseCents, groups, initial, sta
   const kept = () => sel.filter((x) => shown.some((g) => g.id === x.groupId));
 
   const variantPrice = (g: OptionGroup, choiceId: string) => {
-    const r2 = resolveOptions(groups, [...sel.filter((s) => s.groupId !== g.id), { groupId: g.id, choiceId }]);
+    const r2 = resolveOptions(groups, fixVariantPair(groups, [...sel.filter((s) => s.groupId !== g.id), { groupId: g.id, choiceId }], g.id));
     return baseCents + (r2.ok ? r2.extraCents : (g.choices.find((c) => c.id === choiceId)?.priceCents ?? 0));
   };
   // A size cut into a different number of slices drops what was placed on slices (the numbers no longer mean the same).
-  const pickOne = (g: OptionGroup, choiceId: string) => { if (g.variant) setActive([]); setSel((cur) => { const next = [...cur.filter((s) => s.groupId !== g.id), { groupId: g.id, choiceId }]; if (!g.variant) return next; const kept = keepValidSplits(groups, cur, next); return [...kept, ...defaultSelection(groups).filter((d) => !kept.some((k) => k.groupId === d.groupId))]; }); };
+  const pickOne = (g: OptionGroup, choiceId: string) => { if (g.variant) setActive([]); setSel((cur) => { const next = [...cur.filter((s) => s.groupId !== g.id), { groupId: g.id, choiceId }]; if (!g.variant) return next; const kept = keepValidSplits(groups, cur, fixVariantPair(groups, next, g.id)); return [...kept, ...defaultSelection(groups).filter((d) => !kept.some((k) => k.groupId === d.groupId))]; }); };
   const pickOnParts = (g: OptionGroup, choiceId: string) => { setSel((cur) => pickSplit(groups, cur, g, choiceId, active)); setActive([]); };
   const toggle = (g: OptionGroup, choiceId: string) => setSel((cur) => (countOf(cur, g.id, choiceId) ? cur.filter((s) => !(s.groupId === g.id && s.choiceId === choiceId)) : [...cur, { groupId: g.id, choiceId }]));
   const step = (g: OptionGroup, choiceId: string, d: number) =>
@@ -70,7 +70,7 @@ export function TillOptions({ name, description, baseCents, groups, initial, sta
             <div className="choices">
               {v.choices.map((c) => {
                 const on = countOf(sel, v.id, c.id) > 0;
-                return <button key={c.id} className={on ? "selected" : ""} aria-pressed={on} disabled={c.soldOut} onClick={() => tap(v, c, on)}>{label(c)}<br />{c.soldOut ? "Sold out" : formatMoney(variantPrice(v, c.id))}</button>;
+                return <button key={c.id} className={on ? "selected" : ""} aria-pressed={on} disabled={c.soldOut || variantDead(groups, v, c.id)} onClick={() => tap(v, c, on)}>{label(c)}<br />{c.soldOut || variantDead(groups, v, c.id) ? "Sold out" : formatMoney(variantPrice(v, c.id))}</button>;
               })}
             </div>
           </div>

@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useState } from "react";
 import { staffFetch } from "../auth";
-import { OPTION_PREFIXES, PREFIX_LABEL, SPLIT_MAX_PARTS, SPLIT_MIN_PARTS, comboSaving, formatMoney, isCombo, optionPriceKey, validateOptions, type Catalog, type OptionChoice, type OptionGroup, type Product } from "@pos/core";
+import { OPTION_PREFIXES, PREFIX_LABEL, SPLIT_MAX_PARTS, SPLIT_MIN_PARTS, cellChoiceId, comboSaving, formatMoney, isCombo, optionPriceKey, validateOptions, variantAxes, type Catalog, type OptionChoice, type OptionGroup, type Product, type VariantCell } from "@pos/core";
 
 const uid = (p: string) => `${p}${Math.random().toString(36).slice(2, 7)}`;
 const toCents = (t: string): number | null => {
@@ -42,7 +42,11 @@ export function OptionsEditor({ product, catalog, onSave, onClose }: Props) {
   const bookKey = (bookId: string, gid: string, cid: string) => `${bookId}\u0000${gid}\u0000${cid}`;
   const [bookPrices, setBookPrices] = useState<Record<string, string>>(() => {
     const out: Record<string, string> = {};
-    for (const b of otherBooks) for (const g of product.options ?? []) for (const c of g.choices) { const v = b.optionPrices?.[optionPriceKey(product.id, g.id, c.id)]; if (v !== undefined) out[bookKey(b.id, g.id, c.id)] = (v / 100).toFixed(2); }
+    for (const b of otherBooks) for (const g of product.options ?? []) for (const c of g.choices) {
+      const v = b.optionPrices?.[optionPriceKey(product.id, g.id, c.id)]; if (v !== undefined) out[bookKey(b.id, g.id, c.id)] = (v / 100).toFixed(2);
+      // A combination of the two variant axes is priced on a price list under the two choices' ids joined.
+      for (const bId of Object.keys(c.cells ?? {})) { const cv = b.optionPrices?.[optionPriceKey(product.id, g.id, cellChoiceId(c.id, bId))]; if (cv !== undefined) out[bookKey(b.id, g.id, cellChoiceId(c.id, bId))] = (cv / 100).toFixed(2); }
+    }
     return out;
   });
   const [showBooks, setShowBooks] = useState(() => Object.keys(bookPrices).length > 0);
@@ -61,6 +65,23 @@ export function OptionsEditor({ product, catalog, onSave, onClose }: Props) {
   const patchChoice = (gi: number, ci: number, f: (c: OptionChoice) => OptionChoice) => patch(gi, (g) => ({ ...g, choices: g.choices.map((c, i) => (i === ci ? f(c) : c)) }));
   const setDefault = (gi: number, ci: number) => patch(gi, (g) => ({ ...g, choices: g.choices.map((c, i) => ({ ...c, default: i === ci ? true : undefined })) }));
 
+  // The variant grid (kickoff specification C3.2): with two variant groups, each combination of one choice from each is one variant with
+  // its own price, barcode, cost and stock. The combinations are kept on the first variant group's choices, by the second's choice id.
+  const axes = variantAxes(groups);
+  const cellAt = (aId: string, bId: string): VariantCell | undefined => axes?.[0].choices.find((c) => c.id === aId)?.cells?.[bId] ?? axes?.[1].choices.find((c) => c.id === bId)?.cells?.[aId];
+  const patchCell = (aId: string, bId: string, f: (c: VariantCell) => VariantCell) => {
+    if (!axes) return;
+    const next = f(cellAt(aId, bId) ?? {});
+    const empty = next.priceCents === undefined && !next.barcode && !next.costCents && !next.uses?.length && !next.soldOut && !next.off;
+    setGroups((cur) => cur.map((g) => {
+      if (g.id === axes[0].id) return { ...g, choices: g.choices.map((c) => { if (c.id !== aId) return c; const cells = { ...(c.cells ?? {}) }; if (empty) delete cells[bId]; else cells[bId] = next; const { cells: _c, ...rest } = c; void _c; return Object.keys(cells).length ? { ...rest, cells } : rest; }) };
+      // Anything left on the other group from before the groups were reordered is taken off: the first group holds the grid.
+      if (g.id === axes[1].id) return { ...g, choices: g.choices.map((c) => { if (c.id !== bId || !c.cells?.[aId]) return c; const cells = { ...c.cells }; delete cells[aId]; const { cells: _c, ...rest } = c; void _c; return Object.keys(cells).length ? { ...rest, cells } : rest; }) };
+      return g;
+    }));
+  };
+  const [cellPrices, setCellPrices] = useState<Record<string, string>>({});
+
   const addGroup = (slot: boolean) =>
     setGroups((cur) => [
       ...cur,
@@ -76,7 +97,20 @@ export function OptionsEditor({ product, catalog, onSave, onClose }: Props) {
   };
 
   const anySplit = groups.some((g) => g.split);
-  const clean = (): OptionGroup[] =>
+  const clean = (): OptionGroup[] => {
+    const out = cleanGroups();
+    // Combinations belong to the first of exactly two variant groups, and only for choices that still exist. Anything else is dropped;
+    // combinations found on the second group (the groups were reordered) are moved across.
+    const ax = variantAxes(out);
+    const grid = new Map<string, Record<string, VariantCell>>();
+    if (ax) {
+      const put = (aId: string, bId: string, cell: VariantCell) => { if (ax[0].choices.some((c) => c.id === aId) && ax[1].choices.some((c) => c.id === bId)) { const row = grid.get(aId) ?? {}; row[bId] ??= cell; grid.set(aId, row); } };
+      for (const c of ax[0].choices) for (const [bId, cell] of Object.entries(c.cells ?? {})) put(c.id, bId, cell);
+      for (const c of ax[1].choices) for (const [aId, cell] of Object.entries(c.cells ?? {})) put(aId, c.id, cell);
+    }
+    return out.map((g) => ({ ...g, choices: g.choices.map((c) => { const { cells: _c, ...rest } = c; void _c; const row = ax && g.id === ax[0].id ? grid.get(c.id) : undefined; return row && Object.keys(row).length ? { ...rest, cells: row } : rest; }) }));
+  };
+  const cleanGroups = (): OptionGroup[] =>
     groups.map((g) => {
       const { _slot, ...rest } = g as OptionGroup & { _slot?: boolean };
       void _slot;
@@ -106,6 +140,15 @@ export function OptionsEditor({ product, catalog, onSave, onClose }: Props) {
       const want = centsOf(bookPrices[bookKey(b.id, g.id, c.id)]);
       if (want === "bad") return setError(`The price of ${c.name || "an option"} on ${b.name} must be an amount like 1.50, or empty.`);
       const key = optionPriceKey(product.id, g.id, c.id);
+      const have = b.optionPrices?.[key] ?? null;
+      if (want !== have) (changes[b.id] ??= {})[key] = want;
+    }
+    const ax = variantAxes(out);
+    if (ax) for (const b of otherBooks) for (const a of ax[0].choices) for (const c2 of ax[1].choices) {
+      const id = cellChoiceId(a.id, c2.id);
+      const want = centsOf(bookPrices[bookKey(b.id, ax[0].id, id)]);
+      if (want === "bad") return setError(`The price of ${a.name} + ${c2.name} on ${b.name} must be an amount like 1.50, or empty.`);
+      const key = optionPriceKey(product.id, ax[0].id, id);
       const have = b.optionPrices?.[key] ?? null;
       if (want !== have) (changes[b.id] ??= {})[key] = want;
     }
@@ -261,6 +304,67 @@ export function OptionsEditor({ product, catalog, onSave, onClose }: Props) {
           );
         })}
 
+        {axes && axes[0].choices.length > 0 && axes[1].choices.length > 0 && (
+          <section className="oe-group">
+            <b>Variants: {axes[0].name || "first group"} by {axes[1].name || "second group"}</b>
+            <div className="muted oe-note">
+              Each combination is one variant. Leave a box empty and the combination costs the two choices added together (shown in grey). Fill it in and that is what the combination adds to the item's price instead.
+              A combination can have its own barcode, cost and stock, and can be switched off if you do not sell it.
+            </div>
+            <div style={{ overflowX: "auto" }}>
+              <table className="oe-books oe-grid">
+                <thead><tr><th />{axes[1].choices.map((b) => <th key={b.id}>{b.name || "Choice"}</th>)}</tr></thead>
+                <tbody>
+                  {axes[0].choices.map((a) => (
+                    <tr key={a.id}>
+                      <th style={{ textAlign: "left" }}>{a.name || "Choice"}</th>
+                      {axes[1].choices.map((b) => {
+                        const cell = cellAt(a.id, b.id) ?? {};
+                        const k = `${a.id}/${b.id}`;
+                        const what = `${a.name || "choice"} + ${b.name || "choice"}`;
+                        const set = (f: (c: VariantCell) => VariantCell) => patchCell(a.id, b.id, f);
+                        return (
+                          <td key={b.id} style={{ verticalAlign: "top", opacity: cell.off ? 0.55 : 1 }}>
+                            <div className="oe-cell">
+                              <span className="oe-plus">+<input inputMode="decimal" disabled={!!cell.off} placeholder={((a.priceCents + b.priceCents) / 100).toFixed(2)} aria-label={`Price of ${what}`} title="What this combination adds to the item's price. Empty = the two choices added together."
+                                value={cellPrices[k] ?? (cell.priceCents !== undefined ? (cell.priceCents / 100).toFixed(2) : "")}
+                                onChange={(e) => { const t = e.target.value; setCellPrices((p) => ({ ...p, [k]: t })); if (t.trim() === "") set((c) => { const { priceCents: _p, ...rest } = c; void _p; return rest; }); else { const v = toCents(t); if (v !== null) set((c) => ({ ...c, priceCents: v })); } }} /></span>
+                              <input disabled={!!cell.off} placeholder="Barcode / SKU" maxLength={40} aria-label={`Barcode for ${what}`} title="This combination's own barcode: scanning it adds the item as exactly this variant." value={cell.barcode ?? ""}
+                                onChange={(e) => { const code = e.target.value.trim(); set((c) => { const { barcode: _b, ...rest } = c; void _b; return code ? { ...rest, barcode: code } : rest; }); }} />
+                              <label className="oe-so"><input type="checkbox" checked={!!cell.off} onChange={(e) => set((c) => { const { off: _o, ...rest } = c; void _o; return e.target.checked ? { ...rest, off: true } : rest; })} /> Not sold</label>
+                              {!cell.off && <label className="oe-so"><input type="checkbox" checked={!!cell.soldOut} onChange={(e) => set((c) => { const { soldOut: _s, ...rest } = c; void _s; return e.target.checked ? { ...rest, soldOut: true } : rest; })} /> Sold out</label>}
+                              {!cell.off && (
+                                <details className="oe-more" open={!!cell.costCents || !!cell.uses?.length || undefined}>
+                                  <summary className="muted">Cost and stock</summary>
+                                  <label className="oe-so" title="What this combination costs you, on top of the item's own cost, in place of the two choices' costs.">Costs you S$ <input style={{ width: 64 }} inputMode="decimal" placeholder="0.00" aria-label={`Cost of ${what}`} defaultValue={cell.costCents ? (cell.costCents / 100).toFixed(2) : ""}
+                                    onBlur={(e) => { const v = toCents(e.target.value); e.target.value = v ? (v / 100).toFixed(2) : ""; set((c) => { const { costCents: _c, ...rest } = c; void _c; return v ? { ...rest, costCents: v } : rest; }); }} /></label>
+                                  {(cell.uses ?? []).map((u, ui) => (
+                                    <div className="oe-row" key={ui}>
+                                      <select aria-label={`Stock item ${ui + 1} used by ${what}`} value={u.itemId} onChange={(e) => set((c) => ({ ...c, uses: (c.uses ?? []).map((y, i) => (i === ui ? { ...y, itemId: e.target.value } : y)) }))}>
+                                        {!stockItems.some((i) => i.id === u.itemId) && <option value={u.itemId}>{u.itemId || "Choose a stock item"}</option>}
+                                        {stockItems.map((i) => <option key={i.id} value={i.id}>{i.name} ({i.unit})</option>)}
+                                      </select>
+                                      <input style={{ width: 56 }} inputMode="numeric" aria-label={`Quantity of stock item ${ui + 1} for ${what}`} title="How much of it one of this combination uses, in the stock item's own unit." defaultValue={u.qty}
+                                        onBlur={(e) => { const n = Math.trunc(Number(e.target.value)); const v = Number.isFinite(n) && n > 0 ? n : u.qty; e.target.value = String(v); set((c) => ({ ...c, uses: (c.uses ?? []).map((y, i) => (i === ui ? { ...y, qty: v } : y)) })); }} />
+                                      <button className="secondary sm" aria-label="Remove this stock use" onClick={() => set((c) => { const left = (c.uses ?? []).filter((_, i) => i !== ui); const { uses: _u, ...rest } = c; void _u; return left.length ? { ...rest, uses: left } : rest; })}>✕</button>
+                                    </div>
+                                  ))}
+                                  {stockItems.length > 0 && <button className="secondary sm" onClick={() => set((c) => ({ ...c, uses: [...(c.uses ?? []), { itemId: stockItems[0]!.id, qty: 1 }] }))}>+ Uses a stock item</button>}
+                                </details>
+                              )}
+                            </div>
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        )}
+        {groups.filter((g) => g.variant).length > 2 && <p className="oe-err">An item has at most two variant groups (for example Size and Temperature). Untick Variant on the others, or make them ordinary options.</p>}
+
         <div className="oe-add">
           <button className="secondary sm" onClick={() => addGroup(false)}>+ Add option group</button>
           <button className="secondary sm" onClick={() => addGroup(true)}>+ Add combo slot</button>
@@ -285,6 +389,19 @@ export function OptionsEditor({ product, catalog, onSave, onClose }: Props) {
                           ))}
                         </tr>
                       )))}
+                      {axes && axes[0].choices.flatMap((a) => axes[1].choices.filter((b) => !cellAt(a.id, b.id)?.off).map((b) => {
+                        const id = cellChoiceId(a.id, b.id);
+                        const own = cellAt(a.id, b.id)?.priceCents ?? a.priceCents + b.priceCents;
+                        return (
+                          <tr key={`cell/${id}`}>
+                            <td>{a.name || "Choice"} + {b.name || "Choice"}</td>
+                            <td style={{ textAlign: "center" }}>{formatMoney(own)}</td>
+                            {otherBooks.map((bk) => (
+                              <td key={bk.id}><input style={{ width: 72 }} inputMode="decimal" placeholder={(own / 100).toFixed(2)} aria-label={`Price of ${a.name} + ${b.name} on ${bk.name}`} value={bookPrices[bookKey(bk.id, axes[0].id, id)] ?? ""} onChange={(e) => setBookPrices((cur) => ({ ...cur, [bookKey(bk.id, axes[0].id, id)]: e.target.value }))} /></td>
+                            ))}
+                          </tr>
+                        );
+                      }))}
                     </tbody>
                   </table>
                 </div>

@@ -44,6 +44,77 @@ export interface OptionChoice {
   taxGroup?: string;
   /** In a variant group (a size): how many parts an item of this size is cut into, when it differs from the split group's own number (a small cake in 4, a large one in 8). */
   splitParts?: number;
+  /**
+   * The variant grid (kickoff specification C3.2 and C3.3; Event Build handout 1.2): an item has at most two variant groups (axes), and
+   * each combination of one choice from each is ONE variant with its own price, barcode, cost and stock. The combinations are kept on the
+   * choices of the item's FIRST variant group, by the id of the choice in the second ("Medium" holds { iced: ..., hot: ... }). A
+   * combination with nothing set here behaves as the two choices added together, as before the grid existed.
+   */
+  cells?: Record<string, VariantCell>;
+}
+
+/** One combination of the two variant axes (Medium + Iced). Whatever is set here stands in place of the two choices' own values added together. */
+export interface VariantCell {
+  /** What this combination adds to the item's price, in place of the two choices' own top-ups. */
+  priceCents?: Cents;
+  /** This combination's own barcode or SKU: scanning it adds the item as exactly this variant. */
+  barcode?: string;
+  /** What this combination costs the shop on top of the item's own cost, in place of the two choices' costs. */
+  costCents?: Cents;
+  /** The stock this combination uses on top of the item's own, in place of the two choices' own use. */
+  uses?: Array<{ itemId: string; qty: number }>;
+  soldOut?: boolean;
+  /** This combination is not sold at all (there is no Large Hot). */
+  off?: boolean;
+}
+
+/** Between the two choices of a combination, where one id is needed for it (its price on a price list). Never in an id an editor makes. */
+export const CELL_SEP = "+";
+export const cellChoiceId = (firstChoiceId: string, secondChoiceId: string): string => `${firstChoiceId}${CELL_SEP}${secondChoiceId}`;
+
+/** The item's two variant axes, when it has exactly two: the first holds the grid. Null for no variants, one axis, or (never valid) more. */
+export function variantAxes(groups: readonly OptionGroup[] | undefined): [OptionGroup, OptionGroup] | null {
+  const v = (groups ?? []).filter((g) => g.variant && g.kind === "single" && !g.partOf);
+  return v.length === 2 ? [v[0]!, v[1]!] : null;
+}
+/** What is set for one combination, if anything. */
+export function variantCell(groups: readonly OptionGroup[] | undefined, firstChoiceId: string, secondChoiceId: string): VariantCell | undefined {
+  return variantAxes(groups)?.[0].choices.find((c) => c.id === firstChoiceId)?.cells?.[secondChoiceId];
+}
+/** Whether a combination can be sold now: both choices and the combination itself are available. */
+export function variantPairOpen(groups: readonly OptionGroup[] | undefined, firstChoiceId: string, secondChoiceId: string): boolean {
+  const ax = variantAxes(groups);
+  if (!ax) return true;
+  const a = ax[0].choices.find((c) => c.id === firstChoiceId), b = ax[1].choices.find((c) => c.id === secondChoiceId);
+  const cell = a?.cells?.[secondChoiceId];
+  return !!a && !!b && !a.soldOut && !b.soldOut && !cell?.off && !cell?.soldOut;
+}
+/** A variant choice that no combination can be sold with right now (every Large is off or sold out): the screens show it as sold out. */
+export function variantDead(groups: readonly OptionGroup[] | undefined, group: Pick<OptionGroup, "id">, choiceId: string): boolean {
+  const ax = variantAxes(groups);
+  if (!ax || (group.id !== ax[0].id && group.id !== ax[1].id)) return false;
+  const first = group.id === ax[0].id;
+  return !ax[first ? 1 : 0].choices.some((o) => (first ? variantPairOpen(groups, choiceId, o.id) : variantPairOpen(groups, o.id, choiceId)));
+}
+/**
+ * After one variant axis was picked: if the combination with the other axis's choice is not sold, the other axis moves to its first
+ * choice that is (its usual starting choice when that one is), so a tap on "Large" never leaves the customer on a combination that
+ * does not exist. The selection is returned unchanged when the combination is fine or nothing else fits.
+ */
+export function fixVariantPair(groups: readonly OptionGroup[] | undefined, sel: readonly ChosenOptionInput[], pickedGroupId: string): ChosenOptionInput[] {
+  const ax = variantAxes(groups);
+  const out = [...sel];
+  if (!ax || (pickedGroupId !== ax[0].id && pickedGroupId !== ax[1].id)) return out;
+  const first = pickedGroupId === ax[0].id;
+  const mine = sel.find((s) => s.groupId === pickedGroupId)?.choiceId;
+  const other = ax[first ? 1 : 0];
+  const theirs = sel.find((s) => s.groupId === other.id)?.choiceId;
+  if (!mine) return out;
+  const open = (o: string) => (first ? variantPairOpen(groups, mine, o) : variantPairOpen(groups, o, mine));
+  if (theirs && open(theirs)) return out;
+  const pick = other.choices.find((c) => c.default && open(c.id)) ?? other.choices.find((c) => open(c.id));
+  if (!pick) return out;
+  return [...out.filter((s) => s.groupId !== other.id), { groupId: other.id, choiceId: pick.id }];
 }
 
 export type OptionPrefix = "no" | "side" | "only" | "lite";
@@ -258,6 +329,7 @@ function resolveFlat(groups: readonly OptionGroup[] | undefined, input: readonly
   }
 
   const options: ChosenOption[] = [];
+  const made = new Map<string, ChosenOption>(); // "group\u0000choice" -> the line it became
   const keyParts: string[] = [];
   let extra = 0;
   for (const g of groups ?? []) {
@@ -297,8 +369,24 @@ function resolveFlat(groups: readonly OptionGroup[] | undefined, input: readonly
       const ps = split?.get(c.id);
       const price = ps ? shares[splitChoices.indexOf(c)]! : c.priceCents;
       options.push({ group: g.name, name: c.name, qty: q, priceCents: price, ...(c.productId ? { productId: c.productId } : {}), ...(c.productId && !g.partOf && c.aloneCents !== undefined ? { aloneCents: c.aloneCents } : {}), ...(c.productId && !g.partOf && g.allocCents !== undefined ? { setCents: g.allocCents } : {}), ...(c.productId && !g.partOf && c.taxGroup ? { taxGroup: c.taxGroup } : {}), ...(g.partOf ? { partOf: g.partOf } : {}), ...(c.costCents ? { costCents: c.costCents } : {}), ...(c.uses?.length ? { uses: c.uses } : {}), ...(free ? { freeQty: free } : {}), ...(c.prefix ? { prefix: c.prefix } : {}), ...(g.variant ? { variant: true } : {}), ...(ps ? { parts: ps, ofParts: n } : {}) });
+      made.set(`${g.id}\u0000${c.id}`, options[options.length - 1]!);
       extra += price * (q - free);
       keyParts.push(`${g.id}:${c.id}:${q}${ps ? `@${ps.join(".")}/${n}` : ""}`);
+    }
+  }
+  // The variant grid: one choice from each of the two axes is ONE variant. What is set for that combination stands in place of the two
+  // choices' own values: it is carried on the first axis's line, and the second's line then carries none, so sums are right everywhere.
+  const axes = variantAxes(groups);
+  if (axes) {
+    const pickOf = (g: OptionGroup) => { const m = byGroup.get(g.id); return m?.size === 1 ? g.choices.find((c) => m.has(c.id)) : undefined; };
+    const a = pickOf(axes[0]), b = pickOf(axes[1]);
+    const cell = a && b ? a.cells?.[b.id] : undefined;
+    const oa = a && made.get(`${axes[0].id}\u0000${a.id}`), ob = b && made.get(`${axes[1].id}\u0000${b.id}`);
+    if (cell && oa && ob) {
+      if (cell.off || cell.soldOut) return { ok: false, error: "option_sold_out", groupId: axes[1].id };
+      if (cell.priceCents !== undefined) { extra += cell.priceCents - oa.priceCents - ob.priceCents; oa.priceCents = cell.priceCents; ob.priceCents = 0; }
+      if (cell.costCents !== undefined) { if (cell.costCents) oa.costCents = cell.costCents; else delete oa.costCents; delete ob.costCents; }
+      if (cell.uses !== undefined) { if (cell.uses.length) oa.uses = cell.uses; else delete oa.uses; delete ob.uses; }
     }
   }
   return { ok: true, options, extraCents: extra, key: keyParts.join("|") };
@@ -372,6 +460,14 @@ export function defaultSelection(groups: readonly OptionGroup[] | undefined): Ch
     const c = g.choices.find((x) => x.default && !x.soldOut) ?? g.choices.find((x) => !x.soldOut);
     if (c) out.push({ groupId: g.id, choiceId: c.id });
   }
+  // Two variant axes: start on a combination that is sold (the first axis's starting choice, with the nearest choice of the second that goes with it).
+  const ax = variantAxes(groups);
+  if (ax) {
+    const fixed = fixVariantPair(groups, out, ax[0].id);
+    const a = fixed.find((s) => s.groupId === ax[0].id)?.choiceId, b = fixed.find((s) => s.groupId === ax[1].id)?.choiceId;
+    if (a && b && variantPairOpen(groups, a, b)) return withPartDefaults(groups, fixed);
+    for (const x of ax[0].choices) for (const y of ax[1].choices) if (variantPairOpen(groups, x.id, y.id)) return withPartDefaults(groups, [...out.filter((s) => s.groupId !== ax[0].id && s.groupId !== ax[1].id), { groupId: ax[0].id, choiceId: x.id }, { groupId: ax[1].id, choiceId: y.id }]);
+  }
   return withPartDefaults(groups, out);
 }
 
@@ -379,8 +475,14 @@ export function defaultSelection(groups: readonly OptionGroup[] | undefined): Ch
 export function priceRange(baseCents: Cents, groups: readonly OptionGroup[] | undefined): [Cents, Cents] {
   let lo = baseCents;
   let hi = baseCents;
+  // Two variant axes are one choice of a combination: the range is over the combinations that are sold, each at its own price.
+  const ax = variantAxes(groups);
+  if (ax) {
+    const pairs = ax[0].choices.flatMap((a) => ax[1].choices.filter((b) => variantPairOpen(groups, a.id, b.id)).map((b) => a.cells?.[b.id]?.priceCents ?? a.priceCents + b.priceCents));
+    if (pairs.length) { lo += Math.min(...pairs); hi += Math.max(...pairs); }
+  }
   for (const g of groups ?? []) {
-    if (g.kind !== "single" || !g.required) continue;
+    if (g.kind !== "single" || !g.required || (ax && (g.id === ax[0].id || g.id === ax[1].id))) continue;
     const deltas = g.choices.filter((c) => !c.soldOut).map((c) => c.priceCents);
     if (!deltas.length) continue;
     lo += Math.min(...deltas);

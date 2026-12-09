@@ -380,18 +380,41 @@ export function kitchenCuts(lines: readonly OrderLine[], mode: CutMode, category
   return merged.map((m) => ({ lines: [m.line], lineIds: m.ids }));
 }
 
-/** One sticky label per unit (cup, bag), so each item is identifiable on the pass. */
-export function itemLabel(order: OrderState, line: OrderLine, ctx: PrintContext, size = { widthMm: 50, heightMm: 30 }): Label {
-  return {
-    ...size,
-    copies: 1,
-    fields: [
-      { t: "text", xMm: 3, yMm: 2, text: order.queueNumber ?? "-", heightMm: 9 },
-      { t: "text", xMm: 3, yMm: 13, text: line.name.slice(0, 28), heightMm: 4.5 },
-      { t: "text", xMm: 3, yMm: 19, text: (optionLines(line.options).join(", ") || where(order)).slice(0, 34), heightMm: 3.5 },
-      { t: "text", xMm: 3, yMm: 24, text: `${where(order)}  ${stamp(ctx.now, ctx.timeZone)}`.slice(0, 34), heightMm: 3 },
-    ],
-  };
+/** The label sizes the contract names (Addendum L3, Q&A C-2), and the one this started with. Any other size in mm works too. */
+export const LABEL_SIZES = [{ widthMm: 40, heightMm: 30 }, { widthMm: 50, heightMm: 30 }, { widthMm: 60, heightMm: 40 }] as const;
+
+/**
+ * One sticky label per unit (cup, bag), so each item is identifiable on the pass. The layout follows the label's size: the text grows
+ * or shrinks with it, and each line is cut to what the width holds, so 40 x 30 mm loses nothing off the edge and 60 x 40 mm is not left
+ * half empty. A name too long for its line carries on to a second line when the label is tall enough for one.
+ */
+export function itemLabel(order: OrderState, line: OrderLine, ctx: PrintContext, size: { widthMm: number; heightMm: number } = { widthMm: 50, heightMm: 30 }): Label {
+  // Sized against the 50 x 30 mm label this was first drawn for, by whichever side is the tighter.
+  const k = Math.min(1.6, Math.max(0.6, Math.min(size.heightMm / 30, size.widthMm / 50)));
+  const margin = 3;
+  // A printed letter is about half as wide as it is tall (Zebra's scalable font; the fixed fonts of older printers are close to it).
+  const fits = (heightMm: number) => Math.max(6, Math.floor((size.widthMm - margin * 2) / (heightMm * 0.5)));
+  const r = (n: number) => Math.round(n * 10) / 10;
+  const hQueue = r(9 * k), hName = r(4.5 * k), hOpt = r(3.5 * k), hFoot = r(3 * k);
+  const gap = r(1.5 * k);
+  const fields: Label["fields"] = [];
+  let y = r(2 * k);
+  const put = (text: string, heightMm: number) => { fields.push({ t: "text", xMm: margin, yMm: r(y), text: text.slice(0, fits(heightMm)), heightMm }); y += heightMm + gap; };
+  put(order.queueNumber ?? "-", hQueue);
+  const foot = `${where(order)}  ${stamp(ctx.now, ctx.timeZone)}`;
+  const opts = optionLines(line.options).join(", ") || where(order);
+  // Room for a second line of the name: what is left after the queue number, the name, the options and the foot.
+  const spare = size.heightMm - (y + hName + gap + hOpt + gap + hFoot + 1);
+  const nameFits = fits(hName);
+  if (line.name.length > nameFits && spare + 0.05 >= hName + gap) {
+    const cut = line.name.lastIndexOf(" ", nameFits);
+    const at = cut > nameFits / 2 ? cut : nameFits;
+    put(line.name.slice(0, at).trim(), hName);
+    put(line.name.slice(at).trim(), hName);
+  } else put(line.name, hName);
+  put(opts, hOpt);
+  put(foot, hFoot);
+  return { ...size, copies: 1, fields };
 }
 
 /**

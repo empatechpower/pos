@@ -516,6 +516,10 @@ html .shop .scroll-body, html .shop .e2e-scroll { overflow-y: visible; overflow-
 .oe-plus input { width: 76px; }
 .oe-modal select { padding: 8px 10px; font: inherit; border: 1.5px solid var(--line); border-radius: 10px; background: #fff; }
 .oe-note { font-size: 12px; }
+.oe-grid td, .oe-grid th { padding: 6px; border: 1px solid var(--line); }
+.oe-cell { display: grid; gap: 4px; min-width: 150px; }
+.oe-cell input:not([type=checkbox]) { width: 100%; }
+.oe-cell .oe-plus input { width: 76px; }
 .oe-save { color: #1a7a3c; font-weight: 600; }
 .oe-err { color: #b3261e; }
 .tbl-back { position: fixed; inset: 0; background: rgba(33,25,15,.48); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 30; overscroll-behavior: contain; }

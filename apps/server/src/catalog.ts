@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { PART_SEP, optionPriceKey, subcategoryKey, validateCatalog, withComboAvailability, type BuilderSpec, type Catalog, type Channel, type ChannelKind, type OptionGroup, type PricebookAssignment, type PriceChange, type PriceOverride, type PriceZone, type Product, type TaxGroup, type TaxRule, validateTax, type ProductStock, type Promotion, validatePromotion } from "@pos/core";
+import { CELL_SEP, PART_SEP, optionPriceKey, subcategoryKey, validateCatalog, variantAxes, withComboAvailability, type BuilderSpec, type Catalog, type Channel, type ChannelKind, type OptionGroup, type PricebookAssignment, type PriceChange, type PriceOverride, type PriceZone, type Product, type TaxGroup, type TaxRule, validateTax, type ProductStock, type Promotion, validatePromotion } from "@pos/core";
 import { MAX_IMAGE_BYTES, sniffImage } from "./brand.js";
 import type pg from "pg";
 import type { Db } from "./db/pool.js";
@@ -119,6 +119,8 @@ export class PgCatalogStore implements CatalogStore {
     // Option prices of a price list (handout 1.6). One for an option the item no longer has is passed over, so editing an item's options never fails on it.
     const has = new Set<string>();
     for (const p of products.rows) for (const g of (p.options as OptionGroup[] | null) ?? []) for (const ch of g.choices ?? []) has.add(optionPriceKey(p.id as string, g.id, ch.id));
+    // And each combination of an item's two variant axes (the two choices' ids joined, under the first axis).
+    for (const p of products.rows) { const ax = variantAxes((p.options as OptionGroup[] | null) ?? undefined); if (ax) for (const x of ax[0].choices) for (const y of ax[1].choices) has.add(optionPriceKey(p.id as string, ax[0].id, `${x.id}${CELL_SEP}${y.id}`)); }
     const optionBy = new Map<string, Record<string, number>>();
     for (const r of optionPriceRows.rows) {
       const key = optionPriceKey(r.product_id as string, r.group_id as string, r.choice_id as string);
@@ -337,7 +339,11 @@ export class PgCatalogStore implements CatalogStore {
         const [pid, gid, cid, more] = key.split(PART_SEP);
         if (!pid || !gid || !cid || more !== undefined || !known.has(pid)) throw new ChangeError(`unknown option ${key}`);
         const groups = ((await c.query("SELECT options FROM products WHERE merchant_id=$1 AND id=$2", [m, pid])).rows[0]?.options as OptionGroup[] | null) ?? [];
-        if (!groups.find((g) => g.id === gid)?.choices.some((x) => x.id === cid)) throw new ChangeError(`unknown option ${key}`);
+        // An option of the item, or a combination of its two variant axes (the two choices' ids joined, held on the first axis).
+        const axes = variantAxes(groups);
+        const [ca, cb, cmore] = cid.split(CELL_SEP);
+        const isCell = !!axes && cb !== undefined && cmore === undefined && axes[0].id === gid && axes[0].choices.some((x) => x.id === ca) && axes[1].choices.some((x) => x.id === cb);
+        if (!isCell && !groups.find((g) => g.id === gid)?.choices.some((x) => x.id === cid)) throw new ChangeError(`unknown option ${key}`);
         if (cents === null) { await c.query("DELETE FROM pricebook_option_prices WHERE merchant_id=$1 AND pricebook_id=$2 AND product_id=$3 AND group_id=$4 AND choice_id=$5", [m, pricebookId, pid, gid, cid]); cleared++; continue; }
         if (!Number.isSafeInteger(cents) || cents < 0) throw new ChangeError(`invalid option price for ${key}`);
         await c.query(

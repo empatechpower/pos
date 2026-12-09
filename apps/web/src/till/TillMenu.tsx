@@ -178,17 +178,17 @@ export function TillMenu({ menu, qtyOf, onAdd, onDiscount, onFn, editing }: { me
           const photo = m.imageVersion ? apiUrl(`/api/products/${m.id}/image?v=${m.imageVersion}`) : null;
           const badge = q > 0 ? <span className="qtybadge">{q}</span> : null;
           if (photo) return (
-            <button key={i} data-i={i} className={`tile photo${q ? " inorder" : ""}${m.soldOut ? " soldout" : ""}`} style={outline} onClick={onTile(() => onAdd(m))}>
+            <button key={i} data-i={i} className={`tile photo${q ? " inorder" : ""}${m.soldOut || m.off ? " soldout" : ""}`} style={outline} onClick={onTile(() => onAdd(m))}>
               <img src={photo} alt="" loading="lazy" draggable={false} onError={(e) => e.currentTarget.remove()} />
               <span className="tilefoot"><strong>{m.name}</strong></span>
-              {m.soldOut && <span className="soldribbon">Sold out</span>}{badge}{x}
+              {(m.off || m.soldOut) && <span className="soldribbon">{m.off ? "Off" : "Sold out"}</span>}{badge}{x}
             </button>
           );
           return (
-            <button key={i} data-i={i} className={`tile${q ? " inorder" : ""}${m.soldOut ? " soldout" : ""}`} style={outline} onClick={onTile(() => onAdd(m))}>
+            <button key={i} data-i={i} className={`tile${q ? " inorder" : ""}${m.soldOut || m.off ? " soldout" : ""}`} style={outline} onClick={onTile(() => onAdd(m))}>
               <strong>{m.name}</strong>{badge}
               <span><small>{m.options?.length ? "Options available" : m.subcategory ?? m.category}</small></span>
-              {m.soldOut && <span className="soldribbon">Sold out</span>}{x}
+              {(m.off || m.soldOut) && <span className="soldribbon">{m.off ? "Off" : "Sold out"}</span>}{x}
             </button>
           );
         })}

@@ -1,7 +1,7 @@
 import { validateProductStock, type ProductStock } from "./stock.js";
 import type { Cents } from "./money.js";
 import { hasBuilder, validateBuilderSpec, type BuilderSpec } from "./builder.js";
-import { OPTION_PREFIXES, PART_SEP, SPLIT_MAX_PARTS, SPLIT_MIN_PARTS, defaultSelection, resolveOptions, withPartDefaults, type ChosenOptionInput, type OptionGroup } from "./options.js";
+import { CELL_SEP, OPTION_PREFIXES, PART_SEP, SPLIT_MAX_PARTS, SPLIT_MIN_PARTS, cellChoiceId, defaultSelection, resolveOptions, variantAxes, withPartDefaults, type ChosenOptionInput, type OptionGroup } from "./options.js";
 import type { Availability } from "./windows.js";
 import type { Promotion } from "./promotions.js";
 
@@ -317,7 +317,19 @@ function bookOptions(groups: OptionGroup[], productId: string, book: Pricebook |
   const own = book?.optionPrices;
   if (!own) return groups;
   let any = false;
-  const out = groups.map((g) => ({ ...g, choices: g.choices.map((c) => { const v = own[optionPriceKey(productId, g.id, c.id)]; if (v === undefined || v === c.priceCents) return c; any = true; return { ...c, priceCents: v }; }) }));
+  const axes = variantAxes(groups);
+  const out = groups.map((g) => ({ ...g, choices: g.choices.map((c) => {
+    let next = c;
+    const v = own[optionPriceKey(productId, g.id, c.id)];
+    if (v !== undefined && v !== c.priceCents) { any = true; next = { ...next, priceCents: v }; }
+    // A combination of the two variant axes has its own price on a price list too, under the two choices' ids joined (`cellChoiceId`).
+    // It applies whether or not the combination has anything else set on the item.
+    if (axes && g.id === axes[0].id) for (const b of axes[1].choices) {
+      const cv = own[optionPriceKey(productId, g.id, cellChoiceId(c.id, b.id))];
+      if (cv !== undefined && cv !== c.cells?.[b.id]?.priceCents) { any = true; next = { ...next, cells: { ...next.cells, [b.id]: { ...next.cells?.[b.id], priceCents: cv } } }; }
+    }
+    return next;
+  }) }));
   return any ? out : groups;
 }
 
@@ -352,6 +364,24 @@ export function blockedFor(catalog: Catalog, ctx: PriceContext): Product[] {
   return catalog.products.filter((p) => !Object.prototype.hasOwnProperty.call(book.prices, p.id) && !book.off?.includes(p.id));
 }
 
+/**
+ * What a till shows: everything sellable here, and the items switched off here in their usual place, marked `off`. They carry the price
+ * they keep on this list, but cannot be added to an order.
+ */
+export function tillMenuFor(catalog: Catalog, ctx: PriceContext, sellable: MenuEntry[] = menuFor(catalog, ctx)): MenuEntry[] {
+  const book = pricebookChain(catalog, ctx)[0];
+  if (!book?.off?.length) return sellable;
+  const off = new Set(book.off);
+  const byId = new Map(sellable.map((m) => [m.id, m]));
+  const out: MenuEntry[] = [];
+  for (const p of catalog.products) {
+    const m = byId.get(p.id);
+    if (m) out.push(m);
+    else if (off.has(p.id) && Object.prototype.hasOwnProperty.call(book.prices, p.id)) out.push({ ...p, priceCents: book.prices[p.id]!, pricebookId: book.id, off: true });
+  }
+  return out;
+}
+
 /** Products switched off here, for a till to show greyed out. Online ordering simply leaves them off the menu. */
 export function greyedFor(catalog: Catalog, ctx: PriceContext): Product[] {
   const book = pricebookChain(catalog, ctx)[0];
@@ -367,6 +397,8 @@ export interface MenuEntry extends Product {
   memberPriceCents?: Cents;
   /** Set when this entry is priced for a member: what everyone else pays. */
   listPriceCents?: Cents;
+  /** Switched off on this price list: a till shows it greyed out and will not add it. Never set by `menuFor`, only by `tillMenuFor`. */
+  off?: boolean;
 }
 
 /** Everything sellable in this context, with its price. */
@@ -434,6 +466,11 @@ export function findByBarcode<M extends Product>(menu: readonly M[], code: strin
       const c = g.variant ? g.choices.find((x) => x.barcode?.toLowerCase() === want) : undefined;
       if (c) return { item: m, variant: [...defaultSelection(m.options).filter((s) => s.groupId !== g.id), { groupId: g.id, choiceId: c.id }] };
     }
+    // A combination's own code (Medium + Iced) picks both axes at once.
+    const ax = variantAxes(m.options);
+    if (ax) for (const a of ax[0].choices) for (const [bId, cell] of Object.entries(a.cells ?? {})) {
+      if (cell.barcode?.toLowerCase() === want && ax[1].choices.some((b) => b.id === bId)) return { item: m, variant: [...defaultSelection(m.options).filter((s) => s.groupId !== ax[0].id && s.groupId !== ax[1].id), { groupId: ax[0].id, choiceId: a.id }, { groupId: ax[1].id, choiceId: bId }] };
+    }
   }
   return null;
 }
@@ -451,7 +488,7 @@ export function validateCatalog(c: Catalog): string[] {
   // One code means one thing: an item's barcode and every variant's barcode are all different from each other.
   const codes = new Map<string, string>();
   for (const p of c.products) {
-    const mine: Array<[string, string]> = [...(p.barcode ? [[p.barcode, p.name] as [string, string]] : []), ...(p.options ?? []).flatMap((g) => g.choices.filter((x) => x.barcode).map((x): [string, string] => [x.barcode!, `${p.name} (${x.name})`]))];
+    const mine: Array<[string, string]> = [...(p.barcode ? [[p.barcode, p.name] as [string, string]] : []), ...(p.options ?? []).flatMap((g) => g.choices.filter((x) => x.barcode).map((x): [string, string] => [x.barcode!, `${p.name} (${x.name})`])), ...(p.options ?? []).flatMap((g) => g.choices.flatMap((x) => Object.entries(x.cells ?? {}).filter(([, cell]) => cell?.barcode).map(([bId, cell]): [string, string] => [cell.barcode!, `${p.name} (${x.name} + ${(p.options ?? []).flatMap((o) => o.choices).find((o) => o.id === bId)?.name ?? bId})`])))];
     for (const [code, what] of mine) { const k = code.toLowerCase(); if (codes.has(k)) problems.push(`the barcode ${code} is on both ${codes.get(k)} and ${what}`); else codes.set(k, what); }
   }
   for (const o of c.overrides ?? []) {
@@ -538,9 +575,27 @@ export function validateOptions(productId: string, groups: readonly OptionGroup[
   if (groups.filter((g) => g.variant).length > 2) at("a product has at most 2 variant axes");
   if (new Set(groups.filter((g) => g.split).map((g) => g.split!.parts)).size > 1) at("the groups that split must all cut the item into the same number of parts");
   const gids = new Set<string>();
+  // The variant grid lives on the first of exactly two variant axes, one entry per choice of the second.
+  const axes = variantAxes(groups);
   for (const g of groups) {
     if (!g.id || gids.has(g.id)) at(`option group id "${g.id}" is empty or repeated`);
     if (g.id?.includes(PART_SEP) || g.choices?.some((c) => c.id?.includes(PART_SEP))) at(`option group "${g.name}": an id cannot contain "${PART_SEP}"`);
+    for (const c of g.choices ?? []) {
+      if (c.cells === undefined) continue;
+      if (!axes || g.id !== axes[0].id || !c.cells || typeof c.cells !== "object" || Array.isArray(c.cells)) { at(`"${c.name}" in "${g.name}": only the first of an item's two variant groups holds the combinations`); continue; }
+      if (c.id.includes(CELL_SEP) || axes[1].choices.some((b) => b.id.includes(CELL_SEP))) at(`option group "${g.name}": a variant choice's id cannot contain "${CELL_SEP}" when the item has combinations`);
+      for (const [bId, cell] of Object.entries(c.cells)) {
+        const b = axes[1].choices.find((x) => x.id === bId);
+        const what = `"${c.name} + ${b?.name ?? bId}"`;
+        if (!b) { at(`"${c.name}" in "${g.name}": a combination names a choice that is not in "${axes[1].name}"`); continue; }
+        if (!cell || typeof cell !== "object") { at(`${what}: a combination is a set of values`); continue; }
+        if (cell.priceCents !== undefined && (!Number.isSafeInteger(cell.priceCents) || cell.priceCents < 0)) at(`${what}: the price must be an amount of 0 or more`);
+        if (cell.costCents !== undefined && (!Number.isSafeInteger(cell.costCents) || cell.costCents < 0)) at(`${what}: the cost must be an amount of 0 or more`);
+        if (cell.barcode !== undefined && !/^[A-Za-z0-9._-]{3,40}$/.test(cell.barcode)) at(`${what}: a barcode is 3 to 40 letters, digits, dots or dashes`);
+        if (cell.uses !== undefined && (!Array.isArray(cell.uses) || cell.uses.length > 20 || cell.uses.some((u) => !u || typeof u.itemId !== "string" || !u.itemId || !Number.isInteger(u.qty) || u.qty <= 0 || u.qty > 1_000_000))) at(`${what}: stock use is a list of up to 20 stock items, each a whole number above 0`);
+        for (const k of ["soldOut", "off"] as const) if (cell[k] !== undefined && typeof cell[k] !== "boolean") at(`${what}: ${k} is true or false`);
+      }
+    }
     if (g.allocCents !== undefined) {
       if (!g.choices?.some((c) => c.productId)) at(`option group "${g.name}": only a set of a combo (choices that are menu items) has an allocation`);
       else if (!Number.isSafeInteger(g.allocCents) || g.allocCents < 0) at(`option group "${g.name}": the set's allocation must be an amount of 0 or more`);
@@ -586,6 +641,7 @@ export function validateOptions(productId: string, groups: readonly OptionGroup[
     if (defaults > 1 || (defaults && g.kind !== "single")) at(`option group "${g.name}": only a choose-one group can have one default`);
     if (g.required && g.kind === "single" && !(g.choices ?? []).some((c) => !c.soldOut)) at(`"${g.name}" is required but every choice is sold out`);
   }
+  if (axes && !axes[0].choices.some((a) => axes[1].choices.some((b) => !a.soldOut && !b.soldOut && !a.cells?.[b.id]?.off && !a.cells?.[b.id]?.soldOut))) at(`every combination of "${axes[0].name}" and "${axes[1].name}" is switched off or sold out`);
   return out;
 }
 

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import type { Catalog } from "@pos/core";
+import { LABEL_SIZES, type Catalog } from "@pos/core";
 import { hasPerm, staffFetch, useStaff } from "../auth";
 
 interface Printer {
@@ -274,6 +274,10 @@ export function Printers({ catalog }: { catalog: Catalog }) {
           {kind === "label" && (
             <>
               <div className="row">
+                <label className="field">Label size<select value={LABEL_SIZES.some((z) => z.widthMm === editing.labelWidthMm && z.heightMm === editing.labelHeightMm) ? `${editing.labelWidthMm}x${editing.labelHeightMm}` : ""} onChange={(e) => { const [w, h] = e.target.value.split("x").map(Number); if (w && h) set({ labelWidthMm: w, labelHeightMm: h }); }}>
+                  {LABEL_SIZES.map((z) => <option key={`${z.widthMm}x${z.heightMm}`} value={`${z.widthMm}x${z.heightMm}`}>{z.widthMm} × {z.heightMm} mm</option>)}
+                  <option value="">Another size</option>
+                </select></label>
                 <label className="field">Printer language<select value={editing.language} onChange={(e) => set({ language: e.target.value as Printer["language"] })}><option value="zpl">ZPL (most Zebra)</option><option value="epl">EPL (older Zebra/Eltron)</option></select></label>
                 <label className="field">Label width (mm)<input inputMode="numeric" value={editing.labelWidthMm ?? ""} onChange={(e) => set({ labelWidthMm: Number(e.target.value.replace(/\D/g, "")) || null })} /></label>
                 <label className="field">Label height (mm)<input inputMode="numeric" value={editing.labelHeightMm ?? ""} onChange={(e) => set({ labelHeightMm: Number(e.target.value.replace(/\D/g, "")) || null })} /></label>

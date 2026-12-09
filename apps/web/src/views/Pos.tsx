@@ -38,7 +38,7 @@ import { ChecksBoard, SplitDialog } from "../till/Split";
 import { askForBill, courseProgress, fireNextCourse, isSeatedOrder, mergeTables, tableInfo, transferTable, unmergeProblem, unmergeTables } from "../till/tableOps";
 import { RefundPanel } from "./RefundPanel";
 import { BuilderSheet } from "./BuilderSheet";
-import { groupedBuild, hasBuilder, priceBuild, upsellOffers, type BuildInput, type StoredBuild, type UpsellOffer } from "@pos/core";
+import { tillMenuFor, groupedBuild, hasBuilder, priceBuild, upsellOffers, type BuildInput, type StoredBuild, type UpsellOffer } from "@pos/core";
 import { simulatePayment, usePaySound } from "../paySound";
 
 const startOfDay = () => new Date().setHours(0, 0, 0, 0);
@@ -205,6 +205,8 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
 
   // Prices come from the catalog for this outlet + channel, resolved on the device (works offline).
   const menu = useMemo(() => menuFor(catalog, { outletId: config.outletName, channelId }), [catalog, config.outletName, channelId]);
+  // What the tiles show: the same, plus the items switched off on this price list, greyed out.
+  const tillMenu = useMemo(() => tillMenuFor(catalog, { outletId: config.outletName, channelId }, menu), [catalog, config.outletName, channelId, menu]);
 
   // Switching channel (or a price change arriving) reprices the bag; items the channel doesn't sell are dropped.
   useEffect(() => {
@@ -1297,7 +1299,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
           <TillMenu
             editing={staff ? { layout: prefs.layout ?? till.layout, hasOwn: !!prefs.layout, canEditShop: maySetUp, startRequest: editLayoutAt, onSaveMine: (l) => setLayout(l), onResetMine: () => setLayout(null), onSaveShop: (l) => saveTill({ layout: l }), onManageItem: (m: MenuEntry) => setManaging(m) } : undefined}
             onFn={(id) => { if (!bag.length) return notify("The order is empty."); if (id === "cancel") cancelOrder(); else if (id === "hold") holdCurrent(); else if (prepay) notify("This shop is paid up front: use Pay."); else void sendOrder(); }}
-            menu={menu} qtyOf={qtyOf} onAdd={(m) => (m.soldOut ? undefined : add(m))} onDiscount={() => (staff && bag.length ? setSheet({ scope: "bill" }) : notify(staff ? "Add an item first." : "Sign in to give a discount."))} />
+            menu={tillMenu} qtyOf={qtyOf} onAdd={(m) => (m.off ? notify(`${m.name} is switched off here.`) : m.soldOut ? undefined : add(m))} onDiscount={() => (staff && bag.length ? setSheet({ scope: "bill" }) : notify(staff ? "Add an item first." : "Sign in to give a discount."))} />
         )}
       </main>
       <button className="mobilebar" onClick={() => setSheetOpen(true)}><span>View order · {itemCount} item{itemCount === 1 ? "" : "s"}</span><strong>{formatMoney(priced.total)} ↑</strong></button>

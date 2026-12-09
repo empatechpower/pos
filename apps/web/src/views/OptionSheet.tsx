@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { tx } from "../shopI18n";
-import { MAX_NOTE, PREFIX_LABEL, defaultSelection, formatMoney, resolveOptions, type ChosenOptionInput, type OptionGroup, keepValidSplits, partsLabel, partsMap, pickSplit, shownGroups, splitPartsFor, withPartDefaults } from "@pos/core";
+import { MAX_NOTE, PREFIX_LABEL, fixVariantPair, variantDead, defaultSelection, formatMoney, resolveOptions, type ChosenOptionInput, type OptionGroup, keepValidSplits, partsLabel, partsMap, pickSplit, shownGroups, splitPartsFor, withPartDefaults } from "@pos/core";
 import { PART_COLOURS, PartsPicker } from "../till/PartsPicker";
 
 interface Props {
@@ -52,7 +52,7 @@ export function OptionSheet({ name, description, photoUrl, baseCents, groups, in
 
   /** What the item costs with this variant picked (other choices kept), so the tile, the total and the bag all say the same number. */
   const variantPrice = (g: OptionGroup, choiceId: string) => {
-    const r2 = resolveOptions(groups, [...sel.filter((s) => s.groupId !== g.id), { groupId: g.id, choiceId }]);
+    const r2 = resolveOptions(groups, fixVariantPair(groups, [...sel.filter((s) => s.groupId !== g.id), { groupId: g.id, choiceId }], g.id));
     return baseCents + (r2.ok ? r2.extraCents : (g.choices.find((c) => c.id === choiceId)?.priceCents ?? 0));
   };
   // Split groups (a pizza's toppings, a cake's flavours): the slices tapped on each group's diagram, which that group's next choice goes on.
@@ -63,7 +63,8 @@ export function OptionSheet({ name, description, photoUrl, baseCents, groups, in
       const next = [...cur.filter((s) => s.groupId !== g.id), { groupId: g.id, choiceId }];
       if (!g.variant) return next;
       // A size cut into a different number of slices drops what was placed on slices, and each such group starts from its usual choice again.
-      const kept = keepValidSplits(groups, cur, next);
+      // Two variant axes: a combination that is not sold moves the other axis to one that is.
+      const kept = keepValidSplits(groups, cur, fixVariantPair(groups, next, g.id));
       return [...kept, ...defaultSelection(groups).filter((d) => !kept.some((k) => k.groupId === d.groupId))];
     });
   };
@@ -124,12 +125,12 @@ export function OptionSheet({ name, description, photoUrl, baseCents, groups, in
                         <button
                           key={c.id}
                           className={on ? "on" : ""}
-                          disabled={c.soldOut || (g.kind === "multi" && !on && full)}
+                          disabled={c.soldOut || variantDead(groups, g, c.id) || (g.kind === "multi" && !on && full)}
                           aria-pressed={on}
                           onClick={() => (splitN ? pickOnParts(g, c.id) : g.kind === "single" && (g.required || !on) ? pickOne(g, c.id) : toggle(g, c.id))} // an optional choose-one can be tapped again to clear it
                         >
                           <span>{splitN > 0 && on && <i className="partdot" style={{ background: colourOf(g, c.id) }} aria-hidden />}{c.prefix ? `${PREFIX_LABEL[c.prefix]} ${c.name}` : c.name}</span>
-                          {splitN > 0 && on && mine?.parts ? <small>{partsLabel(mine.parts, splitN)}{got && got.priceCents > 0 ? ` · +${formatMoney(got.priceCents)}` : ""}</small> : c.soldOut ? <small>{tx("Sold out")}</small> : g.variant && g.kind === "single" ? <small>{formatMoney(variantPrice(g, c.id))}</small> : c.priceCents > 0 ? <small>+{formatMoney(c.priceCents)}</small> : null}
+                          {splitN > 0 && on && mine?.parts ? <small>{partsLabel(mine.parts, splitN)}{got && got.priceCents > 0 ? ` · +${formatMoney(got.priceCents)}` : ""}</small> : c.soldOut || variantDead(groups, g, c.id) ? <small>{tx("Sold out")}</small> : g.variant && g.kind === "single" ? <small>{formatMoney(variantPrice(g, c.id))}</small> : c.priceCents > 0 ? <small>+{formatMoney(c.priceCents)}</small> : null}
                         </button>
                       );
                     })}

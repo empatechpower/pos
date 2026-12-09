@@ -267,6 +267,28 @@ describe("paying for an order with member credit", () => {
     expect((await call("/api/catalog/products/set-up", { method: "DELETE", staff: mgr })).status).toBeLessThan(500);
   });
 
+  // Kickoff specification C3.2 and C3.3: two variant axes, and each combination is one variant with its own price and barcode.
+  it("a variant grid: combinations are saved with the item, priced on a price list, and refused when they name no real choice", async () => {
+    const options = (cells: object) => [
+      { id: "size", name: "Size", kind: "single", required: true, variant: true, choices: [{ id: "m", name: "Medium", priceCents: 0, default: true, cells }, { id: "l", name: "Large", priceCents: 100 }] },
+      { id: "temp", name: "Temperature", kind: "single", required: true, variant: true, choices: [{ id: "hot", name: "Hot", priceCents: 0, default: true }, { id: "iced", name: "Iced", priceCents: 50 }] },
+    ];
+    const save = (cells: object) => call("/api/catalog/products", { staff: mgr, body: { id: "grid-coffee", name: "Grid Coffee", category: "Drinks", priceCents: 300, options: options(cells) } });
+    expect((await save({ cold: { priceCents: 80 } })).status).toBe(400); // "cold" is not a temperature
+    expect((await save({ iced: { priceCents: 80, barcode: "GRID-M-ICED" } })).status).toBe(200);
+    const served = ((await call("/api/catalog")).json.products as any[]).find((p) => p.id === "grid-coffee");
+    expect(served.options[0].choices[0].cells).toEqual({ iced: { priceCents: 80, barcode: "GRID-M-ICED" } });
+    // The combination's own price on a price list, under the two choices' ids joined.
+    const bookId = (await call("/api/catalog")).json.defaultPricebookId;
+    const bulk = (optionPrices: object) => call(`/api/catalog/pricebooks/${bookId}/bulk`, { staff: mgr, body: { optionPrices } });
+    expect((await bulk({ "grid-coffee>size>m+cold": 60 })).status).toBe(400);
+    expect((await bulk({ "grid-coffee>temp>m+iced": 60 })).status).toBe(400); // the first variant group holds the grid
+    expect((await bulk({ "grid-coffee>size>m+iced": 60 })).status).toBe(200);
+    expect((await call("/api/catalog")).json.pricebooks.find((b: any) => b.id === bookId).optionPrices["grid-coffee>size>m+iced"]).toBe(60);
+    expect((await bulk({ "grid-coffee>size>m+iced": null })).status).toBe(200);
+    expect((await call("/api/catalog/products/grid-coffee", { method: "DELETE", staff: mgr })).status).toBeLessThan(500);
+  });
+
   // 14 Nov handout 1.5: a part's own options are chosen inside the combo and charged on top; each set can carry its own figure; and what
   // each part sold for alone is kept on the order, so the combo's price can be shared back to its parts.
   it("a combo part with options of its own: chosen inside the combo, charged, and the shares kept with the order", async () => {

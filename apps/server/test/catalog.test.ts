@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { PRESETS, greyedFor, menuFor, resolvePrice, type Catalog } from "@pos/core";
+import { PRESETS, greyedFor, menuFor, resolvePrice, tillMenuFor, type Catalog } from "@pos/core";
 import { buildApp } from "../src/app.js";
 import { createStaff } from "../src/auth.js";
 import { PgCatalogStore } from "../src/catalog.js";
@@ -233,6 +233,11 @@ describe("turning items off in a pricebook, free items, bulk edits and copying a
     expect(resolvePrice(c, "teh", ctx(ch))).toBeNull();
     expect(menuFor(c, ctx(ch)).some((m) => m.id === "teh")).toBe(false);
     expect(greyedFor(c, ctx(ch)).map((p) => p.id)).toContain("teh"); // a till shows it greyed out
+    const tile = tillMenuFor(c, ctx(ch)).find((m) => m.id === "teh")!;
+    expect(tile.off).toBe(true); // in its usual place on the till, marked off, at the price it keeps
+    expect(tile.priceCents).toBe(before!.priceCents);
+    expect(tillMenuFor(c, ctx(ch)).map((m) => m.id)).toEqual(c.products.filter((p) => p.id === "teh" || menuFor(c, ctx(ch)).some((m) => m.id === p.id)).map((p) => p.id));
+    expect(tillMenuFor(c, ctx("dine-in")).some((m) => m.off)).toBe(false);
     expect(resolvePrice(c, "teh", ctx("dine-in"))).not.toBeNull(); // other pricebooks are untouched
     expect(c.pricebooks.find((b) => b.id === pb)!.prices.teh).toBe(before!.priceCents); // the price is still there
     await put(`/api/catalog/pricebooks/${pb}/off/teh`, { off: false });
