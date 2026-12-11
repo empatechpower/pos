@@ -232,7 +232,7 @@ export function Reports({ config, catalog }: { config: BusinessConfig; catalog?:
       rowsOut = [["Staff", "Taken (S$)", "Orders", "Average order (S$)", "Cash (S$)", "PayNow (S$)", "Card (S$)", "Credit (S$)", "Refunds approved", "Refunded (S$)", "Discounts given", "Discounted (S$)", "Orders voided", "Voided (S$)", "Net (S$)"],
         ...staffRows.map((r) => [r.name, money(r.takenCents), r.orders, money(r.averageCents), money(r.byMethod.cash ?? 0), money(r.byMethod.paynow ?? 0), money(r.byMethod.card ?? 0), money(r.byMethod.credit ?? 0), r.refunds, money(r.refundedCents), r.discounts, money(r.discountCents), r.voids, money(r.voidedCents), money(r.netCents)])];
     } else if (tab === "products") {
-      rowsOut = [["Item", "Category", "Quantity", "Sales (S$)", "Average (S$)", "Share of sales (%)", "Cost (S$)", "Profit (S$)", "Margin (%)"], ...mix.map((m) => [m.name, m.category, m.qty, money(m.cents), money(m.averageCents), (m.share * 100).toFixed(1), m.costCents !== undefined ? money(m.costCents) : "", m.profitCents !== undefined ? money(m.profitCents) : "", m.marginPct !== undefined ? m.marginPct.toFixed(1) : ""])];
+      rowsOut = [["Item", "Category", "Quantity", "Weight (kg)", "Sales (S$)", "Average (S$)", "Share of sales (%)", "Cost (S$)", "Profit (S$)", "Margin (%)"], ...mix.map((m) => [m.name, m.category, m.qty, m.grams ? (m.grams / 1000).toFixed(3) : "", money(m.cents), money(m.averageCents), (m.share * 100).toFixed(1), m.costCents !== undefined ? money(m.costCents) : "", m.profitCents !== undefined ? money(m.profitCents) : "", m.marginPct !== undefined ? m.marginPct.toFixed(1) : ""])];
     } else if (tab === "orders") {
       rowsOut = [["Date", "Time", "Order", "Where", "Customer", "Items", "Total (S$)", "Status"], ...rows.map((r) => [dayKey(r.o.openedAt), timeOf(r.o.openedAt), r.o.queueNumber ?? "", r.o.spot ?? r.o.channelName ?? r.o.fulfilment, r.member, r.items, money(r.total), r.o.voided ? "Voided" : isFullyPaid(r.o, config) ? "Paid" : "Open"])];
     } else if (tab === "credit") {
@@ -346,13 +346,13 @@ export function Reports({ config, catalog }: { config: BusinessConfig; catalog?:
                 </div>
                 <div className="rp-card"><h3>Top {top.length || 10}</h3>
                   {top.length === 0 ? <p className="muted">Nothing sold in this selection.</p> : top.map((x) => (
-                    <div className="rp-hbar" key={x.name}><span style={{ width: 110, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{x.name}</span><span className="rp-track"><i style={{ width: `${(value(x) / biggest) * 100}%` }} /></span><span style={{ minWidth: 80 }}>{sort === "qty" ? `${x.qty} sold` : sort === "profit" ? (x.profitCents !== undefined ? formatMoney(x.profitCents) : "no cost") : formatMoney(x.cents)}</span></div>
+                    <div className="rp-hbar" key={x.name}><span style={{ width: 110, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{x.name}</span><span className="rp-track"><i style={{ width: `${(value(x) / biggest) * 100}%` }} /></span><span style={{ minWidth: 80 }}>{sort === "qty" ? (x.grams ? `${(x.grams / 1000).toFixed(3)} kg` : `${x.qty} sold`) : sort === "profit" ? (x.profitCents !== undefined ? formatMoney(x.profitCents) : "no cost") : formatMoney(x.cents)}</span></div>
                   ))}
                 </div>
                 <div className="rp-card"><h3>{ranked.length} products</h3>
                   {ranked.filter((p) => !needle || p.name.toLowerCase().includes(needle)).map((p) => (
                     <button key={p.name} className="rp-row" onClick={() => open({ kind: "product", name: p.name })}>
-                      <span className="rp-main"><b>{p.name}</b><small>{p.category} · {p.qty} sold · avg {formatMoney(p.averageCents)} · {pct(p.share * 100)}{p.profitCents !== undefined ? ` · profit ${formatMoney(p.profitCents)} (${p.marginPct!.toFixed(0)}%)` : ""}</small></span><span className="rp-amt">{formatMoney(p.cents)}</span><span className="rp-chev">›</span>
+                      <span className="rp-main"><b>{p.name}</b><small>{p.category} · {p.grams ? `${(p.grams / 1000).toFixed(3)} kg sold in ${p.qty} pack${p.qty === 1 ? "" : "s"} · avg ${formatMoney(Math.round((p.cents * 1000) / p.grams))}/kg` : `${p.qty} sold · avg ${formatMoney(p.averageCents)}`} · {pct(p.share * 100)}{p.profitCents !== undefined ? ` · profit ${formatMoney(p.profitCents)} (${p.marginPct!.toFixed(0)}%)` : ""}</small></span><span className="rp-amt">{formatMoney(p.cents)}</span><span className="rp-chev">›</span>
                     </button>
                   ))}
                 </div>

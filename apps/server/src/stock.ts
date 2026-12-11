@@ -42,7 +42,7 @@ export async function reconcileOrderStock(db: Db, merchantId: string, outletId: 
     const want = new Map<string, number>();
     if (order.stage !== "cancelled") {
       for (const l of order.lines) {
-        for (const u of consumptionPlan(catalog, { productId: l.productId, qty: Math.max(0, l.qty), options: l.options, build: l.build, ...(l.weight ? { weight: l.weight } : {}) })) want.set(`${l.lineId}|${u.itemId}`, -u.qty);
+        for (const u of consumptionPlan(catalog, { productId: l.productId, qty: Math.max(0, l.qty), options: l.options, build: l.build, ...(l.weight ? { weight: l.weight } : {}), ...(l.pack ? { pack: l.pack } : {}) })) want.set(`${l.lineId}|${u.itemId}`, -u.qty);
       }
     }
     for (const key of new Set([...have.keys(), ...want.keys()])) {
@@ -68,7 +68,7 @@ export async function reconcileOrderStock(db: Db, merchantId: string, outletId: 
  * the outlet has that many or fewer. Managers are told once each time an item goes low (not at every sale after that); when stock
  * is received or counted above the level again, the item can warn afresh. `itemIds` narrows the look to the items that just moved.
  */
-export async function checkLowStock(db: Db, merchantId: string, outletId: string, itemIds: readonly string[] | null, tell: (text: string) => Promise<void>): Promise<string[]> {
+export async function checkLowStock(db: Db, merchantId: string, outletId: string, itemIds: readonly string[] | null, tell: (text: string, outletId?: string) => Promise<void>): Promise<string[]> {
   const items = (await db.query("SELECT id, name, unit, low_level FROM inventory_items WHERE merchant_id=$1 AND active AND low_level IS NOT NULL AND ($2::text[] IS NULL OR id = ANY($2::text[]))", [merchantId, itemIds ? [...itemIds] : null])).rows;
   if (!items.length) return [];
   const have = await onHandAt(db, merchantId, outletId);
@@ -82,12 +82,12 @@ export async function checkLowStock(db: Db, merchantId: string, outletId: string
       await db.query("DELETE FROM stock_low_alerts WHERE merchant_id=$1 AND outlet_id=$2 AND item_id=$3", [merchantId, outletId, i.id]);
     }
   }
-  if (wentLow.length) await tell(`Low stock at ${outletId}:\n${wentLow.slice(0, 20).join("\n")}${wentLow.length > 20 ? `\nand ${wentLow.length - 20} more` : ""}`).catch(() => undefined);
+  if (wentLow.length) await tell(`Low stock at ${outletId}:\n${wentLow.slice(0, 20).join("\n")}${wentLow.length > 20 ? `\nand ${wentLow.length - 20} more` : ""}`, outletId).catch(() => undefined);
   return wentLow;
 }
 
 /** Staff routes: stock items, receiving, stocktakes, waste, and the movement history. */
-export function registerStock(app: FastifyInstance, d: { db: Db; merchantId: string; needs: (p: Permission) => (req: FastifyRequest, reply: FastifyReply) => Promise<unknown>; outletIds: () => Promise<string[]>; defaultOutlet: string; /** Tell managers (Telegram). */ tell?: (text: string) => Promise<void> }) {
+export function registerStock(app: FastifyInstance, d: { db: Db; merchantId: string; needs: (p: Permission) => (req: FastifyRequest, reply: FastifyReply) => Promise<unknown>; outletIds: () => Promise<string[]>; defaultOutlet: string; /** Tell managers (Telegram). */ tell?: (text: string, outletId?: string) => Promise<void> }) {
   const tell = d.tell ?? (async () => undefined);
   const manage = { preHandler: d.needs("catalog.manage") };
   const outletOf = async (asked: unknown) => {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { PRESETS, kg, parseKg, quoteOrder, receipt, reduceOrder, weighedPrice, weightText, type Catalog, type OrderEvent } from "../src/index.js";
+import { PRESETS, productMix, kg, parseKg, quoteOrder, receipt, reduceOrder, weighedPrice, weightText, type Catalog, type OrderEvent } from "../src/index.js";
 
 /** Sold by weight: the price is per kg, each sale is one line of quantity 1 at the weighed price, and the line keeps the weight. */
 describe("sold by weight", () => {
@@ -38,5 +38,18 @@ describe("sold by weight", () => {
     expect(weightText({ grams: 452, perKgCents: 320 }, 1)).toBe("0.452 kg x S$3.20/kg");
     expect(weightText({ grams: 452, perKgCents: 320 }, 2)).toBe("2 x 0.452 kg x S$3.20/kg");
     expect(weightText({ grams: 452, perKgCents: 320, manual: true }, 3)).toBe("3 x 0.452 kg x S$3.20/kg (typed)");
+  });
+  it("the product mix adds up the weight sold: each weighing's own weight, times its packs", () => {
+    let n = 0;
+    const ev = (b: object) => ({ id: `m${++n}`, orderId: "o", deviceId: "t", ts: 1000 + n, seq: n, ...b }) as unknown as OrderEvent;
+    const o = reduceOrder("o", [
+      ev({ type: "OrderOpened", fulfilment: "takeaway", queueNumber: "A1" }),
+      ev({ type: "ItemAdded", lineId: "a", productId: "banana", name: "Bananas", unitCents: 145, qty: 1, weight: { grams: 452, perKgCents: 320 } }),
+      ev({ type: "ItemAdded", lineId: "b", productId: "banana", name: "Bananas", unitCents: 387, qty: 2, weight: { grams: 1210, perKgCents: 320 } }),
+      ev({ type: "ItemAdded", lineId: "c", productId: "kopi", name: "Kopi", unitCents: 230, qty: 3 }),
+    ]);
+    const mix = productMix([o!], () => "Fruit");
+    expect(mix.find((m) => m.name === "Bananas")).toMatchObject({ qty: 3, grams: 452 + 2 * 1210, cents: 145 + 2 * 387 });
+    expect(mix.find((m) => m.name === "Kopi")).not.toHaveProperty("grams");
   });
 });

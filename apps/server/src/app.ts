@@ -120,11 +120,11 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   if (db) await ensureDefaultOutlet(db, merchantId, config.outletName, config.outletName);
 
   /** Tax follows the country of the outlet (standing rule 1): the country's pack is written into the pricing rules at start and whenever the outlet is saved. */
-  const outletTax = new Map<string, { country: string; gstOn: boolean | null; serviceMode: "qsr" | "tsr" | "retail" | null; tenderRounding: Record<string, number>; taxRemovable: boolean }>();
+  const outletTax = new Map<string, { country: string; gstOn: boolean | null; serviceMode: "qsr" | "tsr" | "retail" | null; tenderRounding: Record<string, number>; taxRemovable: boolean; serviceRatePct: number | null }>();
   async function applyOutletTax(): Promise<void> {
     const all = db ? await listOutlets(db, merchantId) : [];
     outletTax.clear();
-    for (const o of all) outletTax.set(o.id, { country: o.country, gstOn: o.gstOn, serviceMode: o.serviceMode, tenderRounding: o.tenderRounding, taxRemovable: o.taxRemovable });
+    for (const o of all) outletTax.set(o.id, { country: o.country, gstOn: o.gstOn, serviceMode: o.serviceMode, tenderRounding: o.tenderRounding, taxRemovable: o.taxRemovable, serviceRatePct: o.serviceRatePct });
     const p = withTaxPack(config.pricing, outletTax.get(config.outletName)?.country);
     delete config.pricing.rounding;
     Object.assign(config.pricing, p);
@@ -138,7 +138,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   await applyTaxGroups();
   /**
    * The shop's rules as one outlet trades by them: its country's tax pack, and whether it charges tax at all (its own answer, or the brand's
-   * switch when it has none). Everything else is the brand's. An order keeps the answer it was opened with (`taxOn`), so it never reprices.
+   * switch when it has none), and its own service charge rate when it has one (0 = none here). Everything else is the brand's. An order keeps the answer it was opened with (`taxOn`), so it never reprices.
    */
   function configFor(outletId: string | null | undefined): BusinessConfig {
     const o = outletId ? outletTax.get(outletId) : undefined;
@@ -146,7 +146,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     // The outlet's own switches: tax removal (within what its country allows) and rounding by tender (to a step its country offers).
     const pricing = withTaxPack({ ...config.pricing, taxRemovable: o.taxRemovable }, o.country);
     const rounding = cleanTenderRounding(o.tenderRounding, o.country) ?? {};
-    return { ...config, ...(o.serviceMode ? { serviceMode: o.serviceMode } : {}), pricing: { ...pricing, gstOn: o.gstOn ?? config.pricing.gstOn, ...(Object.keys(rounding).length ? { tenderRounding: rounding } : {}) } };
+    return { ...config, ...(o.serviceMode ? { serviceMode: o.serviceMode } : {}), pricing: { ...pricing, gstOn: o.gstOn ?? config.pricing.gstOn, ...(o.serviceRatePct !== null ? { serviceRate: o.serviceRatePct / 100 } : {}), ...(Object.keys(rounding).length ? { tenderRounding: rounding } : {}) } };
   }
 
   const streams = new Set<(s: StoredEvent[]) => void>();
@@ -260,7 +260,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       const outletId = (await store.outletOfOrder?.(orderId)) ?? undefined;
       return print.divertKitchen(order, printerId, { catalog: await catalog.load(), config, print: await printCtxFor(order, outletId), outletId }, covers);
     },
-    notify: async (text) => { await (app as unknown as { notifyManagers?: (t: string) => Promise<void> }).notifyManagers?.(`Kitchen screen alert: ${text}`); },
+    notify: async (text, outletId) => { await (app as unknown as { notifyManagers?: (t: string, all?: boolean, o?: string | null) => Promise<void> }).notifyManagers?.(`Kitchen screen alert: ${text}`, false, outletId ?? null); },
   }) : null;
   (app as unknown as { kds?: Kds | null }).kds = kds;
   async function kdsAfter(orderIds: string[]) {
@@ -331,7 +331,8 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   }
 
   /** Stock follows the orders: after any change to an order, its stock movements are made to match its lines (once each; a cancel puts it back). */
-  const tellManagers = async (text: string) => { await (app as unknown as { notifyManagers?: (t: string) => Promise<void> }).notifyManagers?.(text); };
+  /** `outletId` says which outlet the alert is about, so an outlet's own Telegram group hears only its own. */
+  const tellManagers = async (text: string, outletId?: string | null) => { await (app as unknown as { notifyManagers?: (t: string, all?: boolean, outletId?: string | null) => Promise<void> }).notifyManagers?.(text, false, outletId ?? null); };
   /**
    * Promotion redemptions, kept in step with the orders: one row per promotion per live order. A promotion that reaches its total limit is
    * marked used up (it then fires nowhere); voiding orders or raising the limit brings it back.
@@ -1109,7 +1110,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
    * Create or change an outlet. Adding an outlet, moving it between franchises and switching it off are for the brand owner;
    * a manager of an outlet (or of its franchise) can update its name, address, phone and opening hours.
    */
-  app.put<{ Params: { id: string }; Body: { name?: string; franchiseId?: string | null; address?: string | null; phone?: string | null; hours?: string | null; active?: boolean; serviceMode?: string | null; prepMinutes?: number | null; latitude?: number | null; longitude?: number | null; country?: string; gstRegNo?: string | null; uen?: string | null; gstOn?: boolean | null; receiptFooter?: string | null; customerService?: string | null; tenderRounding?: Record<string, number> | null; taxRemovable?: boolean } }>("/api/outlets/:id", { preHandler: needs("device.manage") }, async (req, reply) => {
+  app.put<{ Params: { id: string }; Body: { name?: string; franchiseId?: string | null; address?: string | null; phone?: string | null; hours?: string | null; active?: boolean; serviceMode?: string | null; prepMinutes?: number | null; latitude?: number | null; longitude?: number | null; country?: string; gstRegNo?: string | null; uen?: string | null; gstOn?: boolean | null; receiptFooter?: string | null; customerService?: string | null; tenderRounding?: Record<string, number> | null; taxRemovable?: boolean; serviceRatePct?: number | null } }>("/api/outlets/:id", { preHandler: needs("device.manage") }, async (req, reply) => {
     const visible = await visibleOutletIds(db, merchantId, req.staff!);
     const id = req.params.id;
     const b = req.body ?? {};
@@ -1151,13 +1152,16 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     if (!tenderRounding) return reply.code(400).send({ error: "bad_rounding", message: `Rounding is by tender, to one of: ${taxPackFor(country).roundingSteps.join(", ")} cents, or none.` });
     if (b.taxRemovable !== undefined && typeof b.taxRemovable !== "boolean") return reply.code(400).send({ error: "taxRemovable is true or false" });
     const taxRemovable = b.taxRemovable === undefined ? existing?.taxRemovable ?? false : b.taxRemovable;
+    // Its own service charge rate: a percentage like the brand's, 0 for none here, or null to follow the brand. The brand owner's to set.
+    if (b.serviceRatePct !== undefined && b.serviceRatePct !== null && !validServiceRatePct(b.serviceRatePct)) return reply.code(400).send({ error: "serviceRatePct is a percentage from 0 to 30, to one decimal place, or null to follow the brand" });
+    const serviceRatePct = b.serviceRatePct === undefined ? existing?.serviceRatePct ?? null : b.serviceRatePct;
     const same = (x: Record<string, number>, y: Record<string, number>) => JSON.stringify(Object.entries(x).sort()) === JSON.stringify(Object.entries(y).sort());
-    if (visible !== null && existing && (country !== existing.country || gstRegNo !== existing.gstRegNo || uen !== existing.uen || gstOn !== existing.gstOn || taxRemovable !== existing.taxRemovable || !same(tenderRounding, cleanTenderRounding(existing.tenderRounding, existing.country) ?? {}))) return reply.code(403).send({ error: "brand_only", message: "Only the brand owner can change an outlet's country, its tax, its rounding, or its registration numbers." });
+    if (visible !== null && existing && (country !== existing.country || gstRegNo !== existing.gstRegNo || uen !== existing.uen || gstOn !== existing.gstOn || taxRemovable !== existing.taxRemovable || serviceRatePct !== existing.serviceRatePct || !same(tenderRounding, cleanTenderRounding(existing.tenderRounding, existing.country) ?? {}))) return reply.code(403).send({ error: "brand_only", message: "Only the brand owner can change an outlet's country, its tax, its service charge, its rounding, or its registration numbers." });
     // The receipt's closing lines (up to four, 42 letters each, as wide as the paper) and the customer service line: the outlet's manager may set these.
     const receiptFooter = b.receiptFooter === undefined ? existing?.receiptFooter ?? null : (String(b.receiptFooter ?? "").split("\n").map((x) => x.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 42)).filter(Boolean).slice(0, 4).join("\n") || null);
     const customerService = b.customerService === undefined ? existing?.customerService ?? null : text(b.customerService, 60);
-    await upsertOutlet(db, merchantId, { id, name, franchiseId, receiptFooter, customerService, tenderRounding, taxRemovable, address: text(b.address, 200), phone: text(b.phone, 40), hours: text(b.hours, 120), active, serviceMode, prepMinutes, latitude, longitude, country, gstRegNo, uen, gstOn });
-    await audit(db, merchantId, req.staff!.id, "outlet.save", { id, name, franchiseId, serviceMode, prepMinutes, country, gstRegNo, uen, gstOn, created: !existing });
+    await upsertOutlet(db, merchantId, { id, name, franchiseId, receiptFooter, customerService, tenderRounding, taxRemovable, address: text(b.address, 200), phone: text(b.phone, 40), hours: text(b.hours, 120), active, serviceMode, prepMinutes, latitude, longitude, country, gstRegNo, uen, gstOn, serviceRatePct });
+    await audit(db, merchantId, req.staff!.id, "outlet.save", { id, name, franchiseId, serviceMode, prepMinutes, country, gstRegNo, uen, gstOn, serviceRatePct, created: !existing });
     await applyOutletTax();
     return { ok: true };
   });
@@ -1361,7 +1365,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
 
   registerDisplay(app, { db, merchantId, needsDevice });
   registerPromoAdmin(app, { db, merchantId, needs });
-  const tabs = new TabService({ db, merchantId, config, configFor, eventsForOrder: (id) => store.eventsForOrder(id), members, ingest, now, loadCatalog: () => catalog.load(), alert: (text) => { void (app as unknown as { notifyManagers?: (t: string, all?: boolean) => Promise<void> }).notifyManagers?.(text, true)?.catch(() => undefined); } });
+  const tabs = new TabService({ db, merchantId, config, configFor, eventsForOrder: (id) => store.eventsForOrder(id), members, ingest, now, loadCatalog: () => catalog.load(), alert: (text, outletId) => { void (app as unknown as { notifyManagers?: (t: string, all?: boolean, o?: string | null) => Promise<void> }).notifyManagers?.(text, true, outletId ?? null)?.catch(() => undefined); } });
   // Every completed tab payment prints its own receipt: the lines and components as quoted, who paid, who recorded it, and what is left on the tab.
   if (print) {
     tabs.onPaymentCompleted = async (paymentId) => {
@@ -1431,7 +1435,13 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   // Delivery orders from a photo (Q&A H-2). With no reading service set up (ANTHROPIC_API_KEY) the till and the bot say it is off.
   const deliverySlips = db ? new DeliverySlips({ db, merchantId, reader: slipReader === undefined ? claudeSlipReader(env) : slipReader, products: async () => (await catalog.load()).products }) : null;
   if (deliverySlips) registerDeliverySlips(app, { slips: deliverySlips, needs });
-  if (catalogAdmin) registerTelegram(app, { ...(deliverySlips ? { slips: deliverySlips } : {}), db, merchantId, merchantName: config.name, outletId: config.outletName, needsDevice, integ: integrations ?? { publicUrl: "" }, cat: catalogAdmin as PgCatalogStore, needs, reports: { sales: salesReport, orders: ordersReport, today: () => dayOf(Date.now()), hour: () => hourOf(Date.now()) }, tabs: {
+  if (catalogAdmin) registerTelegram(app, { ...(deliverySlips ? { slips: deliverySlips } : {}), db, merchantId, merchantName: config.name, outletId: config.outletName, needsDevice, integ: integrations ?? { publicUrl: "" }, cat: catalogAdmin as PgCatalogStore, needs, reports: { sales: salesReport, orders: ordersReport, today: () => dayOf(Date.now()), hour: () => hourOf(Date.now()),
+    // Each outlet's own figures, for a brand with more than one: only the outlets that sold something.
+    byOutlet: async (from, to) => {
+      const out: Array<{ name: string; orders: number; grossCents: number }> = [];
+      for (const o of await listOutlets(db, merchantId)) { const r = await salesReport(from, to, [o.id]); if (r.orders) out.push({ name: o.name, orders: r.orders, grossCents: r.grossCents }); }
+      return out;
+    } }, tabs: {
       open: () => tabs.openSummary(),
       view: async (id) => { try { return (await tabs.view(id, "")) as never; } catch { return null; } },
       release: async (id, staffId) => { await tabs.release_(id); await audit(db, merchantId, staffId, "tab.release", { tab: id, via: "telegram" }); },
@@ -1453,6 +1463,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
           { key: "pointsDeductTax", label: "Points can pay tax", on: o.pointsDeductTax },
           { key: "pointsDeductDeposit", label: "Points can pay container deposit", on: o.pointsDeductDeposit },
           { key: "splitSharePromo", label: "Split bills can share one promotion discount", on: o.splitSharePromo },
+          { key: "receiptPackagingByItem", label: "Receipt shows take-away containers under each item", on: o.receiptPackagingByItem },
         ];
       },
       setBrand: async (key, on, staffId) => {
@@ -1787,6 +1798,13 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       return changed(req, reply, "default", () => cat.setDefaultPricebook(req.body!.pricebookId!));
     });
 
+    // Take-away packaging: a category's default container, put on every item in it (the merchant then confirms or changes each item).
+    app.post<{ Body: { category?: string; packagingProductId?: string | null; containersPerUnit?: number } }>("/api/catalog/categories/packaging", manage, async (req, reply) => {
+      const b = req.body ?? {};
+      if (typeof b.category !== "string" || !b.category.trim()) return bad(reply, "category is required");
+      if (b.packagingProductId !== null && typeof b.packagingProductId !== "string") return bad(reply, "packagingProductId is a container's id, or null for none");
+      return changed(req, reply, "category.packaging", () => cat.setCategoryPackaging(b.category!.trim(), b.packagingProductId ?? null, b.containersPerUnit ?? 1));
+    });
     app.post<{ Body: { category?: string; from?: string; to?: string; names?: Record<string, string> } }>("/api/catalog/subcategories/rename", manage, async (req, reply) => {
       const category = req.body?.category?.trim(), from = req.body?.from?.trim(), to = (req.body?.to ?? "").replace(/\s+/g, " ").trim();
       if (!category || !from) return bad(reply, "category and from are required");
@@ -1831,7 +1849,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       await audit(db, merchantId, req.staff!.id, "catalog.outlet_dates", { productId: req.params.id, outlet: outletId, sellFrom: b.sellFrom ?? null, sellUntil: b.sellUntil ?? null });
       return { ok: true, version: r.version };
     });
-    app.post<{ Body: { id?: string; name?: string; category?: string; subcategory?: string | null; soldOut?: boolean; pointsExempt?: boolean; bcrs?: boolean; priceCents?: number; description?: string; altName?: string; names?: Record<string, string>; builder?: BuilderSpec | null; taxInclusive?: boolean | null; taxGroup?: string | null; stock?: ProductStock | null; options?: OptionGroup[]; byWeight?: boolean; bcrsUnits?: number; sellFrom?: number | null; sellUntil?: number | null } }>(
+    app.post<{ Body: { id?: string; name?: string; category?: string; subcategory?: string | null; soldOut?: boolean; pointsExempt?: boolean; bcrs?: boolean; priceCents?: number; description?: string; altName?: string; names?: Record<string, string>; builder?: BuilderSpec | null; taxInclusive?: boolean | null; taxGroup?: string | null; stock?: ProductStock | null; options?: OptionGroup[]; byWeight?: boolean; bcrsUnits?: number; sellFrom?: number | null; sellUntil?: number | null; packagingProductId?: string | null; containersPerUnit?: number; systemManaged?: boolean } }>(
       "/api/catalog/products",
       manage,
       async (req, reply) => {
@@ -1857,7 +1875,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
         if (b.taxGroup !== undefined && b.taxGroup !== null && (typeof b.taxGroup !== "string" || b.taxGroup.length > 40)) return bad(reply, "taxGroup must be a short name or null");
         if (b.builder !== undefined && b.builder !== null && (typeof b.builder !== "object" || Array.isArray(b.builder))) return bad(reply, "builder must be an object with groups or variants, or null to remove it");
         return changed(req, reply, "product", () =>
-          cat.upsertProduct({ id: b.id, name: b.name!.trim(), category: b.category!.trim(), ...(b.subcategory !== undefined ? { subcategory: b.subcategory } : {}), soldOut: b.soldOut, pointsExempt: b.pointsExempt, bcrs: b.bcrs, priceCents: b.priceCents, description: b.description, altName: b.altName, names: b.names, builder: b.builder, taxInclusive: b.taxInclusive, taxGroup: b.taxGroup, stock: b.stock, options: b.options, ...(typeof b.byWeight === "boolean" ? { byWeight: b.byWeight } : {}), ...(b.bcrsUnits !== undefined ? { bcrsUnits: b.bcrsUnits } : {}), ...(b.sellFrom === null || Number.isFinite(b.sellFrom) ? { sellFrom: b.sellFrom } : {}), ...(b.sellUntil === null || Number.isFinite(b.sellUntil) ? { sellUntil: b.sellUntil } : {}) }),
+          cat.upsertProduct({ id: b.id, name: b.name!.trim(), category: b.category!.trim(), ...(b.subcategory !== undefined ? { subcategory: b.subcategory } : {}), soldOut: b.soldOut, pointsExempt: b.pointsExempt, bcrs: b.bcrs, priceCents: b.priceCents, description: b.description, altName: b.altName, names: b.names, builder: b.builder, taxInclusive: b.taxInclusive, taxGroup: b.taxGroup, stock: b.stock, options: b.options, ...(typeof b.byWeight === "boolean" ? { byWeight: b.byWeight } : {}), ...(b.bcrsUnits !== undefined ? { bcrsUnits: b.bcrsUnits } : {}), ...(b.sellFrom === null || Number.isFinite(b.sellFrom) ? { sellFrom: b.sellFrom } : {}), ...(b.sellUntil === null || Number.isFinite(b.sellUntil) ? { sellUntil: b.sellUntil } : {}), ...(b.packagingProductId === null || typeof b.packagingProductId === "string" ? { packagingProductId: b.packagingProductId } : {}), ...(b.containersPerUnit !== undefined ? { containersPerUnit: b.containersPerUnit } : {}), ...(typeof b.systemManaged === "boolean" ? { systemManaged: b.systemManaged } : {}) }),
         );
       },
     );
@@ -1900,7 +1918,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     const alertedBefore = queue.onAlert;
     queue.onAlert = async (text, a) => {
       await alertedBefore?.(text, a);
-      await (app as unknown as { notifyManagers?: (t: string) => Promise<void> }).notifyManagers?.(`Printer alert: ${text}`);
+      await tellManagers(`Printer alert: ${text}`, a?.outletId);
     };
     const manage = { preHandler: needs("print.manage") };
 

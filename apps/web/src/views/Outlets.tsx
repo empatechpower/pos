@@ -3,7 +3,7 @@ import { DEFAULT_COUNTRY, TAX_PACKS, formatMoney } from "@pos/core";
 import { staffFetch } from "../auth";
 
 interface Franchise { id: string; name: string; active: boolean }
-interface Outlet { id: string; name: string; franchiseId: string | null; address: string | null; phone: string | null; hours: string | null; active: boolean; serviceMode: "qsr" | "tsr" | "retail" | null; prepMinutes?: number | null; latitude?: number | null; longitude?: number | null; country?: string; gstRegNo?: string | null; uen?: string | null; gstOn?: boolean | null; receiptFooter?: string | null; customerService?: string | null; tenderRounding?: Record<string, number>; taxRemovable?: boolean }
+interface Outlet { id: string; name: string; franchiseId: string | null; address: string | null; phone: string | null; hours: string | null; active: boolean; serviceMode: "qsr" | "tsr" | "retail" | null; prepMinutes?: number | null; latitude?: number | null; longitude?: number | null; country?: string; gstRegNo?: string | null; uen?: string | null; gstOn?: boolean | null; receiptFooter?: string | null; customerService?: string | null; tenderRounding?: Record<string, number>; taxRemovable?: boolean; serviceRatePct?: number | null }
 interface Summary { orders: number; netCents: number; netToAccountForCents: number; discountsCents: number; voided: { orders: number } }
 interface Row { outletId: string; name: string; franchiseId: string | null; summary: Summary }
 interface Info { brand: { id: string; name: string }; scope: { franchiseId: string | null; outletId: string | null; brandWide: boolean }; franchises: Franchise[]; outlets: Outlet[] }
@@ -25,7 +25,7 @@ export function Outlets() {
   const [editing, setEditing] = useState<Outlet | null>(null);
   const [isNew, setIsNew] = useState(false);
   const [fr, setFr] = useState({ id: "", name: "" });
-  const [opts, setOpts] = useState<{ serviceChargeOn: boolean; gstOn: boolean; stackable: boolean; pointsItemsEligibleOnly: boolean; pointsDeductService: boolean; pointsDeductTax: boolean; pointsDeductDeposit: boolean; splitSharePromo?: boolean; serviceRate: number; gstRate: number; taxName?: string } | null>(null);
+  const [opts, setOpts] = useState<{ serviceChargeOn: boolean; gstOn: boolean; stackable: boolean; pointsItemsEligibleOnly: boolean; pointsDeductService: boolean; pointsDeductTax: boolean; pointsDeductDeposit: boolean; splitSharePromo?: boolean; receiptPackagingByItem?: boolean; serviceRate: number; gstRate: number; taxName?: string } | null>(null);
   const [kiosk, setKiosk] = useState<{ idleMinutes: number; signinBlock: boolean; chips: { earn: boolean; rate: boolean; stamps: boolean } } | null>(null);
 
   const load = useCallback(async () => {
@@ -53,7 +53,7 @@ export function Outlets() {
     const r = await staffFetch("/api/settings", { method: "PUT", body: { serviceRatePct: pct } });
     if ("res" in r && r.res.ok) { setOpts((await r.res.json()) as NonNullable<typeof opts>); say("Saved. Orders opened from now on use the new rate."); } else say("The rate is a percentage from 0 to 30, with at most one decimal place.");
   }
-  async function setOption(body: Partial<Record<"serviceChargeOn" | "gstOn" | "stackable" | "pointsItemsEligibleOnly" | "pointsDeductService" | "pointsDeductTax" | "pointsDeductDeposit" | "splitSharePromo", boolean>>) {
+  async function setOption(body: Partial<Record<"serviceChargeOn" | "gstOn" | "stackable" | "pointsItemsEligibleOnly" | "pointsDeductService" | "pointsDeductTax" | "pointsDeductDeposit" | "splitSharePromo" | "receiptPackagingByItem", boolean>>) {
     const r = await staffFetch("/api/settings", { method: "PUT", body });
     if ("res" in r && r.res.ok) { setOpts((await r.res.json()) as NonNullable<typeof opts>); say("Saved. Open screens pick it up on their next reload."); } else say("Could not save.");
   }
@@ -141,6 +141,8 @@ export function Outlets() {
                 </select>
               </label>
               <p className="muted">Applies to orders opened from now on. Orders already open keep what they were opened with.</p>
+              <label className="cust"><span>Service charge here (%)</span><input inputMode="decimal" value={editing.serviceRatePct ?? ""} maxLength={4} onChange={(e) => { const v = e.target.value.replace(/[^0-9.]/g, ""); setEditing({ ...editing, serviceRatePct: v === "" ? null : (v as unknown as number) }); }} placeholder={`Follows the brand${opts?.serviceRate !== undefined ? ` (${Math.round(opts.serviceRate * 1000) / 10}%)` : ""}`} /></label>
+              <p className="muted">Leave empty to use the brand's rate. Enter 0 for no service charge at this outlet. The brand's service charge switch (under Charges) must be on for any outlet to charge it; it is charged on dine-in orders, opened from now on.</p>
               <label className="cust"><span>Cash rounding</span>
                 <select aria-label="Cash rounding" value={String(editing.tenderRounding?.cash ?? 0)} onChange={(e) => { const n = Number(e.target.value); const next = { ...(editing.tenderRounding ?? {}) }; if (n) next.cash = n; else delete next.cash; setEditing({ ...editing, tenderRounding: next }); }}>
                   <option value="0">No rounding</option>
@@ -183,7 +185,7 @@ export function Outlets() {
           <p className="muted">Customers see the address, phone and hours under Help &amp; support.</p>
           <div style={{ display: "flex", gap: 8 }}>
             <button className="primary" disabled={!editing.name.trim() || (isNew && !editing.id)} onClick={async () => {
-              const body = brandWide ? { name: editing.name, receiptFooter: editing.receiptFooter ?? null, customerService: editing.customerService ?? null, address: editing.address, phone: editing.phone, hours: editing.hours, franchiseId: editing.franchiseId, active: editing.active, country: editing.country ?? DEFAULT_COUNTRY, gstRegNo: editing.gstRegNo?.trim() || null, uen: editing.uen?.trim() || null, gstOn: editing.gstOn ?? null, tenderRounding: editing.tenderRounding ?? {}, taxRemovable: !!editing.taxRemovable, serviceMode: editing.serviceMode, prepMinutes: editing.prepMinutes ?? null, latitude: editing.latitude ?? null, longitude: editing.longitude ?? null } : { name: editing.name, receiptFooter: editing.receiptFooter ?? null, customerService: editing.customerService ?? null, address: editing.address, phone: editing.phone, hours: editing.hours, serviceMode: editing.serviceMode, prepMinutes: editing.prepMinutes ?? null, latitude: editing.latitude ?? null, longitude: editing.longitude ?? null };
+              const body = brandWide ? { name: editing.name, receiptFooter: editing.receiptFooter ?? null, customerService: editing.customerService ?? null, address: editing.address, phone: editing.phone, hours: editing.hours, franchiseId: editing.franchiseId, active: editing.active, country: editing.country ?? DEFAULT_COUNTRY, gstRegNo: editing.gstRegNo?.trim() || null, uen: editing.uen?.trim() || null, gstOn: editing.gstOn ?? null, serviceRatePct: editing.serviceRatePct == null || String(editing.serviceRatePct) === "" ? null : Number(editing.serviceRatePct), tenderRounding: editing.tenderRounding ?? {}, taxRemovable: !!editing.taxRemovable, serviceMode: editing.serviceMode, prepMinutes: editing.prepMinutes ?? null, latitude: editing.latitude ?? null, longitude: editing.longitude ?? null } : { name: editing.name, receiptFooter: editing.receiptFooter ?? null, customerService: editing.customerService ?? null, address: editing.address, phone: editing.phone, hours: editing.hours, serviceMode: editing.serviceMode, prepMinutes: editing.prepMinutes ?? null, latitude: editing.latitude ?? null, longitude: editing.longitude ?? null };
               if (await save(`/api/outlets/${encodeURIComponent(editing.id)}`, body, "Saved.")) setEditing(null);
             }}>Save</button>
             <button className="secondary" onClick={() => setEditing(null)}>Cancel</button>
@@ -206,6 +208,7 @@ export function Outlets() {
           <label className="inline" style={{ marginTop: 6 }}><input type="checkbox" checked={opts.pointsDeductDeposit} onChange={(e) => void setOption({ pointsDeductDeposit: e.target.checked })} /> Points can pay the container deposit</label>
           <p className="muted" style={{ margin: "10px 0 4px" }}>Split bills and promotions</p>
           <label className="inline"><input type="checkbox" checked={!!opts.splitSharePromo} onChange={(e) => void setOption({ splitSharePromo: e.target.checked })} /> Allow split bills to share a single promotion discount</label>
+          <label className="inline"><input type="checkbox" checked={!!opts.receiptPackagingByItem} onChange={(e) => void setOption({ receiptPackagingByItem: e.target.checked })} /> Receipt shows take-away containers under each item (off: one packaging line for the whole bill)</label>
           <p className="muted" style={{ margin: "4px 0 0" }}><b>Off (recommended):</b> the items of one promotion (for example the three drinks of a Buy 2 Get 1 Free) stay together on one check, and the till tells the cashier why. Nobody ends up paying for a friend's free item. <b>On:</b> the items can go on different checks; each check carries its own lines' share of the discount (the check with the free item pays 0 for it), and the checks still add up exactly to the bill.</p>
         </div>
       )}

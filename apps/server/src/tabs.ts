@@ -43,7 +43,7 @@ export interface TabDeps {
   ingest: (events: OrderEvent[], outletId?: string) => Promise<unknown>;
   now?: () => number;
   /** Something staff must act on (a table paging the waiter). Best effort; never blocks the customer. */
-  alert?: (text: string) => void;
+  alert?: (text: string, outletId?: string | null) => void;
 }
 
 interface TabRow { id: string; outlet_id: string; spot: string | null; code: string; status: "open" | "closed"; host_id: string | null; version: number; released_at: Date | null; bill_requested: boolean; waiter_paged: boolean; paged_kind: string | null; paged_at: Date | null; page_acked_at: Date | null; page_escalated_at: Date | null; closed_at: Date | null; rewards_credited_at: Date | null }
@@ -227,7 +227,10 @@ export class TabService {
       ...(shares.get(l.lineId)?.length ? { sharedWith: shares.get(l.lineId)! } : {}),
     })); });
     const first = rounds.find((r) => r.order);
-    const opts: TabOpts = { serviceCharge: first?.order?.serviceCharge !== false, pricing: first?.order?.taxOn === undefined || first.order.taxOn === this.d.config.pricing.gstOn ? this.d.config.pricing : { ...this.d.config.pricing, gstOn: first.order.taxOn } };
+    // The tab is priced by what its first round froze when it opened: the outlet's answer on tax, and its service charge rate.
+    const brand = this.d.config.pricing, fo = first?.order;
+    const frozen = { ...(fo?.taxOn !== undefined && fo.taxOn !== brand.gstOn ? { gstOn: fo.taxOn } : {}), ...(fo?.serviceRate !== undefined && fo.serviceRate !== brand.serviceRate ? { serviceRate: fo.serviceRate } : {}) };
+    const opts: TabOpts = { serviceCharge: fo?.serviceCharge !== false, pricing: Object.keys(frozen).length ? { ...brand, ...frozen } : brand };
     const counted = payments.filter((p) => p.status === "reserved" || p.status === "completed" || p.status === "unknown");
     const coupons = (await q.query("SELECT id, participant_id, title, amount_cents, min_spend_cents, voucher FROM tab_coupons WHERE tab_id=$1 AND removed_at IS NULL ORDER BY applied_at", [tabId])).rows.map((c) => ({ id: c.id as string, participantId: c.participant_id as string, title: c.title as string, amountCents: c.amount_cents as number, minSpendCents: c.min_spend_cents as number, ...(c.voucher ? { voucher: c.voucher as RedeemedVoucher } : {}) }));
     return { tab, people, rounds, payments, claims, shares, lines: toLines(rounds), payableLines: toLines(rounds.filter((r) => !r.locked)), opts, allocs: counted.map((p) => p.alloc), coupons, couponCents: coupons.reduce((n, c) => n + c.amountCents, 0) };
@@ -651,9 +654,9 @@ export class TabService {
   }
 
   async page(tabId: string, kind: "bill" | "help"): Promise<void> {
-    const r = await this.d.db.query("UPDATE tabs SET waiter_paged=true, paged_at=now(), page_acked_at=NULL, page_escalated_at=NULL, paged_kind=$3, bill_requested = bill_requested OR $4, version=version+1 WHERE id=$1 AND merchant_id=$2 AND status='open' AND NOT waiter_paged RETURNING spot", [tabId, this.m, kind, kind === "bill"]);
+    const r = await this.d.db.query("UPDATE tabs SET waiter_paged=true, paged_at=now(), page_acked_at=NULL, page_escalated_at=NULL, paged_kind=$3, bill_requested = bill_requested OR $4, version=version+1 WHERE id=$1 AND merchant_id=$2 AND status='open' AND NOT waiter_paged RETURNING spot, outlet_id", [tabId, this.m, kind, kind === "bill"]);
     if (r.rows[0]) {
-      try { this.d.alert?.(`${r.rows[0].spot ?? "A table"} ${kind === "bill" ? "is asking for the bill" : "needs the waiter"}.`); } catch { /* an alert must never fail the customer */ }
+      try { this.d.alert?.(`${r.rows[0].spot ?? "A table"} ${kind === "bill" ? "is asking for the bill" : "needs the waiter"}.`, r.rows[0].outlet_id as string | null); } catch { /* an alert must never fail the customer */ }
     }
   }
 
@@ -680,10 +683,10 @@ export class TabService {
   /** A page nobody has acknowledged within `minutes` is sent again, once, so a lost request is not silently assumed delivered. */
   async escalateUnacknowledged(minutes: number): Promise<number> {
     const r = await this.d.db.query(
-      "UPDATE tabs SET page_escalated_at=now(), version=version+1 WHERE merchant_id=$1 AND status='open' AND waiter_paged AND page_acked_at IS NULL AND page_escalated_at IS NULL AND paged_at < now() - ($2 || ' minutes')::interval RETURNING spot, paged_kind",
+      "UPDATE tabs SET page_escalated_at=now(), version=version+1 WHERE merchant_id=$1 AND status='open' AND waiter_paged AND page_acked_at IS NULL AND page_escalated_at IS NULL AND paged_at < now() - ($2 || ' minutes')::interval RETURNING spot, paged_kind, outlet_id",
       [this.m, String(minutes)],
     );
-    for (const t of r.rows) { try { this.d.alert?.(`Nobody has answered yet: ${t.spot ?? "A table"} ${t.paged_kind === "bill" ? "is still waiting for the bill" : "still needs the waiter"}.`); } catch { /* best effort */ } }
+    for (const t of r.rows) { try { this.d.alert?.(`Nobody has answered yet: ${t.spot ?? "A table"} ${t.paged_kind === "bill" ? "is still waiting for the bill" : "still needs the waiter"}.`, t.outlet_id as string | null); } catch { /* best effort */ } }
     return r.rows.length;
   }
 

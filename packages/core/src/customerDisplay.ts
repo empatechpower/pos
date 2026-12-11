@@ -1,3 +1,4 @@
+import { packCents, packNotes } from "./packaging.js";
 import { weightText } from "./weight.js";
 import type { OrderState } from "./events.js";
 import type { BusinessConfig } from "./config.js";
@@ -53,7 +54,7 @@ export function toDisplayState(order: OrderState, config: BusinessConfig, opts: 
     .map((l) => {
       const notes = optionLines(l.options).filter((o) => o.startsWith("Note: "));
       const details = l.weight ? [weightText(l.weight, l.qty), ...optionLines(l.options)] : l.build ? [...buildTicketLines(l.build, false, formatMoney).map((x) => x.trim()), ...notes] : optionLines(l.options);
-      return { qty: l.qty, name: l.name, details, lineCents: l.unitCents * l.qty, ...(l.bcrs ? { deposit: true, ...(containersPer(l.bcrsUnits) > 1 ? { containers: l.qty * containersPer(l.bcrsUnits) } : {}) } : {}) };
+      return { qty: l.qty, name: l.name, details: [...details, ...packNotes(l)], lineCents: l.unitCents * l.qty + packCents(l), ...(l.bcrs ? { deposit: true, ...(containersPer(l.bcrsUnits) > 1 ? { containers: l.qty * containersPer(l.bcrsUnits) } : {}) } : {}) };
     });
   return {
     mode: lines.length ? (opts.mode ?? "sale") : "idle",

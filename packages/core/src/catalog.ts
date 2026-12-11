@@ -1,3 +1,4 @@
+import { packPer, type LinePack } from "./packaging.js";
 import { validateProductStock, type ProductStock } from "./stock.js";
 import type { Cents } from "./money.js";
 import { hasBuilder, validateBuilderSpec, type BuilderSpec } from "./builder.js";
@@ -70,6 +71,14 @@ export interface Product {
    * dates above at that outlet (no `until` = sold there with no end). Outlets without one follow the brand's.
    */
   outletSell?: Record<string, { from?: number; until?: number }>;
+  /**
+   * Take-away packaging (packaging.ts): the container product this item is packed in, and how many go with one of it (missing = 1). On a
+   * take-away or delivery line the system attaches the container by itself. No link = no container and no charge.
+   */
+  packagingProductId?: string;
+  containersPerUnit?: number;
+  /** A container: managed by the system, never on the selling screen or the online menu, never sold as a line of its own. */
+  systemManaged?: boolean;
 }
 
 /** The dates an item is sold between at one outlet: the outlet's own when it has set them, otherwise the brand's. */
@@ -361,7 +370,7 @@ export function resolvePrice(catalog: Catalog, productId: string, ctx: PriceCont
 export function blockedFor(catalog: Catalog, ctx: PriceContext): Product[] {
   const book = pricebookChain(catalog, ctx)[0];
   if (!book || book.missing === "hide") return [];
-  return catalog.products.filter((p) => !Object.prototype.hasOwnProperty.call(book.prices, p.id) && !book.off?.includes(p.id));
+  return catalog.products.filter((p) => !p.systemManaged && !Object.prototype.hasOwnProperty.call(book.prices, p.id) && !book.off?.includes(p.id));
 }
 
 /**
@@ -377,7 +386,7 @@ export function tillMenuFor(catalog: Catalog, ctx: PriceContext, sellable: MenuE
   for (const p of catalog.products) {
     const m = byId.get(p.id);
     if (m) out.push(m);
-    else if (off.has(p.id) && Object.prototype.hasOwnProperty.call(book.prices, p.id)) out.push({ ...p, priceCents: book.prices[p.id]!, pricebookId: book.id, off: true });
+    else if (off.has(p.id) && !p.systemManaged && Object.prototype.hasOwnProperty.call(book.prices, p.id)) out.push({ ...p, priceCents: book.prices[p.id]!, pricebookId: book.id, off: true });
   }
   return out;
 }
@@ -387,10 +396,28 @@ export function greyedFor(catalog: Catalog, ctx: PriceContext): Product[] {
   const book = pricebookChain(catalog, ctx)[0];
   if (!book?.off?.length) return [];
   const off = new Set(book.off);
-  return catalog.products.filter((p) => off.has(p.id));
+  return catalog.products.filter((p) => off.has(p.id) && !p.systemManaged);
+}
+
+/**
+ * The container the system attaches to one of this item in this context: the item's packaging link, priced by the same price list
+ * resolver as everything else and taxed as the container product. None on dine-in, with no link, or where the container has no price.
+ */
+export function packFor(catalog: Catalog, p: Pick<Product, "id" | "packagingProductId" | "containersPerUnit">, ctx: PriceContext, byId?: ReadonlyMap<string, Product>): LinePack | undefined {
+  if (!p.packagingProductId || p.packagingProductId === p.id) return undefined;
+  const kind = catalog.channels.find((c) => c.id === ctx.channelId)?.kind;
+  if (!kind || kind === "dine_in") return undefined;
+  const box = byId ? byId.get(p.packagingProductId) : catalog.products.find((x) => x.id === p.packagingProductId);
+  if (!box?.systemManaged) return undefined;
+  const r = resolvePrice(catalog, box.id, { ...ctx, member: false }, box);
+  if (!r) return undefined;
+  const g = catalog.taxRules?.length ? taxGroupFor(catalog, box, { pricebookId: r.pricebookId, channelId: ctx.channelId }) : box.taxGroup;
+  return { productId: box.id, name: box.name, unitCents: r.priceCents, per: packPer(p.containersPerUnit), ...(kind === "delivery" ? { fixed: true } : {}), ...(box.taxInclusive !== undefined ? { taxInclusive: box.taxInclusive } : {}), ...(g ? { taxGroup: g } : {}), ...(box.pointsExempt ? { pointsExempt: true } : {}) };
 }
 
 export interface MenuEntry extends Product {
+  /** The container the system adds to each unit sold here (take-away and delivery only). */
+  pack?: LinePack;
   priceCents: Cents;
   pricebookId: string;
   /** What a member pays here, when that is less than the price. */
@@ -421,9 +448,11 @@ export function menuFor(catalog: Catalog, ctx: PriceContext): MenuEntry[] {
   let byId: Map<string, Product> | undefined;
   let books: Map<string, Pricebook> | undefined;
   for (const p of catalog.products) {
+    if (p.systemManaged) continue;
     const r = resolvePrice(catalog, p.id, ctx, p);
     if (!r) continue;
     const e: MenuEntry = { ...p, ...r };
+    if (p.packagingProductId) { const pack = packFor(catalog, p, ctx, (byId ??= new Map(catalog.products.map((x) => [x.id, x])))); if (pack) e.pack = pack; }
     // Options are priced by the same price list as the item (handout 1.6).
     const book = (books ??= new Map(catalog.pricebooks.map((b) => [b.id, b]))).get(r.pricebookId);
     if (p.options && book?.optionPrices) e.options = bookOptions(p.options, p.id, book);
@@ -491,6 +520,14 @@ export function validateCatalog(c: Catalog): string[] {
     const mine: Array<[string, string]> = [...(p.barcode ? [[p.barcode, p.name] as [string, string]] : []), ...(p.options ?? []).flatMap((g) => g.choices.filter((x) => x.barcode).map((x): [string, string] => [x.barcode!, `${p.name} (${x.name})`])), ...(p.options ?? []).flatMap((g) => g.choices.flatMap((x) => Object.entries(x.cells ?? {}).filter(([, cell]) => cell?.barcode).map(([bId, cell]): [string, string] => [cell.barcode!, `${p.name} (${x.name} + ${(p.options ?? []).flatMap((o) => o.choices).find((o) => o.id === bId)?.name ?? bId})`])))];
     for (const [code, what] of mine) { const k = code.toLowerCase(); if (codes.has(k)) problems.push(`the barcode ${code} is on both ${codes.get(k)} and ${what}`); else codes.set(k, what); }
   }
+  for (const p of c.products) {
+    if (p.containersPerUnit !== undefined && packPer(p.containersPerUnit) !== p.containersPerUnit) problems.push(`${p.name}: containers in each must be a whole number from 1 to 20`);
+    if (p.packagingProductId === undefined) continue;
+    const box = byId.get(p.packagingProductId);
+    if (p.systemManaged) problems.push(`${p.name} is a container, so it cannot be packed in another container`);
+    else if (!box) problems.push(`${p.name} is packed in a container that does not exist`);
+    else if (!box.systemManaged) problems.push(`${p.name} is packed in ${box.name}, which is not set up as a container`);
+  }
   for (const o of c.overrides ?? []) {
     if (!products.has(o.productId)) problems.push(`promotion ${o.id} prices unknown product ${o.productId}`);
     if (o.pricebookId && !books.has(o.pricebookId)) problems.push(`promotion ${o.id} points at missing pricebook ${o.pricebookId}`);
@@ -545,6 +582,7 @@ export function validateCatalog(c: Catalog): string[] {
         if (!part) problems.push(`${p.id}: combo choice "${ch.name}" points at an item that does not exist`);
         else if (part.id === p.id) problems.push(`${p.id}: a combo cannot contain itself`);
         else if (part.options?.some((og) => og.choices.some((x) => x.productId))) problems.push(`${p.id}: a combo cannot contain another combo ("${part.name}")`);
+        else if (part.systemManaged) problems.push(`${p.id}: "${part.name}" is a take-away container, which the system adds by itself: it cannot be a choice or a part of a set`);
       }
     }
   }

@@ -1,4 +1,4 @@
-import type { BuildInput, ChosenOption, ChosenOptionInput, MenuEntry, StoredBuild } from "@pos/core";
+import type { BuildInput, ChosenOption, ChosenOptionInput, LinePack, MenuEntry, StoredBuild } from "@pos/core";
 
 export interface BagLine {
   /** The item and its chosen options: the same item with different options is a different line. */
@@ -24,6 +24,8 @@ export interface BagLine {
   /** A price set by hand for this line (the list price stays in `unitCents`), and discounts given on it. */
   override?: { unitCents: number; reason: string; approver?: { id: string; name: string } };
   discounts?: Array<{ id: string; kind: "percent" | "amount"; value: number; reason: string; approver?: { id: string; name: string }; existing?: boolean }>;
+  /** Take-away: units of this line the customer brings their own container for (no container is charged or used for them). */
+  own?: number;
   /** A note for the kitchen on this item ("no ice"). */
   note?: string;
   /** Table service: 1 Starter, 2 Main, 3 Dessert; and the seat it is for (split by seat). */
@@ -43,6 +45,13 @@ export interface BagLine {
 export type TillFee = { id: string; kind: "percent" | "amount"; value: number; label: string; existing?: boolean };
 export type BillDiscount = { id: string; kind: "percent" | "amount"; value: number; reason: string; approver?: { id: string; name: string }; existing?: boolean };
 export const effUnit = (b: BagLine) => b.override?.unitCents ?? b.unitCents;
+/** The take-away container the system puts on a line (nobody keys it): the item's own, on its channel, less the units the customer brings a container for. */
+export const packOf = (b: BagLine): LinePack | undefined => {
+  if (b.extra || !b.item.pack) return undefined;
+  const { own: _own, ...p } = b.item.pack;
+  const own = p.fixed ? 0 : Math.max(0, Math.min(b.own ?? 0, b.qty));
+  return own > 0 ? { ...p, own } : p;
+};
 
 /** An order put aside ("held") so another can be taken; it comes back exactly as it was. */
 /** The tax taken off an order at the till (Add/Remove Tax), with why. `existing` = already written to the order. */

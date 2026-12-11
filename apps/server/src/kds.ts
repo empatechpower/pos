@@ -35,7 +35,8 @@ export interface KdsDeps {
   /** Print what the kitchen still has to make for an order on a printer, once (PrintStore.divertKitchen). Returns the tickets queued. */
   printDivert: (orderId: string, printerId: string, covers: (category: string) => boolean) => Promise<number>;
   /** Tell managers and owners (Telegram). */
-  notify: (text: string) => Promise<void>;
+  /** Tell managers; `outletId` is the outlet the screen is at, so an outlet's own Telegram group hears it. */
+  notify: (text: string, outletId?: string | null) => Promise<void>;
 }
 
 export interface Destination { kind: "printer" | "screen"; id: string; name: string }
@@ -141,11 +142,11 @@ export class Kds {
   /** The screen is checking in again: its open incident is closed, and a divert is marked so the cashier can stop it. */
   private async recover(deviceId: string): Promise<void> {
     const { db, merchantId } = this.d;
-    const r = await db.query("UPDATE kds_incidents SET status='recovered', resolved_at=now() WHERE merchant_id=$1 AND device_id=$2 AND status='open' RETURNING id, device_name, silent_since", [merchantId, deviceId]);
+    const r = await db.query("UPDATE kds_incidents SET status='recovered', resolved_at=now() WHERE merchant_id=$1 AND device_id=$2 AND status='open' RETURNING id, device_name, silent_since, outlet_id", [merchantId, deviceId]);
     for (const x of r.rows) {
       const secs = Math.max(0, Math.round((Date.now() - ms(x.silent_since)) / 1000));
       await audit(db, merchantId, null, "kds.recovered", { incident: String(x.id), deviceId, name: x.device_name, silentSeconds: secs });
-      await this.d.notify(`Kitchen screen "${x.device_name}" is responding again, after about ${secs < 90 ? `${secs} seconds` : `${Math.round(secs / 60)} minutes`}.`).catch(() => undefined);
+      await this.d.notify(`Kitchen screen "${x.device_name}" is responding again, after about ${secs < 90 ? `${secs} seconds` : `${Math.round(secs / 60)} minutes`}.`, x.outlet_id as string | null).catch(() => undefined);
     }
     await db.query("UPDATE kds_diverts SET screen_back_at=now() WHERE merchant_id=$1 AND device_id=$2 AND screen_back_at IS NULL", [merchantId, deviceId]);
   }
@@ -177,7 +178,7 @@ export class Kds {
       );
       opened++;
       await audit(db, merchantId, null, "kds.silent", { incident: String(ins.rows[0].id), deviceId: s.id, name: s.name, station, lastHeard: s.kds_beat_at, waiting: waiting.length, neverShown: waiting.filter((w) => !w.shown).length });
-      await this.d.notify(`Kitchen screen "${s.name}"${station ? ` (${station})` : ""} has stopped responding. Last heard at ${clock(s.kds_beat_at)}. ${waiting.length} order${waiting.length === 1 ? " is" : "s are"} waiting for it. The till is asking the cashier what to do; nothing has been sent elsewhere.`).catch(() => undefined);
+      await this.d.notify(`Kitchen screen "${s.name}"${station ? ` (${station})` : ""} has stopped responding. Last heard at ${clock(s.kds_beat_at)}. ${waiting.length} order${waiting.length === 1 ? " is" : "s are"} waiting for it. The till is asking the cashier what to do; nothing has been sent elsewhere.`, s.outlet_id as string | null).catch(() => undefined);
     }
     return opened;
   }
@@ -253,17 +254,17 @@ export class Kds {
       for (const w of await this.pendingFor(inc.outlet_id as string | null, (inc.station as string | null) || null)) printed += await this.d.printDivert(w.orderId, target.id, covers).catch(() => 0);
     }
     await audit(db, merchantId, staff.id, "kds.divert", { incident: id, deviceId: inc.device_id, name: inc.device_name, to: target.name, toKind: target.kind, permanent, until, printed });
-    await this.d.notify(`${staff.name} sent the orders of kitchen screen "${inc.device_name}" to ${target.kind === "printer" ? "printer" : "kitchen screen"} "${target.name}", ${permanent ? "until someone stops it" : "for today only"}.`).catch(() => undefined);
+    await this.d.notify(`${staff.name} sent the orders of kitchen screen "${inc.device_name}" to ${target.kind === "printer" ? "printer" : "kitchen screen"} "${target.name}", ${permanent ? "until someone stops it" : "for today only"}.`, inc.outlet_id as string | null).catch(() => undefined);
     return { ok: true, printed, until: until ? until.getTime() : null, targetName: target.name };
   }
 
   /** Stop sending a screen's orders elsewhere. */
   async stopDivert(deviceId: string, staff: { id: string; name: string }): Promise<boolean> {
     const { db, merchantId } = this.d;
-    const r = await db.query("DELETE FROM kds_diverts WHERE merchant_id=$1 AND device_id=$2 RETURNING device_name, target_name", [merchantId, deviceId]);
+    const r = await db.query("DELETE FROM kds_diverts WHERE merchant_id=$1 AND device_id=$2 RETURNING device_name, target_name, outlet_id", [merchantId, deviceId]);
     if (!r.rows[0]) return false;
     await audit(db, merchantId, staff.id, "kds.divert_ended", { deviceId, name: r.rows[0].device_name, target: r.rows[0].target_name, why: "stopped by staff" });
-    await this.d.notify(`${staff.name} stopped sending the orders of kitchen screen "${r.rows[0].device_name}" to "${r.rows[0].target_name}".`).catch(() => undefined);
+    await this.d.notify(`${staff.name} stopped sending the orders of kitchen screen "${r.rows[0].device_name}" to "${r.rows[0].target_name}".`, r.rows[0].outlet_id as string | null).catch(() => undefined);
     return true;
   }
 

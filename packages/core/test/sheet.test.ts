@@ -1,6 +1,6 @@
 import { deflateRawSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { findPriceColumns, mapItemColumns, parseCsv, parseXlsx, pricesLookLikeCents, rowsToItems } from "../src/index.js";
+import { isKgUnit, findPriceColumns, mapItemColumns, parseCsv, parseXlsx, pricesLookLikeCents, rowsToItems } from "../src/index.js";
 
 /** A small real .xlsx, built here: a zip of the workbook's XML files, packed the way Excel packs them. */
 function xlsx(sheet: string, shared: string[] = []): Uint8Array {
@@ -117,5 +117,21 @@ describe("reading a merchant's item list", () => {
     // Stock figures on an item with sizes are said to be skipped, not silently dropped.
     const st = [["Name", "Size", "Price", "In stock", "Cost"], ["Tea", "Hot", "2", "5", "0.50"], ["Tea", "Iced", "2.50", "", "0.70"]];
     expect(rowsToItems(st, mapItemColumns(st[0]!), { cents: false }).notes.map((n) => n.text)).toEqual(["Tea: it has sizes, so its stock figures were not imported. Set its stock up on the Stock screen.", "Tea: its sizes have different costs; the cost of Hot was kept for the item."]);
+  });
+});
+
+describe("a spreadsheet's stock figures for items sold by weight", () => {
+  it("are read in kg with up to 3 decimals and kept in grams; other units stay whole numbers", () => {
+    const table = [["Name", "Price", "Unit", "In stock", "Low stock"], ["Banana", "3.20", "kg", "40.5", "5"], ["Rice", "12.50", "bag", "24", "6"], ["Fish", "18", "per kg", "1.2345", ""], ["Egg", "0.40", "pcs", "1.5", ""]];
+    const { items, problems } = rowsToItems(table, mapItemColumns(table[0]!), { cents: false });
+    expect(items).toEqual([
+      { row: 2, name: "Banana", category: "", priceCents: 320, unit: "kg", stockQty: 40_500, lowLevel: 5_000 },
+      { row: 3, name: "Rice", category: "", priceCents: 1250, unit: "bag", stockQty: 24, lowLevel: 6 },
+    ]);
+    expect(problems).toEqual([
+      { row: 4, text: 'Fish: the stock "1.2345" must be a weight in kg of zero or more, with up to 3 decimals.' },
+      { row: 5, text: 'Egg: the stock "1.5" must be a whole number of zero or more.' },
+    ]);
+    expect([isKgUnit("KG"), isKgUnit("/kg"), isKgUnit("g"), isKgUnit(undefined)]).toEqual([true, true, false, false]);
   });
 });

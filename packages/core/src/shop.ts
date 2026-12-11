@@ -1,3 +1,4 @@
+import type { LinePack } from "./packaging.js";
 import type { BusinessConfig } from "./config.js";
 import { channelById, menuFor, fulfilmentOf, type Catalog, type Channel, type PriceContext } from "./catalog.js";
 import { isFullyPaid, visibleToKitchen, type OrderState } from "./events.js";
@@ -22,6 +23,8 @@ export interface QuoteItem {
   options?: ChosenOptionInput[];
   /** A free-text request for the kitchen ("no onions"). Costs nothing; it is printed on the ticket. */
   note?: string;
+  /** Take-away: units of this item the customer brings their own container for (packaging.ts). Ignored where no container applies. */
+  ownContainers?: number;
   /** What the customer picked on a build-your-own product (ids only; names and prices come from the menu). */
   build?: BuildInput;
 }
@@ -43,6 +46,8 @@ export interface QuoteLine {
   /** Price of one, including options. */
   unitCents: number;
   qty: number;
+  /** The container the system attached (take-away and delivery), with the bring-your-own count. */
+  pack?: LinePack;
   pointsExempt?: boolean;
   taxInclusive?: boolean;
   taxGroup?: string;
@@ -106,7 +111,10 @@ export function quoteOrder(catalog: Catalog, config: BusinessConfig, ctx: PriceC
     const have = merged.get(key);
     const qty = (have?.qty ?? 0) + it.qty;
     if (qty > MAX_QTY) return { ok: false, error: "bad_quantity", productId: it.productId };
-    merged.set(key, { productId: it.productId, name: m.name, unitCents: m.priceCents + r.extraCents, qty, pointsExempt: m.pointsExempt, bcrs: !!m.bcrs, ...(m.bcrs && containersPer(m.bcrsUnits) > 1 ? { bcrsUnits: containersPer(m.bcrsUnits) } : {}), ...(m.taxInclusive !== undefined ? { taxInclusive: m.taxInclusive } : {}), ...(m.taxGroup ? { taxGroup: m.taxGroup } : {}), ...(built ? { build: built } : {}), options: note ? [...r.options, { group: "Special request", name: `Note: ${note}`, qty: 1, priceCents: 0 }] : r.options });
+    // The system attaches the item's container on take-away and delivery; the units the customer brings their own for carry none.
+    const ownAsk = m.pack && !m.pack.fixed && Number.isInteger(it.ownContainers) && it.ownContainers! > 0 ? Math.min(it.ownContainers!, it.qty) : 0;
+    const own = (have?.pack?.own ?? 0) + ownAsk;
+    merged.set(key, { productId: it.productId, name: m.name, unitCents: m.priceCents + r.extraCents, qty, ...(m.pack ? { pack: { ...m.pack, ...(own > 0 ? { own } : {}) } } : {}), pointsExempt: m.pointsExempt, bcrs: !!m.bcrs, ...(m.bcrs && containersPer(m.bcrsUnits) > 1 ? { bcrsUnits: containersPer(m.bcrsUnits) } : {}), ...(m.taxInclusive !== undefined ? { taxInclusive: m.taxInclusive } : {}), ...(m.taxGroup ? { taxGroup: m.taxGroup } : {}), ...(built ? { build: built } : {}), options: note ? [...r.options, { group: "Special request", name: `Note: ${note}`, qty: 1, priceCents: 0 }] : r.options });
   }
   const lines = [...merged.values()].map((l, i) => ({ ...l, key: `q${i}` }));
   if (lines.length > MAX_LINES) return { ok: false, error: "too_many_items" };
@@ -116,10 +124,10 @@ export function quoteOrder(catalog: Catalog, config: BusinessConfig, ctx: PriceC
   const promos = toOrderPromos(promo, catalog.promotions ?? []);
   for (const g of promo.gifts) {
     const m = menu.get(g.productId);
-    if (m) lines.push({ productId: m.id, name: m.name, unitCents: 0, qty: g.qty, pointsExempt: true, bcrs: !!m.bcrs, ...(m.bcrs && containersPer(m.bcrsUnits) > 1 ? { bcrsUnits: containersPer(m.bcrsUnits) } : {}), key: `q${lines.length}`, promoGift: g.promotionId, options: [] });
+    if (m) lines.push({ productId: m.id, name: m.name, unitCents: 0, qty: g.qty, ...(m.pack ? { pack: m.pack } : {}), pointsExempt: true, bcrs: !!m.bcrs, ...(m.bcrs && containersPer(m.bcrsUnits) > 1 ? { bcrsUnits: containersPer(m.bcrsUnits) } : {}), key: `q${lines.length}`, promoGift: g.promotionId, options: [] });
   }
   const fulfilment = fulfilmentOf(channel.kind);
-  const priced = priceOrder({ lines: lines.map((l) => ({ name: l.name, unitCents: l.unitCents, qty: l.qty, promoCents: promo.lines[l.key]?.savingCents, pointsExempt: l.pointsExempt, bcrs: l.bcrs, bcrsUnits: l.bcrsUnits, taxInclusive: l.taxInclusive, taxGroup: l.taxGroup, options: l.options })), fulfilment, serviceCharge: channel.serviceCharge, points: points ?? null, coupon: coupon ?? null, promoCents: promo.savingCents, ...(voucherCents ? { voucherCents } : {}), config: config.pricing });
+  const priced = priceOrder({ lines: lines.map((l) => ({ name: l.name, unitCents: l.unitCents, qty: l.qty, promoCents: promo.lines[l.key]?.savingCents, pointsExempt: l.pointsExempt, bcrs: l.bcrs, bcrsUnits: l.bcrsUnits, taxInclusive: l.taxInclusive, taxGroup: l.taxGroup, options: l.options, pack: l.pack })), fulfilment, serviceCharge: channel.serviceCharge, points: points ?? null, coupon: coupon ?? null, promoCents: promo.savingCents, ...(voucherCents ? { voucherCents } : {}), config: config.pricing });
   return { ok: true, channel, fulfilment, lines, priced, promos };
 }
 

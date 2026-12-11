@@ -1,5 +1,6 @@
+import { savedTables } from "./floor.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { placeQuote, stampCardByItem, type ChosenOptionInput, applyOutletMenu, applyStockToMenu, orderConsumption, shortfalls, availabilityOf, menuFor, priceBuild, hasBuilder, type BuildInput, type StoredBuild, isValidSlot, pickupSlots, localParts, lastBoundaryAt, menuState, cleanNote, collectionNumber, confirmedPaid, newId, optionLines, orderTotals, totalsLines, queueView, quoteOrder, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type OrderEvent, type OrderState } from "@pos/core";
+import { packNotes, packCents, placeQuote, stampCardByItem, type ChosenOptionInput, applyOutletMenu, applyStockToMenu, orderConsumption, shortfalls, availabilityOf, menuFor, priceBuild, hasBuilder, type BuildInput, type StoredBuild, isValidSlot, pickupSlots, localParts, lastBoundaryAt, menuState, cleanNote, collectionNumber, confirmedPaid, newId, optionLines, orderTotals, totalsLines, queueView, quoteOrder, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type OrderEvent, type OrderState } from "@pos/core";
 import { audit, type Permission } from "./auth.js";
 import type { BrandStore } from "./brand.js";
 import type { CatalogStore, PgCatalogStore } from "./catalog.js";
@@ -171,6 +172,18 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
   };
 
   const tables = parseTables(env.SHOP_TABLES);
+  /**
+   * The tables customers may order to at one outlet. A table-service outlet that has drawn its floor offers that floor's tables (each
+   * outlet its own); otherwise the server-wide SHOP_TABLES list, as before.
+   */
+  const tablesAt = async (o: { id: string; mode: "qsr" | "tsr"; chosen: boolean }): Promise<string[]> => (o.chosen && o.mode === "tsr" ? await savedTables(d.db, merchantId, o.id).catch(() => null) : null) ?? tables;
+  /** The table a customer asked for, when it is one of the outlet's: by its name, or by its number ("12" or "table 12" is "Table 12"). */
+  const findTable = (list: readonly string[], asked: unknown): string | undefined => {
+    const raw = String(asked ?? "").trim().replace(/\s+/g, " ");
+    if (!raw) return undefined;
+    const num = raw.replace(/^table\s*/i, "");
+    return list.find((x) => x.toLowerCase() === raw.toLowerCase()) ?? (/^\d{1,3}$/.test(num) ? list.find((x) => x === `Table ${Number(num)}`) : undefined);
+  };
   // Members only: phone sign-in is the only way in, and every online order is paid from the member's credit.
   const membersOnly = /^(1|true|yes)$/i.test(env.SHOP_MEMBERS_ONLY ?? "");
   // TEMPORARY, for one event: anyone who types a member's phone number is let in as that member, with no code. This lets anybody who knows
@@ -273,7 +286,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       // Quick service: no table, every channel. Table service: dine-in only, and a table is required (from the shop's list when it has one).
       // Until an outlet has chosen, a shop with no table list behaves as before (an optional table name), so no mode is announced.
       serviceMode: outlet.chosen ? outlet.mode : tables.length ? "tsr" : undefined,
-      tables: outlet.mode === "tsr" ? tables : [],
+      tables: outlet.mode === "tsr" ? await tablesAt(outlet) : [],
       membersOnly,
       creditFrozen: await creditFrozen(d.db, merchantId),
       channels: cat.channels.filter((c) => c.active && (outlet.mode === "qsr" || c.kind === "dine_in")).map((c) => ({ id: c.id, name: c.name, kind: c.kind })),
@@ -631,7 +644,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
 
   interface OrderBody {
     channelId?: string;
-    items?: Array<{ productId?: string; qty?: number; note?: string; build?: BuildInput; options?: Array<{ groupId?: string; choiceId?: string; qty?: number; parts?: number[] }> }>;
+    items?: Array<{ productId?: string; qty?: number; note?: string; build?: BuildInput; ownContainers?: number; options?: Array<{ groupId?: string; choiceId?: string; qty?: number; parts?: number[] }> }>;
     customerName?: string;
     customerPhone?: string;
     spot?: string;
@@ -668,6 +681,8 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       build: cleanBuild(i?.build),
       // Only ids and counts are read; any name or price a client sends here is ignored.
       options: (Array.isArray(i?.options) ? i.options.slice(0, 40) : []).map(cleanPick),
+      // Take-away: how many units of this line the customer brings their own container for. Clamped to the line; ignored where no container applies.
+      ...(Number.isInteger(i?.ownContainers) && (i!.ownContainers as number) > 0 ? { ownContainers: i!.ownContainers as number } : {}),
     }));
 
     // Quick service takes no table. Table service takes dine-in only, at one of the shop's own tables (any table name when it has no list).
@@ -694,10 +709,10 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       if (b.payWithCredit || b.usePoints || b.couponId || b.promoCode) return reply.code(400).send({ error: "pay_on_the_tab", message: "A table's orders are paid on the tab, not when ordering." });
     }
     if (outlet.mode === "tsr" && !tabRound && !takeawayAtTsr) {
-      if (tables.length) {
-        const wanted = String(b.spot ?? "").trim().replace(/^table\s*/i, "");
-        table = tables.find((x) => x === `Table ${Number(wanted)}`);
-        if (!/^\d{1,3}$/.test(wanted) || !table) return reply.code(400).send({ error: "choose your table" });
+      const list = await tablesAt(outlet);
+      if (list.length) {
+        table = findTable(list, b.spot);
+        if (!table) return reply.code(400).send({ error: "choose your table" });
       } else {
         table = clean(b.spot, 30) || undefined;
         if (!table) return reply.code(400).send({ error: "choose your table" });
@@ -793,7 +808,8 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     const quote = quoteOrder(cat, cfgOf(outlet.id), { outletId: outlet.id, channelId: b.channelId, member: !!member, ...(promoExhausted.length ? { promoExhausted } : {}) }, items, pointsAsk, discountIn, voucher?.amountCents);
     if (!quote.ok) return reply.code(400).send({ error: quote.error, productId: quote.productId, ...(quote.validation ? { validation: quote.validation } : {}) });
     // Stock: the whole order is covered or none of it is taken (never a partial deduction). The stock of each ingredient and linked part is counted once.
-    const short = shortfalls(orderConsumption(cat, quote.lines), stockNow);
+    // A take-away container that has run out never blocks the food: its stock is still taken down, and the count shows the shortage.
+    const short = shortfalls(orderConsumption(cat, quote.lines.map(({ pack: _pack, ...l }) => l)), stockNow);
     if (short.length) {
       const names = await itemNames(d.db, merchantId);
       return reply.code(409).send({ error: "out_of_stock", items: short.map((x) => ({ itemId: x.itemId, name: names.get(x.itemId) ?? x.itemId, needed: x.needed, onHand: Math.max(0, x.onHand) })) });
@@ -911,7 +927,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       ...(couponUsed || promoUsed ? [mk({ type: "CouponApplied", title: [couponUsed ? coupon!.title : "", promoUsed ? `Code ${promo!.promo.code}` : ""].filter(Boolean).join(" + "), amountCents: quote.priced.couponDiscount, minSpendCents: couponUsed ? coupon!.minSpendCents : 0 })] : []),
       ...(pointsUsed > 0 ? [mk({ type: "PointsRedeemed", points: pointsUsed })] : []),
       ...(voucherUsed ? [mk({ type: "VoucherRedeemed", ...voucherUsed })] : []),
-      ...placed.lines.map((l) => mk({ type: "ItemAdded", lineId: l.lineId, ...(l.promoGift ? { promoGift: l.promoGift } : {}), productId: l.productId, name: l.name, unitCents: l.unitCents, qty: l.qty, pointsExempt: l.pointsExempt, bcrs: l.bcrs, ...(l.bcrsUnits ? { bcrsUnits: l.bcrsUnits } : {}), ...(l.taxInclusive !== undefined ? { taxInclusive: l.taxInclusive } : {}), ...(l.taxGroup ? { taxGroup: l.taxGroup } : {}), ...(l.build ? { build: l.build } : {}), options: l.options.length ? l.options : undefined })),
+      ...placed.lines.map((l) => mk({ type: "ItemAdded", lineId: l.lineId, ...(l.promoGift ? { promoGift: l.promoGift } : {}), productId: l.productId, name: l.name, unitCents: l.unitCents, qty: l.qty, pointsExempt: l.pointsExempt, bcrs: l.bcrs, ...(l.bcrsUnits ? { bcrsUnits: l.bcrsUnits } : {}), ...(l.taxInclusive !== undefined ? { taxInclusive: l.taxInclusive } : {}), ...(l.taxGroup ? { taxGroup: l.taxGroup } : {}), ...(l.build ? { build: l.build } : {}), ...(l.pack ? { pack: l.pack } : {}), options: l.options.length ? l.options : undefined })),
       ...(placed.promos.length ? [mk({ type: "PromotionsApplied", applied: placed.promos })] : []),
       // Paid with the member's credit: the order is paid and accepted at once, so it goes straight to the kitchen.
       // Nothing left to pay (a voucher, points or a coupon covered all of it): the order is accepted at once too, never left waiting for a payment that cannot come.
@@ -1238,9 +1254,9 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       ...(await (async () => { const m = await menuOf(await outletOfOrder(order.orderId)); return { menuVersion: m.menuVersion, menuState: m.menuState }; })()),
       channelName: order.channelName,
       spot: order.spot,
-      tables,
+      tables: await tablesAt(await outletFor(await outletOfOrder(order.orderId))),
       canChangeTable: !!order.spot && !order.onTab && order.stage !== "completed" && order.stage !== "cancelled",
-      items: order.lines.filter((l) => l.qty > 0).map((l) => ({ name: l.name, qty: l.qty, unitCents: l.unitCents, options: optionLines(l.options) })),
+      items: order.lines.filter((l) => l.qty > 0).map((l) => ({ name: l.name, qty: l.qty, unitCents: l.unitCents, options: optionLines(l.options), ...(l.pack ? { packaging: packNotes(l), packagingCents: packCents(l) } : {}) })),
       totalCents: total,
       // The bill line by line, with the tax basis said plainly (tax inside the prices is shown, never added) and the deposit as its own line.
       totals: totalsLines(priced),
@@ -1279,11 +1295,9 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     if (!order || order.source !== "online") return reply.code(404).send({ error: "order_not_found" });
     if (order.onTab) return reply.code(409).send({ error: "on_a_tab", message: "Ask the host to move the whole tab." });
     if (!order.spot || order.stage === "completed" || order.stage === "cancelled") return reply.code(409).send({ error: "cannot_change_table" });
-    const wanted = String(req.body?.spot ?? "").trim().replace(/^table\s*/i, "");
-    let table: string | undefined;
-    if (tables.length) table = tables.find((x) => x === `Table ${Number(wanted)}`);
-    else table = clean(req.body?.spot, 30)?.replace(/[^\w #-]/g, "") || undefined;
-    if (!table || (tables.length && !/^\d{1,3}$/.test(wanted))) return reply.code(400).send({ error: "choose your table" });
+    const list = await tablesAt(await outletFor(await outletOfOrder(order.orderId)));
+    const table = list.length ? findTable(list, req.body?.spot) : clean(req.body?.spot, 30)?.replace(/[^\w #-]/g, "") || undefined;
+    if (!table) return reply.code(400).send({ error: "choose your table" });
     if (table === order.spot) return { spot: table };
     await d.ingest([{ id: `shop-table-${order.orderId}-${Date.now().toString(36)}`, orderId: order.orderId, deviceId: SHOP_DEVICE, ts: Date.now(), seq: Date.now(), type: "TableChanged", from: order.spot, to: table } as unknown as OrderEvent], await outletOfOrder(order.orderId));
     return { spot: table };

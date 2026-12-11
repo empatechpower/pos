@@ -39,9 +39,11 @@ export interface TelegramDeps {
   needsDevice?: (req: FastifyRequest, reply: FastifyReply) => unknown;
   /** Sales and order data for /sales and /orders. */
   reports?: {
-    sales: (from?: string, to?: string) => Promise<{ from: string; to: string; orders: number; items: number; grossCents: number; serviceCents: number; averageOrderCents: number; byChannel: { commissionCents?: number; channel: string; orders: number; cents: number }[]; products: { name: string; qty: number; cents: number }[]; profit?: { costedSalesCents: number; profitCents: number; marginPct: number; uncostedItems: number } }>;
+    sales: (from?: string, to?: string, outlets?: string[] | null) => Promise<{ from: string; to: string; orders: number; items: number; grossCents: number; serviceCents: number; averageOrderCents: number; byChannel: { commissionCents?: number; channel: string; orders: number; cents: number }[]; products: { name: string; qty: number; cents: number }[]; profit?: { costedSalesCents: number; profitCents: number; marginPct: number; uncostedItems: number } }>;
     orders: (from?: string, to?: string, includeCancelled?: boolean) => Promise<{ from: string; to: string; count: number; orders: { orderId: string; queueNumber: string | null; openedAt: string; channel: string; table: string | null; stage: string; customerName: string | null; lines: { name: string; qty: number; unitCents: number; options: string[] }[]; subtotalCents: number; serviceCents: number; totalCents: number; paidCents: number }[] }>;
     today: () => string;
+    /** The same sales, outlet by outlet (only those that sold something), for a brand with several outlets. */
+    byOutlet?: (from?: string, to?: string) => Promise<Array<{ name: string; orders: number; grossCents: number }>>;
     /** The hour (0-23) in the shop's time zone, for the end-of-day summary. */
     hour?: () => number;
   };
@@ -200,8 +202,12 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
   const send = (chatId: number, text: string, buttons?: Button[][]) =>
     api("sendMessage", { chat_id: chatId, text, disable_web_page_preview: true, ...(buttons ? { reply_markup: { inline_keyboard: buttons } } : {}) });
 
-  /** Tell every linked manager and owner something that needs attention (printer and table alerts). `all` also reaches every other linked staff member. Does nothing without a Telegram bot. */
-  (app as unknown as { notifyManagers?: (text: string, all?: boolean) => Promise<void> }).notifyManagers = async (text: string, all = false) => {
+  /**
+   * Tell every linked manager and owner something that needs attention (printer and table alerts). `all` also reaches every other linked
+   * staff member. `outletId` says which outlet it is about: the brand's groups get everything, an outlet's own group only what is about
+   * that outlet. Does nothing without a Telegram bot.
+   */
+  (app as unknown as { notifyManagers?: (text: string, all?: boolean, outletId?: string | null) => Promise<void> }).notifyManagers = async (text: string, all = false, outletId: string | null = null) => {
     if (!t) return;
     const r = await d.db.query(
       `SELECT DISTINCT l.chat_id FROM telegram_links l JOIN staff s ON s.id = l.staff_id WHERE l.merchant_id=$1 AND s.active ${all ? "" : "AND s.role IN ('owner','manager')"}`,
@@ -210,7 +216,7 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
     // One bot serves every shop, so a message says which shop it is about. Each shop's own Telegram groups get it too (QA E-3).
     const said = `${merchantLabel}: ${text}`;
     for (const row of r.rows) await send(Number(row.chat_id), said);
-    for (const g of (await d.db.query("SELECT chat_id FROM telegram_groups WHERE merchant_id=$1", [d.merchantId])).rows) await send(Number(g.chat_id), said);
+    for (const g of (await d.db.query("SELECT chat_id FROM telegram_groups WHERE merchant_id=$1 AND (outlet_id IS NULL OR outlet_id = $2)", [d.merchantId, outletId])).rows) await send(Number(g.chat_id), said);
   };
 
   /**
@@ -229,6 +235,12 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
     const text = await salesMessage("today");
     if (text.startsWith("No sales")) return false;
     await (app as unknown as { notifyManagers: (x: string) => Promise<void> }).notifyManagers(`End of day\n${text}`);
+    // An outlet's own group gets that outlet's day, not the brand's.
+    const own = await d.db.query("SELECT g.chat_id, g.outlet_id, o.name FROM telegram_groups g JOIN outlets o ON o.merchant_id=g.merchant_id AND o.id=g.outlet_id WHERE g.merchant_id=$1 AND g.outlet_id IS NOT NULL", [d.merchantId]);
+    for (const g of own.rows) {
+      const mine = await salesMessage("today", g.outlet_id as string);
+      if (!mine.startsWith("No sales")) await send(Number(g.chat_id), `${merchantLabel}, ${g.name as string}: End of day\n${mine}`);
+    }
     return true;
   };
   (app as unknown as { sendDailySummary?: () => Promise<boolean> }).sendDailySummary = sendDailySummary;
@@ -487,15 +499,18 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
     return send(chatId, `${v.spot ?? "Bar tab"} · code ${v.code}\nPeople: ${v.people.map((p) => p.name + (p.isHost ? " (host)" : "")).join(", ")}\n${items || "No orders yet."}\nTotal ${money(v.totals.totalCents)} · paid ${money(v.totals.paidCents)} · left ${money(v.totals.remainingCents)}\nTo move it: /move ${v.spot ?? "Table 1"} to Table 8`, rows);
   };
 
-  const salesMessage = async (arg: string): Promise<string> => {
+  const salesMessage = async (arg: string, outletId?: string): Promise<string> => {
     if (!d.reports) return "Reports aren't available here.";
     const range = parseRange(arg, d.reports.today());
     if (!range) return "Try /sales today, /sales yesterday, /sales week, /sales month, or a date like /sales 2026-11-14.";
-    const r = await d.reports.sales(range.from, range.to);
+    const r = await d.reports.sales(range.from, range.to, outletId ? [outletId] : null);
     if (!r.orders) return `No sales for ${range.label}.`;
     const top = r.products.slice(0, 8).map((x, i) => `${i + 1}. ${x.name}: ${x.qty} (${money(x.cents)})`).join("\n");
+    // A brand with several outlets sees each one's share; with one outlet the total already says it.
+    const outlets = outletId ? [] : (await d.reports.byOutlet?.(range.from, range.to).catch(() => [])) ?? [];
+    const byOutlet = outlets.length > 1 ? `\n\nBy outlet:\n${outlets.map((x) => `${x.name}: ${x.orders} orders, ${money(x.grossCents)}`).join("\n")}` : "";
     const ch = r.byChannel.map((x) => `${x.channel}: ${x.orders} orders, ${money(x.cents)}${x.commissionCents !== undefined ? ` (commission ${money(x.commissionCents)})` : ""}`).join("\n");
-    return `Sales for ${range.label} (${r.from}${r.from === r.to ? "" : ` to ${r.to}`})\n${r.orders} orders · ${r.items} items\nTotal ${money(r.grossCents)} (service charge ${money(r.serviceCents)}) · average ${money(r.averageOrderCents)}${r.profit && r.profit.costedSalesCents > 0 ? `\nGross profit ${money(r.profit.profitCents)} (${r.profit.marginPct.toFixed(0)}% on items with a cost${r.profit.uncostedItems ? `; ${r.profit.uncostedItems} item${r.profit.uncostedItems === 1 ? " has" : "s have"} no cost yet` : ""})` : ""}\n\n${ch}\n\nTop items:\n${top}\n\nFor every order as a spreadsheet: /orders ${arg || "today"}`;
+    return `Sales for ${range.label} (${r.from}${r.from === r.to ? "" : ` to ${r.to}`})\n${r.orders} orders · ${r.items} items\nTotal ${money(r.grossCents)} (service charge ${money(r.serviceCents)}) · average ${money(r.averageOrderCents)}${r.profit && r.profit.costedSalesCents > 0 ? `\nGross profit ${money(r.profit.profitCents)} (${r.profit.marginPct.toFixed(0)}% on items with a cost${r.profit.uncostedItems ? `; ${r.profit.uncostedItems} item${r.profit.uncostedItems === 1 ? " has" : "s have"} no cost yet` : ""})` : ""}${byOutlet}\n\n${ch}\n\nTop items:\n${top}\n\nFor every order as a spreadsheet: /orders ${arg || "today"}`;
   };
   const showSales = async (chatId: number, arg: string) => send(chatId, await salesMessage(arg));
 
@@ -723,11 +738,16 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
     if (linkFails.blocked(key)) return send(m.chat.id, "Too many wrong codes. Wait ten minutes and try again.");
     const who = await linkedStaff(m.from!.id, m.from);
     if (!who || !can(who.role, "catalog.manage", d.merchantId)) return send(m.chat.id, `Only a manager or the owner of ${merchantLabel}, with their own Telegram linked to the shop, can link a group.`);
-    const used = await d.db.query("UPDATE telegram_codes SET used_at=now() WHERE code_hash=$1 AND merchant_id=$2 AND kind='group' AND used_at IS NULL AND expires_at > now() RETURNING staff_id", [sha256(code), d.merchantId]);
+    const used = await d.db.query("UPDATE telegram_codes SET used_at=now() WHERE code_hash=$1 AND merchant_id=$2 AND kind='group' AND used_at IS NULL AND expires_at > now() RETURNING staff_id, outlet_id", [sha256(code), d.merchantId]);
     if (!used.rows[0]) { linkFails.fail(key); return send(m.chat.id, "That code is wrong or has expired. Make a new one under Manager > Telegram > Link a group."); }
-    await d.db.query("INSERT INTO telegram_groups (merchant_id, chat_id, title, linked_by) VALUES ($1,$2,$3,$4) ON CONFLICT (merchant_id, chat_id) DO UPDATE SET title=EXCLUDED.title", [d.merchantId, m.chat.id, m.chat.title ?? null, who.staffId]);
-    await audit(d.db, d.merchantId, who.staffId, "telegram.group_link", { chatId: String(m.chat.id), title: m.chat.title ?? null });
-    return send(m.chat.id, `This group now gets ${merchantLabel}'s alerts (printers, kitchen screens, PayNow mailboxes, tables).`);
+    // The code says whose group this is: one outlet's (its alerts and its own day's sales only), or the brand's (everything).
+    const outletId = (used.rows[0].outlet_id as string | null) ?? null;
+    const outletName = outletId ? ((await d.db.query("SELECT name FROM outlets WHERE merchant_id=$1 AND id=$2", [d.merchantId, outletId])).rows[0]?.name as string | undefined) ?? outletId : null;
+    await d.db.query("INSERT INTO telegram_groups (merchant_id, chat_id, title, linked_by, outlet_id) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (merchant_id, chat_id) DO UPDATE SET title=EXCLUDED.title, outlet_id=EXCLUDED.outlet_id", [d.merchantId, m.chat.id, m.chat.title ?? null, who.staffId, outletId]);
+    await audit(d.db, d.merchantId, who.staffId, "telegram.group_link", { chatId: String(m.chat.id), title: m.chat.title ?? null, outletId });
+    return send(m.chat.id, outletName
+      ? `This group now gets the alerts for ${outletName} (${merchantLabel}): its printers, kitchen screens, tables and stock, and its own end-of-day sales.`
+      : `This group now gets ${merchantLabel}'s alerts (printers, kitchen screens, PayNow mailboxes, tables).`);
   }
 
   async function onCallback(q: TgCallback) {
@@ -851,10 +871,13 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
 
   let botName: string | undefined;
   /** Link a Telegram group to this shop: a one-time code to send in the group as /linkgroup CODE, after adding the bot to it. */
-  app.post("/api/telegram/group-code", { preHandler: d.needs("catalog.manage") as never }, async (req, reply) => {
+  app.post<{ Body: { outletId?: string | null } }>("/api/telegram/group-code", { preHandler: d.needs("catalog.manage") as never }, async (req, reply) => {
     if (!t) return reply.code(404).send({ error: "telegram_not_set_up" });
+    // For one outlet (its alerts only) or, with none named, for the whole brand.
+    const outletId = typeof req.body?.outletId === "string" && req.body.outletId ? req.body.outletId : null;
+    if (outletId && !(await d.db.query("SELECT 1 FROM outlets WHERE merchant_id=$1 AND id=$2", [d.merchantId, outletId])).rowCount) return reply.code(400).send({ error: "unknown_outlet" });
     const code = newCode();
-    await d.db.query("INSERT INTO telegram_codes (code_hash, merchant_id, staff_id, kind, expires_at) VALUES ($1,$2,$3,'group', now() + make_interval(mins => $4))", [sha256(code), d.merchantId, req.staff!.id, LINK_MINUTES]);
+    await d.db.query("INSERT INTO telegram_codes (code_hash, merchant_id, staff_id, kind, expires_at, outlet_id) VALUES ($1,$2,$3,'group', now() + make_interval(mins => $4), $5)", [sha256(code), d.merchantId, req.staff!.id, LINK_MINUTES, outletId]);
     if (!botName) botName = (await api("getMe", {})).result?.username;
     return { code, minutes: LINK_MINUTES, bot: botName ?? null };
   });
@@ -873,7 +896,7 @@ export function registerTelegram(app: FastifyInstance, d: TelegramDeps): void {
       [d.merchantId],
     );
     return { configured: true, bot: botName ?? null, linked: r.rows.map((x) => ({ telegramId: String(x.telegram_id), name: x.name as string | null, staffName: x.staff_name as string, role: x.role as string, since: x.created_at as Date })),
-      groups: (await d.db.query("SELECT chat_id, title, created_at FROM telegram_groups WHERE merchant_id=$1 ORDER BY created_at", [d.merchantId])).rows.map((g) => ({ chatId: String(g.chat_id), title: (g.title as string | null) ?? null, since: g.created_at as Date })) };
+      groups: (await d.db.query("SELECT g.chat_id, g.title, g.created_at, g.outlet_id, o.name AS outlet_name FROM telegram_groups g LEFT JOIN outlets o ON o.merchant_id=g.merchant_id AND o.id=g.outlet_id WHERE g.merchant_id=$1 ORDER BY g.created_at", [d.merchantId])).rows.map((g) => ({ chatId: String(g.chat_id), title: (g.title as string | null) ?? null, since: g.created_at as Date, outletId: (g.outlet_id as string | null) ?? null, outletName: (g.outlet_name as string | null) ?? null })) };
   });
 
   // ---- signing in at a till by scanning its QR code in Telegram (decision Q9: sign-in that doubles as clock-in) ----

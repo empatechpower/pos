@@ -17,7 +17,7 @@ import { DrawerDialog } from "../till/DrawerDialog";
 import { DiscountSheet, type DiscountChoice } from "./DiscountSheet";
 import { NoteSheet } from "./NoteSheet";
 import "../till/till.css";
-import { effUnit, type BagLine, type BillDiscount, type HeldOrder, type TaxOff, type TillFee } from "../till/types";
+import { effUnit, packOf, type BagLine, type BillDiscount, type HeldOrder, type TaxOff, type TillFee } from "../till/types";
 import { askManager } from "../managerOk";
 import { WeighDialog } from "../till/WeighDialog";
 import { TicketPanel } from "../till/TicketPanel";
@@ -220,7 +220,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
         return e && r?.ok ? [{ ...l, item: e, options: r.options, unitCents: e.priceCents + r.extraCents }] : [];
       });
       if (next.length < cur.length) notify(`${cur.length - next.length} item(s) removed: not sold in ${channel.name}.`);
-      return next.length === cur.length && next.every((l, i) => l.unitCents === cur[i]!.unitCents && l.item.pricebookId === cur[i]!.item.pricebookId && l.item.taxGroup === cur[i]!.item.taxGroup) ? cur : next;
+      return next.length === cur.length && next.every((l, i) => l.unitCents === cur[i]!.unitCents && l.item.pricebookId === cur[i]!.item.pricebookId && l.item.taxGroup === cur[i]!.item.taxGroup && JSON.stringify(l.item.pack ?? null) === JSON.stringify(cur[i]!.item.pack ?? null)) ? cur : next;
     });
   }, [menu]);
 
@@ -267,7 +267,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   const promoByLine = new Map(Object.entries(promo.lines).map(([key, v]) => [orderLineId(key), v.savingCents]));
   const promoSets = promo.applied.filter((a) => a.set && a.set.length > 0).map((a) => ({ name: a.name, lineIds: [...a.set!.map(orderLineId), ...bag.filter((b) => b.promoGift === a.promotionId).map((b) => b.sent?.lineId ?? b.key)] })).filter((k) => k.lineIds.length > 1);
   const priceInput = {
-    lines: bag.map((b) => ({ name: b.item.name, unitCents: effUnit(b), qty: b.qty, promoCents: promo.lines[b.key]?.savingCents, pointsExempt: b.item.pointsExempt, bcrs: !!b.item.bcrs, bcrsUnits: b.item.bcrsUnits, taxInclusive: b.item.taxInclusive, taxGroup: b.item.taxGroup, options: b.options, ...lineService(b) })),
+    lines: bag.map((b) => ({ name: b.item.name, unitCents: effUnit(b), qty: b.qty, promoCents: promo.lines[b.key]?.savingCents, pointsExempt: b.item.pointsExempt, bcrs: !!b.item.bcrs, bcrsUnits: b.item.bcrsUnits, taxInclusive: b.item.taxInclusive, taxGroup: b.item.taxGroup, options: b.options, pack: packOf(b), ...lineService(b) })),
     fulfilment,
     serviceCharge: channel.serviceCharge,
     promoCents: promo.savingCents,
@@ -633,6 +633,8 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
         ...(l.seat ? { seat: l.seat } : {}),
         ...(l.channelId && l.channelId !== channelId ? { channelId: l.channelId, ...(l.channelName ? { channelName: l.channelName } : {}), ...lineService(l) } : {}),
         ...(l.hold ? { hold: true } : {}),
+        // Take-away: the container the system attached, and the units the customer brings their own for.
+        ...(packOf(l) ? { pack: packOf(l)! } : {}),
         // Sold by weight: the weight and the price per kg it was sold at.
         ...(l.weight ? { weight: { grams: l.weight.grams, perKgCents: l.memberPriced && l.item.memberPriceCents !== undefined ? l.item.memberPriceCents : l.item.priceCents, ...(l.weight.manual ? { manual: true } : {}) } } : {}),
         // A built item records its build (as the kiosk's orders do); the ticket's own lines for it are not written a second time.
@@ -643,7 +645,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     // Promotions: a named free product is added at 0; one no longer earned comes off; and what the promotions come to is frozen on the order.
     for (const g of giftsToAdd) {
       const m = menu.find((x) => x.id === g.productId);
-      if (m) await record(id, { type: "ItemAdded", lineId: newId(), productId: m.id, name: m.name, unitCents: 0, qty: g.qty, promoGift: g.promotionId, pointsExempt: true, bcrs: !!m.bcrs, ...(m.bcrs && (m.bcrsUnits ?? 1) > 1 ? { bcrsUnits: m.bcrsUnits } : {}) });
+      if (m) await record(id, { type: "ItemAdded", lineId: newId(), productId: m.id, name: m.name, unitCents: 0, qty: g.qty, promoGift: g.promotionId, pointsExempt: true, bcrs: !!m.bcrs, ...(m.bcrs && (m.bcrsUnits ?? 1) > 1 ? { bcrsUnits: m.bcrsUnits } : {}), ...(m.pack ? { pack: m.pack } : {}) });
     }
     for (const b of bag.filter((x) => x.promoGift && x.sent)) {
       const earned = promo.gifts.find((g) => g.promotionId === b.promoGift && g.productId === b.item.id)?.qty ?? 0;
@@ -831,7 +833,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     setHeld((cur) => [...cur.filter((x) => x.id !== id), ...mine]);
     setBag(h.bag); setBillDiscounts(h.billDiscounts); setOrderNote(h.orderNote); setChosenChannel(h.channelId); setSpot(h.spot); setPax(h.pax); setCustomerId(h.customerId); setOrderId(h.orderId ?? null); setFees(h.fees ?? []); setTaxOff(h.taxOff ?? null); setPayView(false); setFlash(null); setView("order");
   };
-  const heldTotal = (h: HeldOrder) => priceOrder({ lines: h.bag.map((b) => ({ name: b.item.name, unitCents: effUnit(b), qty: b.qty, pointsExempt: b.item.pointsExempt, bcrs: !!b.item.bcrs, bcrsUnits: b.item.bcrsUnits, taxInclusive: b.item.taxInclusive, taxGroup: b.item.taxGroup, options: b.options })), fulfilment: fulfilmentOf((channels.find((c) => c.id === h.channelId) ?? channel).kind), serviceCharge: (channels.find((c) => c.id === h.channelId) ?? channel).serviceCharge, config: config.pricing }).total;
+  const heldTotal = (h: HeldOrder) => priceOrder({ lines: h.bag.map((b) => ({ name: b.item.name, unitCents: effUnit(b), qty: b.qty, pointsExempt: b.item.pointsExempt, bcrs: !!b.item.bcrs, bcrsUnits: b.item.bcrsUnits, taxInclusive: b.item.taxInclusive, taxGroup: b.item.taxGroup, options: b.options, pack: packOf(b) })), fulfilment: fulfilmentOf((channels.find((c) => c.id === h.channelId) ?? channel).kind), serviceCharge: (channels.find((c) => c.id === h.channelId) ?? channel).serviceCharge, config: config.pricing }).total;
   const cancelOrder = () => {
     if (splitLocked()) return notify("This bill is split into checks. Refund any payments and clear the split before cancelling.");
     if (orderId) {
@@ -850,9 +852,9 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   function loadOrder(o: OrderState) {
     const lines: BagLine[] = o.lines.filter((l) => l.qty > 0).map((l) => {
       const m = menu.find((x) => x.id === l.productId);
-      const item = { ...(m ?? ({ id: l.productId, name: l.name, priceCents: l.unitCents, pricebookId: "" } as unknown as MenuEntry)), name: l.name, bcrs: l.bcrs, bcrsUnits: l.bcrsUnits, pointsExempt: l.pointsExempt, taxInclusive: l.taxInclusive, taxGroup: l.taxGroup } as MenuEntry;
+      const item = { ...(m ?? ({ id: l.productId, name: l.name, priceCents: l.unitCents, pricebookId: "" } as unknown as MenuEntry)), name: l.name, bcrs: l.bcrs, bcrsUnits: l.bcrsUnits, pointsExempt: l.pointsExempt, taxInclusive: l.taxInclusive, taxGroup: l.taxGroup, pack: l.pack } as MenuEntry; // the container is the one the line was sold with, not today's
       return {
-        key: `sent:${l.lineId}`, item, qty: l.qty, ...(l.promoGift ? { promoGift: l.promoGift } : {}), selection: [], options: l.build ? [...builtLines(l.build), ...(l.options ?? [])] : l.options ?? [], unitCents: l.unitCents, sent: { lineId: l.lineId },
+        key: `sent:${l.lineId}`, item, qty: l.qty, ...(l.promoGift ? { promoGift: l.promoGift } : {}), selection: [], options: l.build ? [...builtLines(l.build), ...(l.options ?? [])] : l.options ?? [], unitCents: l.unitCents, sent: { lineId: l.lineId }, ...(l.pack?.own ? { own: l.pack.own } : {}),
         ...(l.course ? { course: l.course } : {}), ...(l.seat ? { seat: l.seat } : {}), ...(l.channelId ? { channelId: l.channelId, ...(l.channelName ? { channelName: l.channelName } : {}) } : {}), ...(l.held ? { hold: true } : {}),
         discounts: (o.discounts ?? []).filter((d) => d.scope === "line" && d.lineId === l.lineId).map((d) => ({ id: d.id, kind: d.kind, value: d.value, reason: d.reason, existing: true })),
       };
@@ -1368,6 +1370,24 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
           {!line.sent && (
             <div className="row"><span>Quantity</span><div className="stepper"><button aria-label="Fewer" disabled={line.qty <= 1} onClick={() => change(line.key, -1)}>−</button><strong>{line.qty}</strong><button aria-label="More" onClick={() => change(line.key, 1)}>+</button></div></div>
           )}
+          {(() => {
+            // Take-away: the customer brings their own container for some or all units. An instruction only: no price, no stock. Never on delivery.
+            const pack = packOf(line);
+            if (!pack || pack.fixed) return null;
+            const own = pack.own ?? 0;
+            const paid = !!linked && linked.payments.length > 0;
+            const set = (n: number) => {
+              const units = Math.max(0, Math.min(line.qty, n));
+              if (line.sent) { if (!linked || paid) return; void record(linked.orderId, { type: "OwnContainersSet", lineId: line.sent.lineId, units, ...(staff ? { byName: staff.name } : {}) }).then(() => patch((x) => ({ ...x, own: units || undefined }))); }
+              else patch((x) => ({ ...x, own: units || undefined }));
+            };
+            return (
+              <>
+                <div className="row"><span>Bring your own container<br /><small className="muted">{pack.name}{pack.unitCents > 0 ? ` · ${formatMoney(pack.unitCents * pack.per)} each` : ""}{line.qty - own > 0 ? ` · shop packs ${line.qty - own}` : " · no container charged"}</small></span><div className="stepper"><button aria-label="Fewer own containers" disabled={own <= 0 || (!!line.sent && paid)} onClick={() => set(own - 1)}>−</button><strong>{own}</strong><button aria-label="More own containers" disabled={own >= line.qty || (!!line.sent && paid)} onClick={() => set(own + 1)}>+</button></div></div>
+                {line.sent && paid && <p className="muted">Paid already: to change the containers, refund and ring the order again.</p>}
+              </>
+            );
+          })()}
           {!line.sent && channels.length > 1 && (
             <>
               <h3>Item channel</h3>

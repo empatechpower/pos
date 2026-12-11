@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { upsellOffers, type UpsellOffer, bySubcategory, subcategoryKey, buildTicketLines, couponWorth, cleanNote, comboSaving, defaultSelection, formatMoney, hasBuilder, isCombo, menuFor, optionLines, priceBuild, priceRange, quoteOrder, readableOn, resolveOptions, type BuildInput, type BusinessConfig, type Catalog, type ChosenOptionInput, type MenuEntry, type ShopStatus } from "@pos/core";
+import { ownUnits, packCents, packUnits, upsellOffers, type UpsellOffer, bySubcategory, subcategoryKey, buildTicketLines, couponWorth, cleanNote, comboSaving, defaultSelection, formatMoney, hasBuilder, isCombo, menuFor, optionLines, priceBuild, priceRange, quoteOrder, readableOn, resolveOptions, type BuildInput, type BusinessConfig, type Catalog, type ChosenOptionInput, type MenuEntry, type ShopStatus } from "@pos/core";
 import { OptionSheet } from "./OptionSheet";
 import { BuilderSheet } from "./BuilderSheet";
 import { RollMoney } from "./RollMoney";
@@ -47,7 +47,7 @@ export interface OrderView {
   spot?: string;
   canChangeTable?: boolean;
   tables?: string[];
-  items: Array<{ name: string; qty: number; unitCents: number; options: string[] }>;
+  items: Array<{ name: string; qty: number; unitCents: number; options: string[]; /** Take-away: the containers added and any bring-your-own units, as the kitchen reads them. */ packaging?: string[]; packagingCents?: number }>;
   totalCents: number;
   paidCents: number;
   canCancel?: boolean;
@@ -77,6 +77,8 @@ export interface BagLine {
   note?: string;
   /** Build-your-own: what the customer picked (ids only; the server prices it). */
   build?: BuildInput;
+  /** Take-away: units the customer brings their own container for. */
+  own?: number;
 }
 
 const LS_LAST = "shop.lastOrder";
@@ -520,7 +522,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
   const [phone, setPhone] = useState("");
   const tableList = info.tables ?? [];
   // A table's own link (…?table=12) sets the starting table.
-  const linkTable = tableList.find((x) => x === `Table ${Number(table.replace(/^table\s*/i, ""))}`);
+  const linkTable = tableList.find((x) => x.toLowerCase() === table.trim().toLowerCase()) ?? tableList.find((x) => x === `Table ${Number(table.replace(/^table\s*/i, ""))}`);
   // The link sets the starting table; the customer can still pick another (they may have moved seats). The server accepts only real tables.
   const tableLocked = false;
   /** Moving to a different table asks first. The order is the customer's own either way: it never joins another person's order at that table. */
@@ -784,7 +786,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
 
   useEffect(() => { if (screen === "payment" && member && (member.creditCents ?? 0) >= shownTotal && payMethod === "counter") setPayMethod("credit"); }, [screen]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (!usePoints) { setPointsPts(null); setPEdit(false); setPEditAmt(false); } }, [usePoints]);
-  const items = bag.map((l) => ({ productId: l.productId, qty: l.qty, options: l.selection, ...(l.build ? { build: l.build } : {}), ...(l.note ? { note: l.note } : {}) }));
+  const items = bag.map((l) => ({ productId: l.productId, qty: l.qty, options: l.selection, ...(l.build ? { build: l.build } : {}), ...(l.note ? { note: l.note } : {}), ...(l.own ? { ownContainers: l.own } : {}) }));
   const count = bag.reduce((n, l) => n + l.qty, 0);
   // Rewards (points, coupons, stamps) can be switched off for a shop. Then none of their screens or wording shows.
   const rewardsOn = config.rewards.pointsEnabled || config.rewards.welcomeVoucherCents > 0 || config.rewards.stampCard.enabled;
@@ -1124,16 +1126,23 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
       <div className="sum-row grand"><span className="k">{t("total", "Total")}</span><span className="v"><RollMoney cents={shownTotal} /></span></div>
     </>
   );
+  /** Take-away packaging on a line: the container the shop adds by itself, and the units the customer brings their own for (never on delivery). */
+  const packView = (m: MenuEntry, l: BagLine) => {
+    if (!m.pack) return null;
+    const line = { qty: l.qty, pack: { ...m.pack, own: m.pack.fixed ? 0 : Math.min(l.own ?? 0, l.qty) } };
+    return { name: m.pack.name, fixed: !!m.pack.fixed, units: packUnits(line), own: ownUnits(line), cents: packCents(line) };
+  };
+  const setOwn = (l: BagLine, n: number) => { setBag((cur) => cur.map((x) => (x.key === l.key ? { ...x, own: Math.max(0, Math.min(x.qty, n)) || undefined } : x))); setAgreed(null); };
   const lineView = (l: BagLine) => {
     const m = byId.get(l.productId);
     if (m && l.build && hasBuilder(m.builder)) {
       const pb = priceBuild(m.builder, l.build, m.priceCents);
       if (!pb.ok) return null;
-      return { m, r: null, lineCents: pb.unitCents * l.qty, opts: buildTicketLines(pb, true, formatMoney).map((x) => (x.endsWith(":") ? x : x.trim())).join(" · ").replace(/: · /g, ": "), note: l.note ? `${tx("Special request")}: ${l.note}` : "" };
+      return { m, r: null, pack: packView(m, l), lineCents: pb.unitCents * l.qty, opts: buildTicketLines(pb, true, formatMoney).map((x) => (x.endsWith(":") ? x : x.trim())).join(" · ").replace(/: · /g, ": "), note: l.note ? `${tx("Special request")}: ${l.note}` : "" };
     }
     const r = m ? resolveOptions(m.options, l.selection) : null;
     if (!m || !r?.ok) return null;
-    return { m, r, lineCents: (m.priceCents + r.extraCents) * l.qty, opts: optionLines(r.options).join(" · "), note: l.note ? `${tx("Special request")}: ${l.note}` : "" };
+    return { m, r, pack: packView(m, l), lineCents: (m.priceCents + r.extraCents) * l.qty, opts: optionLines(r.options).join(" · "), note: l.note ? `${tx("Special request")}: ${l.note}` : "" };
   };
   const itemRows = (thumbs: boolean) =>
     bag.map((l) => {
@@ -1142,7 +1151,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
       const img = photo(v.m) ?? b.heroUrl;
       return (
         <div className="sum-row" key={l.key}>
-          <span className="k with-thumb">{thumbs && img && <img className="status-thumb" src={img} alt="" />}<span>{itemName(v.m)} × {l.qty}{v.opts && <small className="muted" style={{ display: "block" }}>{v.opts}</small>}{v.note && <small className="muted" style={{ display: "block" }}>{v.note}</small>}</span></span>
+          <span className="k with-thumb">{thumbs && img && <img className="status-thumb" src={img} alt="" />}<span>{itemName(v.m)} × {l.qty}{v.opts && <small className="muted" style={{ display: "block" }}>{v.opts}</small>}{v.note && <small className="muted" style={{ display: "block" }}>{v.note}</small>}{v.pack && v.pack.units > 0 && <small className="muted" style={{ display: "block" }}>{v.pack.name} × {v.pack.units}{v.pack.cents > 0 ? ` · +${formatMoney(v.pack.cents)}` : ""}</small>}{v.pack && v.pack.own > 0 && <small className="muted" style={{ display: "block" }}>{tx("Bring your own container")} × {v.pack.own}</small>}</span></span>
           <span className="v"><RollMoney cents={v.lineCents} /></span>
         </div>
       );
@@ -1718,6 +1727,13 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
                 {(v.opts || !v.note) && <p className="bag-desc">{v.opts || v.m.description || v.m.category}</p>}
                 {v.note && <p className="bag-desc bag-note">{v.note}</p>}
                 <div className="bag-pricerow">{coveredLines.has(l.key) ? <><RollMoney cents={0} /> <span className="orig-pill" aria-label={`${tx("Original price")} ${formatMoney(v.lineCents)}`}>{formatMoney(v.lineCents)}</span></> : <RollMoney cents={v.lineCents} />}</div>
+                {v.pack && v.pack.units > 0 && <p className="bag-desc">{v.pack.name} × {v.pack.units}{v.pack.cents > 0 ? ` · +${formatMoney(v.pack.cents)}` : ""}</p>}
+                {v.pack && !v.pack.fixed && (
+                  <div className="bag-desc" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <span>{tx("Bring your own container")}</span>
+                    <span className="sc-step"><button className="minus" aria-label={`${tx("Bring your own container")}: −`} disabled={v.pack.own <= 0} onClick={() => setOwn(l, v.pack!.own - 1)}>−</button><b>{v.pack.own}</b><button className="plus" aria-label={`${tx("Bring your own container")}: +`} disabled={v.pack.own >= l.qty} onClick={() => setOwn(l, v.pack!.own + 1)}>+</button></span>
+                  </div>
+                )}
                 <button className="shop-link bag-remove" aria-label={`${tx("Remove")} ${v.m.name}`} onClick={() => removeLine(l)}>{tx("Remove")}</button>
               </div>
               <div className="sc-act sc-act-col"><button className="sc-edit" aria-label={`Edit ${v.m.name}`} onClick={() => setEditing(l)}>{t("edit", "Edit")}</button><span className="sc-step"><button className="minus" aria-label={`Fewer ${v.m.name}`} onClick={() => bump(l, -1)}>−</button><b>{l.qty}</b><button className="plus" aria-label={`More ${v.m.name}`} onClick={() => bump(l, 1)}>+</button></span></div>
@@ -2494,7 +2510,7 @@ function Status({ orderId, info }: { orderId: string; info: Info }) {
         <div className="e2e-card">
           <h3>{t("itemsCardT", "Items")}</h3>
           {o.items.map((i, n) => (
-            <div key={n} className="sum-row"><span className="k">{i.name} × {i.qty}{i.options.length > 0 && <small className="muted" style={{ display: "block" }}>{i.options.join(" · ")}</small>}</span><span className="v"><RollMoney cents={i.qty * i.unitCents} /></span></div>
+            <div key={n} className="sum-row"><span className="k">{i.name} × {i.qty}{i.options.length > 0 && <small className="muted" style={{ display: "block" }}>{i.options.join(" · ")}</small>}{i.packaging?.map((x) => <small key={x} className="muted" style={{ display: "block" }}>{x}{i.packagingCents && !x.startsWith("Bring") ? ` · +${formatMoney(i.packagingCents)}` : ""}</small>)}</span><span className="v"><RollMoney cents={i.qty * i.unitCents} /></span></div>
           ))}
           <div className="sum-row grand"><span className="k">{t("total", "Total")}</span><span className="v">{formatMoney(o.totalCents)}</span></div>
         </div>

@@ -18,6 +18,8 @@ export interface PricingOptions {
   pointsDeductDeposit: boolean;
   /** Ruling 4: split bills may share a single promotion discount (off by default). */
   splitSharePromo: boolean;
+  /** The receipt prints take-away containers under each item (off by default: one packaging line for the bill). */
+  receiptPackagingByItem: boolean;
 }
 
 export const optionsOf = (config: BusinessConfig): PricingOptions => ({
@@ -29,6 +31,7 @@ export const optionsOf = (config: BusinessConfig): PricingOptions => ({
   pointsDeductTax: config.pricing.pointsDeduct.tax,
   pointsDeductDeposit: config.pricing.pointsDeduct.deposit,
   splitSharePromo: !!config.pricing.splitSharePromo,
+  receiptPackagingByItem: !!config.pricing.packagingByItem,
 });
 
 /** Applies one owner setting to the live config. Returns false for a key that is not a pricing option. */
@@ -42,10 +45,11 @@ export function applyOption(config: BusinessConfig, key: string, value: boolean)
     case "pointsDeductTax": config.pricing.pointsDeduct = { ...config.pricing.pointsDeduct, tax: value }; return true;
     case "pointsDeductDeposit": config.pricing.pointsDeduct = { ...config.pricing.pointsDeduct, deposit: value }; return true;
     case "splitSharePromo": config.pricing.splitSharePromo = value; return true;
+    case "receiptPackagingByItem": config.pricing.packagingByItem = value; return true;
     default: return false;
   }
 }
-export const OPTION_KEYS = ["serviceChargeOn", "gstOn", "stackable", "pointsItemsEligibleOnly", "pointsDeductService", "pointsDeductTax", "pointsDeductDeposit", "splitSharePromo"] as const;
+export const OPTION_KEYS = ["serviceChargeOn", "gstOn", "stackable", "pointsItemsEligibleOnly", "pointsDeductService", "pointsDeductTax", "pointsDeductDeposit", "splitSharePromo", "receiptPackagingByItem"] as const;
 
 /** A service charge percentage: 0 to 30, to one decimal place. */
 export const validServiceRatePct = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 30 && Math.round(v * 10) === v * 10;

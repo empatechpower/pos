@@ -171,6 +171,9 @@ export function findPriceColumns(header: readonly string[]): Array<{ col: number
 }
 
 /** One size of an item (Half Pint, Full Pint): its own price, and its own barcode when it has one. */
+/** A unit of kg (or "per kg") means sold by weight: the price in the file is per kg, and its stock figures are in kg. */
+export const isKgUnit = (unit: string | undefined): boolean => /^(kg|kgs|kilo|kilos|kilogram|kilograms|per ?kg|\/kg)$/i.test((unit ?? "").trim());
+
 export interface ImportSize { name: string; priceCents: number; barcode?: string }
 export interface ImportItem {
   /** The row in the file, counting the heading as row 1, for telling the merchant where a problem is. */
@@ -256,9 +259,18 @@ export function rowsToItems(table: readonly (readonly string[])[], cols: Partial
       item.barcode = code;
     }
     if (get(r, "cost") !== "") { const c = money(get(r, "cost")); if (c === null || c < 0 || c > 10_000_000) { bad(`${label}: the cost "${get(r, "cost")}" is not a number.`); continue; } item.costCents = c; }
-    if (get(r, "stock") !== "") { const q = num(get(r, "stock")); if (q === null || !Number.isInteger(q) || q < 0 || q > 100_000_000) { bad(`${label}: the stock "${get(r, "stock")}" must be a whole number of zero or more.`); continue; } item.stockQty = q; }
-    if (get(r, "low") !== "") { const q = num(get(r, "low")); if (q === null || !Number.isInteger(q) || q < 0 || q > 100_000_000) { bad(`${label}: the low-stock level "${get(r, "low")}" must be a whole number.`); continue; } item.lowLevel = q; }
     if (get(r, "unit")) item.unit = get(r, "unit").slice(0, 12);
+    // An item sold by weight is counted by weight: its stock and low-stock level are read in kg (up to 3 decimals) and kept in grams.
+    const kg = isKgUnit(item.unit);
+    const count = (col: "stock" | "low", what: string): number | null | undefined => {
+      if (get(r, col) === "") return undefined;
+      const q = num(get(r, col));
+      const whole = q === null ? NaN : kg ? Math.round(q * 1000) : q;
+      if (q === null || q < 0 || !Number.isInteger(whole) || Math.abs(whole - (kg ? q * 1000 : q)) > 1e-6 || whole > 100_000_000) { bad(`${label}: the ${what} "${get(r, col)}" must be ${kg ? "a weight in kg of zero or more, with up to 3 decimals" : "a whole number of zero or more"}.`); return null; }
+      return whole;
+    };
+    const stock = count("stock", "stock"); if (stock === null) continue; if (stock !== undefined) item.stockQty = stock;
+    const low = count("low", "low-stock level"); if (low === null) continue; if (low !== undefined) item.lowLevel = low;
     if (get(r, "description")) item.description = get(r, "description").replace(/\s+/g, " ").slice(0, 300);
     let wrong = false;
     for (const c of extra) {

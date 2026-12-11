@@ -242,7 +242,7 @@ describe("profit in the reports", () => {
 });
 
 describe("sold by weight", () => {
-  it("an item is switched to sold by weight (its prices per kg), and a file whose unit is kg brings items in that way, not stock-tracked", async () => {
+  it("an item is switched to sold by weight (its prices per kg), and a file whose unit is kg brings items in that way, their stock counted by weight", async () => {
     const m = await menu();
     const salt = m.products.find((p: any) => p.name === "Plastic Bag");
     expect((await call("/api/catalog/products", { body: { id: salt.id, name: salt.name, category: salt.category, byWeight: true }, ...as(mgr) })).status).toBe(200);
@@ -250,13 +250,21 @@ describe("sold by weight", () => {
     // A later change that does not mention it leaves it as it is.
     await call("/api/catalog/products", { body: { id: salt.id, name: "Sea Salt", category: salt.category }, ...as(mgr) });
     expect((await menu()).products.find((p: any) => p.id === salt.id)).toMatchObject({ name: "Sea Salt", byWeight: true });
-    const f = sheet("Name,Category,Price,Unit,In stock\nBanana,Fruit,3.20,kg,40\nApple,Fruit,0.80,pcs,");
+    // The stock of a kg item is a weight in kg (decimals allowed); it is kept in grams.
+    const f = sheet("Name,Category,Price,Unit,In stock,Low stock\nBanana,Fruit,3.20,kg,40.5,5\nApple,Fruit,0.80,pcs,");
+    expect(f.items[0]).toMatchObject({ name: "Banana", stockQty: 40_500, lowLevel: 5_000 });
     const plan = (await importRows(f.items)).json;
     expect(plan.items.map((i: any) => i.name)).toEqual(["Banana", "Apple"]);
     await importRows(f.items, true);
     const after = (await menu()).products;
     expect(after.find((p: any) => p.name === "Banana")).toMatchObject({ byWeight: true });
-    expect(after.find((p: any) => p.name === "Banana")).not.toHaveProperty("stock");
+    const banana = after.find((p: any) => p.name === "Banana");
+    expect(banana.stock).toEqual({ basis: "finished", itemId: banana.id });
+    expect((await stock()).Banana).toMatchObject({ unit: "g", onHand: 40_500, lowLevel: 5_000 });
+    // Importing the same file again changes nothing; a new count is shown in kg.
+    expect((await importRows(f.items)).json.counts).toMatchObject({ change: 0 });
+    const again = sheet("Name,Category,Price,Unit,In stock\nBanana,Fruit,3.20,kg,38.25");
+    expect((await importRows(again.items)).json.items[0].changes).toEqual(["stock: 40.500 kg to 38.250 kg"]);
     expect(after.find((p: any) => p.name === "Apple")).not.toHaveProperty("byWeight");
   });
 });

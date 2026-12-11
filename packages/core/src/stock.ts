@@ -1,3 +1,4 @@
+import { packUnits, type LinePack } from "./packaging.js";
 import type { Catalog, Product } from "./catalog.js";
 import type { ChosenOption } from "./options.js";
 import type { StoredBuild } from "./builder.js";
@@ -67,7 +68,7 @@ const merge = (uses: StockUse[]): StockUse[] => {
  * counted in grams and the line uses its grams, times its quantity (packs of that weight). Made From Recipe: the recipe is what ONE
  * KILOGRAM uses, so the line uses that in proportion to its weight (rounded to the stock item's whole unit), times its quantity.
  */
-export function consumptionPlan(catalog: Pick<Catalog, "products">, line: { productId: string; qty: number; options?: readonly ChosenOption[]; build?: Pick<StoredBuild, "selections">; weight?: { grams: number } }): StockUse[] {
+export function consumptionPlan(catalog: Pick<Catalog, "products">, line: { productId: string; qty: number; options?: readonly ChosenOption[]; build?: Pick<StoredBuild, "selections">; weight?: { grams: number }; pack?: LinePack }): StockUse[] {
   if (!(line.qty > 0)) return [];
   const byId = new Map(catalog.products.map((p) => [p.id, p]));
   const uses: StockUse[] = [];
@@ -85,11 +86,13 @@ export function consumptionPlan(catalog: Pick<Catalog, "products">, line: { prod
     for (const u of o.uses ?? []) uses.push({ itemId: u.itemId, qty: u.qty * line.qty * Math.max(1, o.qty) });
   }
   for (const s of line.build?.selections ?? []) if (s.productId) add(s.productId, line.qty * Math.max(1, s.qty));
+  // Take-away packaging: the shop's containers for this line, once (none for the units the customer brings their own for).
+  if (line.pack) { const units = packUnits(line); if (units > 0) add(line.pack.productId, units); }
   return merge(uses);
 }
 
 /** The plan for a whole order: every line's plan, merged. */
-export function orderConsumption(catalog: Pick<Catalog, "products">, lines: ReadonlyArray<{ productId: string; qty: number; options?: readonly ChosenOption[]; build?: Pick<StoredBuild, "selections">; weight?: { grams: number } }>): StockUse[] {
+export function orderConsumption(catalog: Pick<Catalog, "products">, lines: ReadonlyArray<{ productId: string; qty: number; options?: readonly ChosenOption[]; build?: Pick<StoredBuild, "selections">; weight?: { grams: number }; pack?: LinePack }>): StockUse[] {
   return merge(lines.flatMap((l) => consumptionPlan(catalog, l)));
 }
 

@@ -51,7 +51,7 @@ export function ReportsDialog({ orders, config, categoryOf, manager, onShift, on
           {s.voided.orders > 0 && <tr><td>Voided or cancelled</td><td>{s.voided.orders} · {formatMoney(s.voided.cents)}</td></tr>}
         </tbody></table>
         <h3>Items sold</h3>
-        <table className="rep"><tbody>{mix.length ? mix.map((m) => <tr key={m.name}><td>{m.name}</td><td>{m.qty} · {formatMoney(m.cents)}</td></tr>) : <tr><td>No items yet</td><td /></tr>}</tbody></table>
+        <table className="rep"><tbody>{mix.length ? mix.map((m) => <tr key={m.name}><td>{m.name}</td><td>{m.grams ? `${(m.grams / 1000).toFixed(3)} kg` : m.qty} · {formatMoney(m.cents)}</td></tr>) : <tr><td>No items yet</td><td /></tr>}</tbody></table>
         <h3>By staff</h3>
         <table className="rep"><tbody>{people.length ? people.map((p) => <tr key={p.name}><td>{p.name}</td><td>{formatMoney(p.takenCents)}</td></tr>) : <tr><td>No sales yet</td><td /></tr>}</tbody></table>
         {back}

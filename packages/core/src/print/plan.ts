@@ -2,7 +2,7 @@ import type { BusinessConfig } from "../config.js";
 import { isFullyPaid, lineFired, visibleToKitchen, type OrderLine, type OrderState } from "../events.js";
 import { splitComboLine } from "../options.js";
 import type { Doc, Label } from "./doc.js";
-import { itemLabel, kitchenCuts, kitchenTicket, noteSlip, receipt, withDrawer, type CutMode, type PrintContext } from "./templates.js";
+import { itemLabel, kitchenCuts, kitchenTicket, noteSlip, packSlip, receipt, withDrawer, type CutMode, type PrintContext } from "./templates.js";
 
 /**
  * What an order needs printed, worked out in one place. The server uses it for every order; a till uses the same rules to print by
@@ -75,6 +75,19 @@ export function planOrderPrints(order: OrderState, targets: readonly PrintTarget
       const hadNote = [...sent].some((s) => s.startsWith("note:"));
       // (Ten characters, as these marks have always been kept.)
       const noteMark = docType !== "kitchen" ? null : order.note ? `note:${x.hash(order.note).slice(0, 10)}` : hadNote ? "note:cleared" : null;
+      // A bring-your-own count changed after the kitchen had the item: one small correction slip, to the printers that item goes to.
+      const packMark = (l: OrderLine) => `pack:${l.lineId}:${l.packRev ?? 0}`;
+      if (docType === "kitchen") {
+        const changed = order.lines.filter((l) => l.qty > 0 && l.pack && sent.has(l.lineId) && !sent.has(packMark(l)) && [...sent].some((m) => m.startsWith(`pack:${l.lineId}:`)));
+        if (changed.length) {
+          const specificAll = mine.filter((t) => t.categories.length);
+          for (const t of mine) {
+            const part = t.categories.length ? changed.filter((l) => t.categories.includes(x.categoryOf(l.productId))) : changed.filter((l) => !specificAll.some((sp) => sp.categories.includes(x.categoryOf(l.productId))));
+            if (part.length) jobs.push({ printerId: t.id, docType: "kitchen", key: `kitchen:${order.orderId}:${t.id}:${x.hash(part.map(packMark).sort().join(","))}`, doc: packSlip(order, part, x.print, { showQueue: t.showQueue }) });
+          }
+          for (const l of changed) marks.push({ docType, lineId: packMark(l) });
+        }
+      }
       if (!fresh.length) {
         if (noteMark && !sent.has(noteMark) && order.lines.some((l) => sent.has(l.lineId))) {
           for (const t of mine) jobs.push({ printerId: t.id, docType: "kitchen", key: `kitchen:${order.orderId}:${t.id}:${noteMark}`, doc: noteSlip(order, x.print, { showQueue: t.showQueue }) });
@@ -107,6 +120,7 @@ export function planOrderPrints(order: OrderState, targets: readonly PrintTarget
         for (const l of lines) claimed.add(l.lineId.split("#")[0]!);
       }
       for (const id of claimed) marks.push({ docType, lineId: id });
+      if (docType === "kitchen") for (const l of order.lines) if (l.pack && claimed.has(l.lineId)) marks.push({ docType, lineId: packMark(l) });
       if (noteMark && claimed.size) marks.push({ docType, lineId: noteMark });
     }
   }

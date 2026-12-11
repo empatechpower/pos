@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import type { Catalog, ImportItem, ImportProblem, OptionGroup } from "@pos/core";
+import { isKgUnit, type Catalog, type ImportItem, type ImportProblem, type OptionGroup } from "@pos/core";
 import { audit, type Permission } from "./auth.js";
 import type { PgCatalogStore } from "./catalog.js";
 import type { Db } from "./db/pool.js";
@@ -140,13 +140,15 @@ export function planImport(rows: readonly ImportItem[], catalog: Pick<Catalog, "
       if (prices[id] !== r.priceCents) changes.push(`price: ${prices[id] === undefined ? "none" : money(prices[id]!)} to ${money(r.priceCents)}`);
       if (r.barcode && existing.barcode !== r.barcode) changes.push(`barcode: ${existing.barcode ?? "none"} to ${r.barcode}`);
       if (r.costCents !== undefined && have.costs[id] !== r.costCents) changes.push(`cost: ${have.costs[id] === undefined ? "none" : money(have.costs[id]!)} to ${money(r.costCents)}`);
-      if (r.stockQty !== undefined && (have.onHand.get(id) ?? (existing.stock ? 0 : undefined)) !== r.stockQty) changes.push(`stock: ${have.onHand.get(id) ?? "not counted"} to ${r.stockQty}`);
-      if (r.lowLevel !== undefined && (have.lowLevels.get(id) ?? null) !== r.lowLevel) changes.push(`low-stock level: ${have.lowLevels.get(id) ?? "none"} to ${r.lowLevel}`);
+      // A weighed item's stock is kept in grams and shown in kg.
+      const amount = (n: number | null | undefined, none = ""): string => (n === undefined || n === null ? none : isKgUnit(r.unit) ? `${(n / 1000).toFixed(3)} kg` : String(n));
+      if (r.stockQty !== undefined && (have.onHand.get(id) ?? (existing.stock ? 0 : undefined)) !== r.stockQty) changes.push(`stock: ${amount(have.onHand.get(id), "not counted")} to ${amount(r.stockQty)}`);
+      if (r.lowLevel !== undefined && (have.lowLevels.get(id) ?? null) !== r.lowLevel) changes.push(`low-stock level: ${amount(have.lowLevels.get(id), "none")} to ${amount(r.lowLevel)}`);
       // An item whose stock is a recipe's ingredients is not turned into a counted item by a spreadsheet.
       if ((r.stockQty !== undefined || r.lowLevel !== undefined) && existing.stock && !(existing.stock.basis === "finished" && existing.stock.itemId === id)) { bad(`${r.name}: its stock is already set up another way (a recipe, or another stock item), so the stock figures on this row cannot be used. Leave them blank.`); continue; }
     }
     // A unit of kg (or "per kg") means sold by weight: the price in the file is per kg, and the till weighs each sale.
-    const byWeight = /^(kg|kgs|kilo|kilos|kilogram|kilograms|per ?kg|\/kg)$/i.test(r.unit ?? "") ? true : undefined;
+    const byWeight = isKgUnit(r.unit) ? true : undefined;
     if (byWeight) extra.byWeight = true;
     if (existing && byWeight && !existing.byWeight) changes.push("sold by weight (price per kg)");
     items.push({ ...r, id, ...extra, what: !existing ? "new" : changes.length ? "change" : "same", changes });
@@ -232,13 +234,15 @@ export function registerImport(app: FastifyInstance, d: ImportDeps) {
     const todo = p.items.filter((i) => i.what !== "same");
     if (!todo.length) return { applied: true, outletId: outlet, ...sample };
     // Stock items first (a tracked product must point at one that exists), then the menu in one change, then costs and counts.
-    // Stock is counted per unit sold; an item sold by weight is not stock-tracked by this import (one weighing is not one unit).
-    const tracked = todo.filter((i) => !i.byWeight && (i.stockQty !== undefined || i.lowLevel !== undefined));
+    // Stock is counted per unit sold. An item sold by weight is counted in grams (its figures in the file are kg, already turned into
+    // grams by the reader), and a sale takes its weight off.
+    const tracked = todo.filter((i) => i.stockQty !== undefined || i.lowLevel !== undefined);
     for (const i of tracked) {
       await db.query(
         `INSERT INTO inventory_items (merchant_id, id, name, unit, low_level) VALUES ($1,$2,$3,$4,$5)
-         ON CONFLICT (merchant_id, id) DO UPDATE SET name=EXCLUDED.name, low_level = COALESCE(EXCLUDED.low_level, inventory_items.low_level)`,
-        [merchantId, i.id, i.name, i.unit ?? "pcs", i.lowLevel ?? null]);
+         ON CONFLICT (merchant_id, id) DO UPDATE SET name=EXCLUDED.name, low_level = COALESCE(EXCLUDED.low_level, inventory_items.low_level),
+           unit = CASE WHEN $6 THEN EXCLUDED.unit ELSE inventory_items.unit END`,
+        [merchantId, i.id, i.name, i.byWeight ? "g" : i.unit ?? "pcs", i.lowLevel ?? null, !!i.byWeight]);
     }
     const r = await d.catalogAdmin.importProducts(todo.map((i) => ({ id: i.id, name: i.name, category: i.category, ...(i.subcategory ? { subcategory: i.subcategory } : {}), priceCents: i.priceCents, barcode: i.barcode, tracked: tracked.includes(i), description: i.description, options: i.options, bookPrices: i.bookPrices, ...(i.byWeight ? { byWeight: true } : {}), ...(i.deposit === "on" ? { bcrs: true } : i.deposit === "review" && depositOff ? { bcrs: false } : {}) })));
     if (!r.ok) return reply.code(409).send({ error: "not_imported", problems: r.problems.slice(0, 20) });

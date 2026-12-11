@@ -552,7 +552,7 @@ function UploadMembers({ onDone }: { onDone: () => void }) {
   );
 }
 
-type TgStatus = { configured: boolean; bot?: string | null; linked: { telegramId: string; name: string | null; staffName: string; role: string; since: string }[]; groups?: { chatId: string; title: string | null; since: string }[] };
+type TgStatus = { configured: boolean; bot?: string | null; linked: { telegramId: string; name: string | null; staffName: string; role: string; since: string }[]; groups?: { chatId: string; title: string | null; since: string; outletId?: string | null; outletName?: string | null }[] };
 
 /** Connect a person's Telegram to their staff sign-in, so they can run the shop's prices by chatting with the bot. */
 function TelegramPanel() {
@@ -560,10 +560,15 @@ function TelegramPanel() {
   const [code, setCode] = useState<{ code: string; minutes: number; bot: string | null } | null>(null);
   const [groupCode, setGroupCode] = useState<{ code: string; minutes: number; bot: string | null } | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
+  // A group can be for one outlet (its alerts only) or for the whole brand.
+  const [outlets, setOutlets] = useState<{ id: string; name: string }[]>([]);
+  const [groupOutlet, setGroupOutlet] = useState("");
   const load = useCallback(async () => {
     const r = await staffFetch("/api/telegram/status");
     if ("problem" in r) return setMsg(r.problem);
     if (r.res.ok) setSt((await r.res.json()) as TgStatus);
+    const o = await staffFetch("/api/outlets");
+    if ("res" in o && o.res.ok) setOutlets((((await o.res.json()) as { outlets?: { id: string; name: string; active?: boolean }[] }).outlets ?? []).filter((x) => x.active !== false).map((x) => ({ id: x.id, name: x.name })));
   }, []);
   useEffect(() => void load(), [load]);
 
@@ -576,7 +581,7 @@ function TelegramPanel() {
   }
   async function makeGroupCode() {
     setMsg(null);
-    const r = await staffFetch("/api/telegram/group-code", { method: "POST", body: {} });
+    const r = await staffFetch("/api/telegram/group-code", { method: "POST", body: groupOutlet ? { outletId: groupOutlet } : {} });
     if ("problem" in r) return setMsg(r.problem);
     if (!r.res.ok) return setMsg("Could not make a code.");
     setGroupCode((await r.res.json()) as { code: string; minutes: number; bot: string | null });
@@ -626,11 +631,19 @@ function TelegramPanel() {
       <div className="tab" style={{ display: "block", marginTop: 14 }}>
         <b>Alerts in a Telegram group</b>
         <p className="muted">The shop's alerts (printers, kitchen screens, PayNow mailboxes, tables) go to every manager and owner who connected their Telegram above, and to any group linked here. To link a group: add {st.bot ? <b>@{st.bot}</b> : "the bot"} to the group, press the button, and send the code in the group as <b>/linkgroup CODE</b>. Only a manager or owner whose own Telegram is connected can do it.</p>
+        {outlets.length > 1 && (
+          <label className="field" style={{ maxWidth: 320 }}>This group is for
+            <select value={groupOutlet} onChange={(e) => { setGroupOutlet(e.target.value); setGroupCode(null); }}>
+              <option value="">The whole brand: every outlet's alerts</option>
+              {outlets.map((o) => <option key={o.id} value={o.id}>{o.name}: its own alerts and end-of-day sales only</option>)}
+            </select>
+          </label>
+        )}
         <button className="primary sm" onClick={() => void makeGroupCode()}>Link a group</button>
         {groupCode && <p>Send <b style={{ fontSize: "1.2em" }}>/linkgroup {groupCode.code}</b> in the group within {groupCode.minutes} minutes. It works once.</p>}
         {(st.groups ?? []).length === 0 ? <p className="muted">No group yet.</p> : (st.groups ?? []).map((g) => (
           <div key={g.chatId} className="row" style={{ alignItems: "center" }}>
-            <span style={{ flex: 1 }}><b>{g.title ?? "A group"}</b> <span className="muted">· since {new Date(g.since).toLocaleDateString()}</span></span>
+            <span style={{ flex: 1 }}><b>{g.title ?? "A group"}</b> <span className="muted">· {g.outletId ? g.outletName ?? g.outletId : "whole brand"} · since {new Date(g.since).toLocaleDateString()}</span></span>
             <button className="secondary sm" onClick={() => void unlinkGroup(g.chatId)}>Stop</button>
           </div>
         ))}

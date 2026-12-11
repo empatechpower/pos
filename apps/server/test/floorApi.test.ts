@@ -53,4 +53,22 @@ describe("the shop floor settings", () => {
     expect((await call("/api/settings/floor", { bearer: c })).json).toMatchObject({ splitBill: false, courses: true, sections: [{ name: "Patio", tables: [{ name: "P1", seats: 2 }, { name: "P2" }] }] });
     expect((await call("/api/settings/floor", { bearer: m, method: "PUT", body: { sections: [{ id: "a", name: "A", tables: [{ id: "1", name: "T1" }, { id: "2", name: "T1" }] }] } })).status).toBe(400);
   });
+
+  it("each outlet keeps its own floor: a new outlet starts from the brand's, and redrawing it changes nothing elsewhere", async () => {
+    const m = (await call("/api/auth/login", { body: { code: "M1", pin: "222222" } })).json.token;
+    // The shop's floor from before outlets had their own is the brand's: it is what every outlet starts from.
+    await db.query("INSERT INTO merchant_settings (merchant_id, key, value) VALUES ('bp','floor',$1::jsonb) ON CONFLICT (merchant_id, key) DO UPDATE SET value=EXCLUDED.value", [JSON.stringify({ sections: [{ id: "old", name: "Old hall", tables: [{ id: "o1", name: "O1" }] }], splitBill: true, courses: true, overdueMinutes: 90 })]);
+    const evTill = till;
+    await db.query("INSERT INTO outlets (merchant_id, id, name) VALUES ('bp','AMK','Ang Mo Kio') ON CONFLICT DO NOTHING");
+    const amk = (await enroll(db, "bp", (await createEnrollmentCode(db, { merchantId: "bp", outletId: "AMK", createdBy: null })).code, "AMK till"))!.token;
+    till = amk;
+    const m2 = (await call("/api/auth/login", { body: { code: "M1", pin: "222222" } })).json.token;
+    expect((await call("/api/settings/floor", { bearer: m2 })).json.sections[0].name).toBe("Old hall");
+    expect((await call("/api/settings/floor", { bearer: m2, method: "PUT", body: { sections: [{ id: "roof", name: "Rooftop", tables: [{ id: "r1", name: "R1" }] }], overdueMinutes: 45 } })).status).toBe(200);
+    expect((await call("/api/settings/floor", { bearer: m2 })).json).toMatchObject({ overdueMinutes: 45, sections: [{ name: "Rooftop" }] });
+    till = evTill;
+    expect((await call("/api/settings/floor", { bearer: m })).json).toMatchObject({ splitBill: false, sections: [{ name: "Patio" }] }); // EV's own, saved in the test above
+    const a = await db.query("SELECT detail FROM audit_log WHERE merchant_id='bp' AND action='settings.floor' AND detail->>'outletId'='AMK'");
+    expect(a.rows.length).toBe(1);
+  });
 });

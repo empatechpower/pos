@@ -27,10 +27,29 @@ export const DEFAULT_FLOOR: FloorSettings = {
   overdueMinutes: 90, // decision Q18: a table is overdue after 90 minutes unless the shop sets another time
 };
 
-export async function loadFloor(db: Db, merchantId: string): Promise<FloorSettings> {
-  const r = await db.query("SELECT value FROM merchant_settings WHERE merchant_id=$1 AND key='floor'", [merchantId]);
-  const v = (r.rows[0]?.value ?? {}) as Partial<FloorSettings>;
+/** Where one outlet's floor is kept. Without an outlet (an agent's key, or a shop from before outlets had their own floors): the brand's. */
+const floorKey = (outletId?: string | null) => (outletId ? `floor:${outletId}` : "floor");
+
+/**
+ * An outlet's floor: its own once it has saved one; until then the brand's (what the shop had before each outlet kept its own), so an
+ * existing shop sees no change and a new outlet starts from a copy it can redraw.
+ */
+export async function loadFloor(db: Db, merchantId: string, outletId?: string | null): Promise<FloorSettings> {
+  const r = await db.query("SELECT key, value FROM merchant_settings WHERE merchant_id=$1 AND key = ANY($2)", [merchantId, [...new Set([floorKey(outletId), "floor"])]]);
+  const v = ((r.rows.find((x) => x.key === floorKey(outletId)) ?? r.rows[0])?.value ?? {}) as Partial<FloorSettings>;
   return { ...DEFAULT_FLOOR, ...v, sections: Array.isArray(v.sections) && v.sections.length ? v.sections : DEFAULT_FLOOR.sections };
+}
+
+/**
+ * The tables of an outlet's saved floor, for the online shop to offer: the outlet's own floor, or the brand's when it has none of its
+ * own. Null when no floor was ever saved (the built-in starting floor is not a real table list). Bar tabs are not tables to sit at.
+ */
+export async function savedTables(db: Db, merchantId: string, outletId: string): Promise<string[] | null> {
+  const r = await db.query("SELECT key, value FROM merchant_settings WHERE merchant_id=$1 AND key = ANY($2)", [merchantId, [floorKey(outletId), "floor"]]);
+  const v = (r.rows.find((x) => x.key === floorKey(outletId)) ?? r.rows[0])?.value as Partial<FloorSettings> | undefined;
+  if (!v || !Array.isArray(v.sections)) return null;
+  const names = v.sections.flatMap((s) => (Array.isArray(s?.tables) ? s.tables : [])).map((t) => String(t?.name ?? "").trim()).filter((n) => n && !/^tab\b/i.test(n));
+  return names.length ? [...new Set(names)] : null;
 }
 
 /** Clean what a manager sends: names trimmed, duplicates and blanks dropped, sizes limited. */
@@ -64,12 +83,14 @@ export function cleanFloor(b: Partial<FloorSettings>, cur: FloorSettings): Floor
 
 export function registerFloor(app: FastifyInstance, d: { db: Db; merchantId: string; needs: (p: Permission) => (req: FastifyRequest, reply: FastifyReply) => Promise<unknown> }) {
   const { db, merchantId, needs } = d;
-  app.get("/api/settings/floor", { preHandler: needs("wallet.read") }, async () => loadFloor(db, merchantId));
+  // The floor is the outlet's own: a till reads and saves the floor of the outlet it is enrolled at.
+  app.get("/api/settings/floor", { preHandler: needs("wallet.read") }, async (req) => loadFloor(db, merchantId, req.device?.outletId));
   app.put<{ Body: Partial<FloorSettings> }>("/api/settings/floor", { preHandler: needs("device.manage") }, async (req, reply) => {
-    const next = cleanFloor(req.body ?? {}, await loadFloor(db, merchantId));
+    const outletId = req.device?.outletId ?? null;
+    const next = cleanFloor(req.body ?? {}, await loadFloor(db, merchantId, outletId));
     if (!next) return reply.code(400).send({ error: "floor_not_allowed" });
-    await db.query("INSERT INTO merchant_settings (merchant_id, key, value) VALUES ($1,'floor',$2::jsonb) ON CONFLICT (merchant_id, key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()", [merchantId, JSON.stringify(next)]);
-    await audit(db, merchantId, req.staff!.id, "settings.floor", { sections: next.sections.length, tables: next.sections.reduce((n, s) => n + s.tables.length, 0) });
+    await db.query("INSERT INTO merchant_settings (merchant_id, key, value) VALUES ($1,$3,$2::jsonb) ON CONFLICT (merchant_id, key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()", [merchantId, JSON.stringify(next), floorKey(outletId)]);
+    await audit(db, merchantId, req.staff!.id, "settings.floor", { outletId, sections: next.sections.length, tables: next.sections.reduce((n, s) => n + s.tables.length, 0) });
     return next;
   });
 }

@@ -481,6 +481,15 @@ describe("menu changes and reports by Telegram (for an AI assistant working Tele
     expect(doc.content.split("\n")[0]).toMatch(/^order,queue,opened,channel/);
     expect(doc.content).toMatch(/"2x Kaya, Toast"/); // a comma in a name stays inside its cell
     expect(doc.content).toContain("T001");
+    expect(sales).not.toMatch(/By outlet/); // one outlet sold: the total already says it
+    // A second outlet sells something: the message now gives each outlet's own figures.
+    await db.query("INSERT INTO outlets (merchant_id, id, name) VALUES ('bp','AMK','Ang Mo Kio') ON CONFLICT DO NOTHING");
+    const amk = (await enroll(db, "bp", (await createEnrollmentCode(db, { merchantId: "bp", outletId: "AMK", createdBy: null })).code, "AMK till"))!;
+    expect((await call("POST", "/api/sync/push", { device: amk.token, body: { events: [{ type: "OrderOpened", fulfilment: "takeaway", channelId: "take-away", channelName: "Take away", serviceCharge: false, queueNumber: "K001" }, { type: "ItemAdded", lineId: "l1", productId: "kaya-toast", name: "Kaya, Toast", unitCents: 200, qty: 1 }].map((e, i) => ({ id: `tg-amk-${i}`, orderId: "tg-report-amk", deviceId: amk.device.id, ts: Date.now() + i, seq: 9100 + i, ...e })) } })).status).toBe(200);
+    const both = (await say(1001, "/sales today")).said[0].text as string;
+    expect(both).toMatch(/2 orders · 3 items/);
+    expect(both).toMatch(/By outlet:\n(.*\n)?Ang Mo Kio: 1 orders, S\$2\.00/);
+    expect(both.split("By outlet:")[1]!.split("\n\n")[0]!.trim().split("\n")).toHaveLength(2);
     expect((await say(1001, "/sales soon")).said[0].text).toMatch(/Try \/sales today/);
 
     // A cashier-level link cannot read reports: only managers and owners can use the bot at all.

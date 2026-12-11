@@ -96,6 +96,29 @@ describe("one shared bot for every merchant", () => {
     expect((await call("soi19", "GET", "/api/telegram/status", { staff: apps.soi19!.mgr })).json.groups).toEqual([expect.objectContaining({ chatId: "-1001", title: "Soi19 MBER staff" })]);
   });
 
+  it("a group for one outlet hears only that outlet's alerts; the brand's group hears everything", async () => {
+    await db.query("INSERT INTO outlets (merchant_id, id, name) VALUES ('soi19','BUGIS','Soi19 Bugis') ON CONFLICT DO NOTHING");
+    const made = await call("soi19", "POST", "/api/telegram/group-code", { body: { outletId: "BUGIS" }, staff: apps.soi19!.mgr });
+    expect(made.status).toBe(200);
+    expect((await call("soi19", "POST", "/api/telegram/group-code", { body: { outletId: "NOWHERE" }, staff: apps.soi19!.mgr })).status).toBe(400);
+    const linked = await say(9001, `/linkgroup ${made.json.code}`, { id: -1005, type: "group", title: "Bugis crew" });
+    expect(linked[0]?.text).toMatch(/^This group now gets the alerts for Soi19 Bugis \(Soi19\)/);
+    const tell = (text: string, outletId?: string) => (apps.soi19!.app as unknown as { notifyManagers: (t: string, all?: boolean, o?: string | null) => Promise<void> }).notifyManagers(text, false, outletId ?? null);
+    const heard = () => sent.filter((x) => x.method === "sendMessage").map((x) => x.body.chat_id).sort((a: number, b: number) => a - b);
+    sent.length = 0;
+    await tell("Low stock at BUGIS", "BUGIS");
+    expect(heard()).toEqual([-1005, -1001, 9001]); // its own group, the brand's group, the manager
+    sent.length = 0;
+    await tell("Low stock at MBER", "MBER");
+    expect(heard()).toEqual([-1001, 9001]); // another outlet's alert stays out of the Bugis group
+    sent.length = 0;
+    await tell("PayNow alert mailbox cannot be read"); // about no one outlet: the brand's group only
+    expect(heard()).toEqual([-1001, 9001]);
+    const groups = (await call("soi19", "GET", "/api/telegram/status", { staff: apps.soi19!.mgr })).json.groups;
+    expect(groups).toEqual([expect.objectContaining({ chatId: "-1001", outletId: null }), expect.objectContaining({ chatId: "-1005", outletId: "BUGIS", outletName: "Soi19 Bugis" })]);
+    expect((await call("soi19", "DELETE", "/api/telegram/groups/-1005", { staff: apps.soi19!.mgr })).status).toBe(200);
+  });
+
   it("a group cannot be linked by someone who is not that shop's manager, or with another shop's code", async () => {
     expect((await say(9002, `/linkgroup ${await code("soi19", "group")}`, { id: -1002, type: "group" }))[0]?.text).toMatch(/^Only a manager or the owner of Soi19/);
     expect((await say(9001, "/linkgroup WRONGCODE", { id: -1003, type: "group" }))[0]?.text).toMatch(/^Only a manager or the owner of Bailey & Patch/);

@@ -1,3 +1,4 @@
+import { packSummary } from "./packaging.js";
 import type { Cents } from "./money.js";
 import type { BusinessConfig } from "./config.js";
 import { confirmedPaid, orderTotals, type OrderState } from "./events.js";
@@ -97,6 +98,8 @@ export interface MixRow {
   name: string; category: string; qty: number; cents: Cents; averageCents: Cents; share: number;
   /** With costs (what the shop pays for an item): how many of those sold had a cost, what they cost, and the profit and margin on them. */
   costedQty?: number; costCents?: Cents; profitCents?: Cents; marginPct?: number;
+  /** Sold by weight: the weight sold, in grams. `qty` is then the number of packs weighed, not a weight. */
+  grams?: number;
 }
 export interface MixFilter { category?: string; channel?: string; weekday?: number }
 
@@ -106,7 +109,7 @@ export interface MixFilter { category?: string; channel?: string; weekday?: numb
  * kept by date); the cost of the variant and the add-ons chosen is added to it, as those were set at the sale.
  */
 export function productMix(all: readonly OrderState[], categoryOf: (productId: string) => string, filter: MixFilter = {}, costOf?: (productId: string) => number | undefined): MixRow[] {
-  const m = new Map<string, { name: string; category: string; qty: number; cents: number; costedQty: number; costedCents: number; costCents: number }>();
+  const m = new Map<string, { name: string; category: string; qty: number; cents: number; costedQty: number; costedCents: number; costCents: number; grams: number }>();
   let total = 0;
   for (const o of all) {
     if (o.stage === "cancelled") continue;
@@ -116,7 +119,9 @@ export function productMix(all: readonly OrderState[], categoryOf: (productId: s
       if (l.qty <= 0) continue;
       const category = categoryOf(l.productId) || "Other";
       if (filter.category && category !== filter.category) continue;
-      const x = m.get(l.name) ?? { name: l.name, category, qty: 0, cents: 0, costedQty: 0, costedCents: 0, costCents: 0 };
+      const x = m.get(l.name) ?? { name: l.name, category, qty: 0, cents: 0, costedQty: 0, costedCents: 0, costCents: 0, grams: 0 };
+      // A weighed line keeps its own weight; its quantity is how many packs of that weight (TengSern, 9 Dec 2026).
+      if (l.weight) x.grams += l.weight.grams * l.qty;
       x.qty += l.qty; x.cents += l.unitCents * l.qty; total += l.unitCents * l.qty;
       const cost = costOf?.(l.productId);
       // The item's cost plus what its chosen variant and add-ons cost, as those were set at the sale (handout 1.2, 1.3).
@@ -124,9 +129,19 @@ export function productMix(all: readonly OrderState[], categoryOf: (productId: s
       if (cost !== undefined) { x.costedQty += l.qty; x.costedCents += l.unitCents * l.qty; x.costCents += (cost + extras) * l.qty; }
       m.set(l.name, x);
     }
+    // Take-away containers are sales of the container product (packaging recovery and container cost show per product).
+    for (const pk of packSummary(o.lines.filter((l) => l.qty > 0))) {
+      const category = categoryOf(pk.productId) || "Packaging";
+      if (filter.category && category !== filter.category) continue;
+      const x = m.get(pk.name) ?? { name: pk.name, category, qty: 0, cents: 0, costedQty: 0, costedCents: 0, costCents: 0, grams: 0 };
+      x.qty += pk.units; x.cents += pk.cents; total += pk.cents;
+      const cost = costOf?.(pk.productId);
+      if (cost !== undefined) { x.costedQty += pk.units; x.costedCents += pk.cents; x.costCents += cost * pk.units; }
+      m.set(pk.name, x);
+    }
   }
-  return [...m.values()].map(({ costedQty, costedCents, costCents, ...x }) => ({
-    ...x, averageCents: Math.round(x.cents / x.qty), share: total ? x.cents / total : 0,
+  return [...m.values()].map(({ costedQty, costedCents, costCents, grams, ...x }) => ({
+    ...x, ...(grams ? { grams } : {}), averageCents: x.qty ? Math.round(x.cents / x.qty) : 0, share: total ? x.cents / total : 0,
     ...(costedQty ? { costedQty, costCents, profitCents: costedCents - costCents, marginPct: costedCents ? ((costedCents - costCents) / costedCents) * 100 : 0 } : {}),
   })).sort((a, b) => b.qty - a.qty || b.cents - a.cents);
 }

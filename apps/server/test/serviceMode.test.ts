@@ -84,6 +84,27 @@ describe("table service (TSR): a table is a must", () => {
     expect((await order({ channelId: "dine-in", spot: "Table 2" }, "TS")).status).toBe(200);
     expect((await order({ channelId: "take-away", spot: "Table 2" }, "TS")).json.error).toBe("this shop takes dine-in orders only");
   });
+  it("once the outlet has drawn its floor, customers are offered that floor's tables, by name or number; other outlets keep theirs", async () => {
+    // A till at the table shop saves its floor: two tables and a bar tab (a tab is not a table to sit at).
+    const tsTill = (await enroll(db, "bp", (await createEnrollmentCode(db, { merchantId: "bp", outletId: "TS", createdBy: null })).code, "TS till"))!.token;
+    const evTill = device;
+    device = tsTill;
+    const m = (await call("/api/auth/login", { body: { code: "OWN", pin: "999999" } })).json.token;
+    expect((await call("/api/settings/floor", { method: "PUT", body: { sections: [{ id: "a", name: "Hall", tables: [{ id: "1", name: "Table 7" }, { id: "2", name: "P1" }, { id: "3", name: "Tab 1" }] }] }, staff: m })).status).toBe(200);
+    device = evTill;
+    expect((await info("TS")).json.tables).toEqual(["Table 7", "P1"]);
+    expect((await order({ channelId: "dine-in", spot: "Table 2" }, "TS")).json.error).toBe("choose your table"); // no longer one of its tables
+    expect((await order({ channelId: "dine-in", spot: "7" }, "TS")).status).toBe(200);
+    const byName = await order({ channelId: "dine-in", spot: "p1" }, "TS");
+    expect(byName.status).toBe(200);
+    const status = (await call(`/api/shop/orders/${byName.json.orderId}`)).json;
+    expect(status.spot).toBe("P1");
+    expect(status.tables).toEqual(["Table 7", "P1"]);
+    expect((await call(`/api/shop/orders/${byName.json.orderId}/table`, { body: { spot: "Table 7" } })).json).toMatchObject({ spot: "Table 7" });
+    expect((await call(`/api/shop/orders/${byName.json.orderId}/table`, { body: { spot: "Table 3" } })).status).toBe(400);
+    // The outlet that has not drawn a floor still uses the server's list.
+    expect((await db.query("SELECT 1 FROM merchant_settings WHERE merchant_id='bp' AND key='floor'")).rowCount).toBe(0);
+  });
 });
 
 describe("an outlet that has not chosen a mode follows the table list", () => {

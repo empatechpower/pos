@@ -101,7 +101,7 @@ export async function mergeTables(from: OrderState, into: OrderState, byName?: s
       type: "ItemAdded", lineId, productId: l.productId, name: l.name, unitCents: l.unitCents, qty: l.qty,
       ...(l.bcrs !== undefined ? { bcrs: l.bcrs } : {}), ...(l.bcrsUnits ? { bcrsUnits: l.bcrsUnits } : {}), ...(l.pointsExempt !== undefined ? { pointsExempt: l.pointsExempt } : {}),
       ...(l.taxInclusive !== undefined ? { taxInclusive: l.taxInclusive } : {}), ...(l.taxGroup ? { taxGroup: l.taxGroup } : {}),
-      ...(l.options ? { options: l.options } : {}), ...(l.build ? { build: l.build } : {}),
+      ...(l.options ? { options: l.options } : {}), ...(l.build ? { build: l.build } : {}), ...(l.pack ? { pack: l.pack } : {}),
       ...(l.course ? { course: l.course } : {}), ...(l.seat ? { seat: l.seat } : {}),
       ...(lineFired(from, l) ? { carried: true } : {}),
     });

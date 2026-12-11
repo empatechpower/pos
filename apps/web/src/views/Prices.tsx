@@ -52,6 +52,8 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
   const [find, setFind] = useState("");
   const [renaming, setRenaming] = useState<{ id: string; name: string; category: string; subcategory: string; names: Record<string, string> } | null>(null);
   const [editingOptions, setEditingOptions] = useState<string | null>(null);
+  /** Take-away packaging for one item: whether it is a container itself, or which container it is packed in and how many. */
+  const [packing, setPacking] = useState<{ id: string; container: boolean; link: string; per: string } | null>(null);
   /** Sale dates: for every outlet (the brand's), or one outlet's own. Staff tied to an outlet or franchise only see theirs. */
   const [outlets, setOutlets] = useState<{ list: Array<{ id: string; name: string }>; brandWide: boolean }>({ list: [], brandWide: true });
   const scope = usePriceScope(catalog);
@@ -276,6 +278,9 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
                 {isCombo(p.options) ? "Combo" : p.options?.length ? `Options (${p.options.length})` : "Options"}
               </button>
               {(() => { const d = datesOf(p); const set = d.from !== undefined || d.until !== undefined; return <button className={set && d.own ? "primary sm" : "secondary sm"} title={datesOutlet ? `The first and last day this item is sold at ${datesOutlet.name}${d.own ? " (its own dates)" : set ? " (following the brand's dates)" : ""}` : "Seasonal: the first and last day this item is sold"} onClick={() => void sellDates(p)}>{set ? `Sold ${sellLabel(d)}${datesOutlet && !d.own ? " (brand)" : ""}` : "Dates"}</button>; })()}
+              <button className={p.systemManaged || p.packagingProductId ? "primary sm" : "secondary sm"} title="Take-away packaging: mark this product as a container, or choose the container this item is packed in. The till adds the container by itself on take-away and delivery." onClick={() => setPacking({ id: p.id, container: !!p.systemManaged, link: p.packagingProductId ?? "", per: String(p.containersPerUnit ?? 1) })}>
+                {p.systemManaged ? "Container" : p.packagingProductId ? `Packed: ${catalog.products.find((x) => x.id === p.packagingProductId)?.name ?? "?"}${(p.containersPerUnit ?? 1) > 1 ? ` ×${p.containersPerUnit}` : ""}` : "Packaging"}
+              </button>
               <button className="secondary sm" title="A copy of this item with everything (options, modifiers, photo, prices in every price list), except its barcode/SKU. You give the new name and price." onClick={() => void clone(p)}>Clone</button>
               <button className={p.byWeight ? "primary sm" : "secondary sm"} aria-pressed={!!p.byWeight} title="Sold by weight: its prices are per kg and the till weighs each sale. Not sold online or at the kiosk." onClick={() => void send("POST", "products", { id: p.id, name: p.name, category: p.category, byWeight: !p.byWeight }, p.byWeight ? `${p.name} is sold by the piece again.` : `${p.name} is now sold by weight: its prices are per kg.`)}>
                 {p.byWeight ? "By weight (per kg)" : "By weight"}
@@ -287,6 +292,46 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
           );
         })}
       </div>
+
+      {packing && (() => {
+        const p = catalog.products.find((x) => x.id === packing.id);
+        if (!p) return null;
+        const containers = catalog.products.filter((x) => x.systemManaged && x.id !== p.id);
+        const per = Number(packing.per);
+        const perOk = Number.isInteger(per) && per >= 1 && per <= 20;
+        const body = packing.container ? { systemManaged: true, packagingProductId: null, containersPerUnit: 1 } : { systemManaged: false, packagingProductId: packing.link || null, containersPerUnit: packing.link && perOk ? per : 1 };
+        const save = () => { setPacking(null); void send("POST", "products", { id: p.id, name: p.name, category: p.category, ...body }, packing.container ? `${p.name} is a take-away container: the till adds it by itself, and it is not sold on its own.` : packing.link ? `${p.name} is packed in ${containers.find((c) => c.id === packing.link)?.name ?? "its container"} on take-away.` : `${p.name} has no take-away container.`); };
+        return (
+          <div className="rn-back" onClick={() => setPacking(null)}>
+            <div className="rn-modal" role="dialog" aria-modal="true" aria-label={`Take-away packaging for ${p.name}`} onClick={(e) => e.stopPropagation()}>
+              <h3>Take-away packaging · {p.name}</h3>
+              <label style={{ display: "flex", gap: 8, alignItems: "flex-start", margin: "8px 0" }}>
+                <input type="checkbox" checked={packing.container} onChange={(e) => setPacking({ ...packing, container: e.target.checked })} />
+                <span>This product is a container<br /><span className="muted">It has its own price, cost and stock, but it is never sold on its own: it is hidden from the till and the online shop, and added by the system to the items packed in it.</span></span>
+              </label>
+              {!packing.container && (
+                <>
+                  <label className="field">Packed in
+                    <select value={packing.link} aria-label="Packed in" onChange={(e) => setPacking({ ...packing, link: e.target.value })}>
+                      <option value="">No container</option>
+                      {containers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                    </select>
+                  </label>
+                  {containers.length === 0 && <p className="muted">No containers yet. Add the container as an item (with its price), then mark it as a container here.</p>}
+                  {packing.link && <label className="field">Containers in each<input inputMode="numeric" value={packing.per} aria-label="Containers in each" onChange={(e) => setPacking({ ...packing, per: e.target.value.replace(/\D/g, "").slice(0, 2) })} /></label>}
+                  {packing.link && !perOk && <p className="muted">Containers in each is a whole number from 1 to 20.</p>}
+                  <p className="muted">Charged and taken from stock on take-away and delivery only. The food's price stays the same on every channel. The customer can bring their own container (not on delivery).</p>
+                </>
+              )}
+              <div className="rn-actions">
+                {!packing.container && <button className="secondary" disabled={!!packing.link && !perOk} title={`Set this for every item in ${p.category}. Each item can still be changed afterwards.`} onClick={() => { setPacking(null); void send("POST", "categories/packaging", { category: p.category, packagingProductId: packing.link || null, containersPerUnit: packing.link && perOk ? per : 1 }, packing.link ? `Every item in ${p.category} is now packed in ${containers.find((c) => c.id === packing.link)?.name ?? "that container"}.` : `No item in ${p.category} has a container now.`); }}>Use for all of {p.category}</button>}
+                <button className="secondary" onClick={() => setPacking(null)}>Cancel</button>
+                <button className="primary" disabled={!packing.container && !!packing.link && !perOk} onClick={save}>Save</button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {renamingCat && (() => {
         const to = renamingCat.to.trim();

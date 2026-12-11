@@ -1,6 +1,6 @@
 import { useRef, useState, type ReactNode } from "react";
-import { kg, COURSE_NAMES, formatMoney, optionLines } from "@pos/core";
-import { effUnit, type BagLine } from "./types";
+import { kg, BYO_LABEL, COURSE_NAMES, formatMoney, optionLines, ownUnits, packCents, packUnits } from "@pos/core";
+import { effUnit, packOf, type BagLine } from "./types";
 
 /** The details under a line: its choices, a price set by hand, discounts, and the kitchen note. */
 function details(l: BagLine): Array<{ text: string; amount?: string; strong?: boolean }> {
@@ -10,6 +10,13 @@ function details(l: BagLine): Array<{ text: string; amount?: string; strong?: bo
   if (l.override) out.push({ text: `Price ${formatMoney(l.unitCents)} → ${formatMoney(l.override.unitCents)} · ${l.override.reason}` });
   for (const d of l.discounts ?? []) out.push({ text: `${d.kind === "percent" ? `${d.value}% off` : `${formatMoney(d.value)} off`} · ${d.reason}` });
   if (l.memberPriced && !l.override) out.push({ text: `Member price (usual ${formatMoney(l.unitCents + (l.item.priceCents - (l.item.memberPriceCents ?? l.item.priceCents)))})` });
+  // Take-away packaging: the container the system added (never keyed), and the units the customer brings their own for.
+  const pack = packOf(l);
+  if (pack) {
+    const p = { qty: l.qty, pack };
+    if (packUnits(p) > 0) out.push({ text: `${pack.name} x${packUnits(p)}`, amount: packCents(p) > 0 ? `+${formatMoney(packCents(p))}` : undefined });
+    if (ownUnits(p) > 0) out.push({ text: `${BYO_LABEL} x${ownUnits(p)}`, strong: true });
+  }
   if (l.note) out.push({ text: `Note: ${l.note}`, strong: true });
   return out;
 }

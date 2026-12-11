@@ -180,6 +180,41 @@ describe("tax is charged outlet by outlet", () => {
   });
 });
 
+describe("the service charge rate is set outlet by outlet", () => {
+  it("an outlet has its own rate, 0 for none, or follows the brand; each till is told its own, and only the brand owner decides", async () => {
+    expect((await call("/api/settings", { method: "PUT", body: { serviceRatePct: 10 }, staff: owner })).status).toBe(200);
+    const amkTill = (await enroll(db, "bp", (await createEnrollmentCode(db, { merchantId: "bp", outletId: "AMK", createdBy: null })).code, "AMK till 2"))!;
+    const amkRate = async () => (await (await fetch(base + "/api/config", { headers: { "x-device-token": amkTill.token } })).json()).pricing.serviceRate;
+    expect(await amkRate()).toBeCloseTo(0.1); // nothing of its own: the brand's rate
+    expect((await call("/api/outlets/AMK", { method: "PUT", body: { name: "Ang Mo Kio", serviceRatePct: 5.5 }, staff: owner })).status).toBe(200);
+    expect(await amkRate()).toBeCloseTo(0.055);
+    expect((await call("/api/config")).json.pricing.serviceRate).toBeCloseTo(0.1); // the other outlet is untouched
+    expect(((await call("/api/outlets", { staff: owner })).json.outlets as any[]).find((o) => o.id === "AMK").serviceRatePct).toBe(5.5);
+    // A later save that does not mention it leaves it as it is.
+    expect((await call("/api/outlets/AMK", { method: "PUT", body: { name: "Ang Mo Kio" }, staff: owner })).status).toBe(200);
+    expect(await amkRate()).toBeCloseTo(0.055);
+    // 0 = no service charge at this outlet; null = back to the brand's.
+    expect((await call("/api/outlets/AMK", { method: "PUT", body: { name: "Ang Mo Kio", serviceRatePct: 0 }, staff: owner })).status).toBe(200);
+    expect(await amkRate()).toBe(0);
+    expect((await call("/api/outlets/AMK", { method: "PUT", body: { name: "Ang Mo Kio", serviceRatePct: null }, staff: owner })).status).toBe(200);
+    expect(await amkRate()).toBeCloseTo(0.1);
+    for (const bad of [31, -1, 5.55, "10"]) expect((await call("/api/outlets/AMK", { method: "PUT", body: { name: "Ang Mo Kio", serviceRatePct: bad }, staff: owner })).status).toBe(400);
+    expect((await call("/api/outlets/EV", { method: "PUT", body: { name: "EV", serviceRatePct: 5 }, staff: mgr })).status).toBe(403);
+    const a = await db.query("SELECT detail FROM audit_log WHERE merchant_id='bp' AND action='outlet.save' AND detail->>'serviceRatePct'='5.5'");
+    expect(a.rows.length).toBeGreaterThan(0);
+  });
+  it("an online order is opened at its outlet's rate and keeps it", async () => {
+    expect((await call("/api/outlets/AMK", { method: "PUT", body: { name: "Ang Mo Kio", serviceRatePct: 5.5 }, staff: owner })).status).toBe(200);
+    await call("/api/catalog/products", { body: { name: "Outlet Tea S", category: "Tax test", priceCents: 1000, taxInclusive: false }, staff: owner });
+    const p = ((await call("/api/catalog")).json.products as any[]).find((x) => x.name === "Outlet Tea S");
+    const made = await call("/api/shop/orders", { body: { outletId: "AMK", channelId: "take-away", items: [{ productId: p.id, qty: 1 }], customerName: "T", customerPhone: "" } });
+    expect(made.status).toBe(200);
+    const opened = await db.query("SELECT body FROM events WHERE merchant_id='bp' AND order_id=$1 AND type='OrderOpened'", [made.json.orderId]);
+    expect(opened.rows[0].body.serviceRate).toBeCloseTo(0.055);
+    await call("/api/outlets/AMK", { method: "PUT", body: { name: "Ang Mo Kio", serviceRatePct: null }, staff: owner });
+  });
+});
+
 describe("the rest of the outlet's receipt profile", () => {
   it("its own closing lines and customer service line print on its receipts; an outlet manager may set them", async () => {
     const set = await call("/api/outlets/EV", { method: "PUT", body: { name: "EV", receiptFooter: "  Thank you, see you soon  \n\nFollow us @baileypatch\nline three\nline four\nline five is dropped", customerService: "6123 4567" }, staff: mgr });

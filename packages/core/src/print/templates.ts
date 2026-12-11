@@ -1,3 +1,4 @@
+import { BYO_LABEL, ownUnits, packNotes, packSummary, packUnits, type LinePack } from "../packaging.js";
 import { kg, weightText } from "../weight.js";
 import type { BusinessConfig } from "../config.js";
 import type { OrderLine, OrderState } from "../events.js";
@@ -66,6 +67,7 @@ function pickedNote(order: Pick<OrderState, "lines">, p: { pickedLineId?: string
  */
 export function receipt(order: OrderState, config: BusinessConfig, ctx: PrintContext, opts: { showQueue?: boolean; printModifiers?: boolean } = {}): Doc {
   const t = orderTotals(order, config);
+  const packagingByItem = !!config.pricing.packagingByItem;
   const gstOn = !!ctx.gstRegNo;
   const money = (c: number) => formatMoney(c);
   const b: Block[] = [{ t: "text", text: ctx.merchantName.toUpperCase(), align: "center", bold: true, size: 2 }, { t: "text", text: ctx.outletName, align: "center" }];
@@ -92,8 +94,12 @@ export function receipt(order: OrderState, config: BusinessConfig, ctx: PrintCon
     } else if (l.build) {
       for (const o of optionLines(l.options).filter((x) => x.startsWith("Note: "))) b.push({ t: "text", text: `- ${o}` });
     } else for (const o of optionLines(l.options).filter((x) => x.startsWith("Note: "))) b.push({ t: "text", text: `- ${o}` });
+    if (packagingByItem && l.pack && packUnits(l) > 0) b.push({ t: "cols", left: `  ${l.pack.name} x${packUnits(l)}`, right: money(packUnits(l) * l.pack.unitCents).padStart(9) });
+    if (ownUnits(l) > 0) b.push({ t: "text", text: `  ${BYO_LABEL} x${ownUnits(l)}` });
     if (l.bcrs) { const n = depositContainers(l); depositUnits += n; b.push({ t: "cols", left: `  BCRS Deposit Charge x${n}`, right: `${money(n * config.pricing.bcrsDepositCents)} Z` }); }
   }
+  // Packaging: one line for each kind of container (the merchant's default), or under each item when the shop asks for that.
+  if (!packagingByItem) for (const pk of packSummary(liveLines(order))) { b.push({ t: "text", text: `PACKAGING - ${pk.name.toUpperCase()}` }); b.push({ t: "cols", left: `  ${money(pk.unitCents)} each`, right: `${String(pk.units).padStart(3)}  ${money(pk.cents).padStart(9)}` }); }
   if (order.note) b.push({ t: "text", text: `Note: ${order.note}` });
   // The subtotal is printed only when something is added to or taken off it; otherwise it would just repeat the total.
   const adjusted = !!(t.promoDiscount - rp.total || t.voucherDiscount || t.couponDiscount || t.discountCents || t.pointsDiscount || t.service || t.fee || t.gst || t.taxRemoved || t.rounding);
@@ -174,7 +180,11 @@ export function guestCheck(order: OrderState, config: BusinessConfig, ctx: Print
   const rp2 = repriced(order);
   if (check?.shares) for (const sh of check.shares) { const l = byId.get(sh.lineId); if (l) b.push({ t: "cols", left: `${sh.qty} x ${l.name.toUpperCase()}`, right: money(l.unitCents * sh.qty) }); }
   else if (check) b.push({ t: "text", text: order.split!.method === "even" ? "An equal share of the bill" : "An amount of the bill" });
-  else for (const l of liveLines(order)) b.push({ t: "cols", left: `${l.qty} x ${l.name.toUpperCase()}`, right: money(l.unitCents * l.qty - (rp2.byLine.get(l.lineId) ?? 0)) });
+  else {
+    for (const l of liveLines(order)) { b.push({ t: "cols", left: `${l.qty} x ${l.name.toUpperCase()}`, right: money(l.unitCents * l.qty - (rp2.byLine.get(l.lineId) ?? 0)) }); if (ownUnits(l) > 0) b.push({ t: "text", text: `  ${BYO_LABEL} x${ownUnits(l)}` }); }
+    // Take-away containers, so the lines add up to the subtotal: one line for each kind of container.
+    for (const pk of packSummary(liveLines(order))) b.push({ t: "cols", left: `${pk.units} x PACKAGING - ${pk.name.toUpperCase()}`, right: money(pk.cents) });
+  }
   if (!check && order.note) b.push({ t: "text", text: `Note: ${order.note}` });
   b.push({ t: "rule" });
   if (check) {
@@ -316,9 +326,33 @@ export function kitchenTicket(order: OrderState, ctx: PrintContext, opts: Kitche
     if (l.build) {
       for (const o of buildTicketLines(l.build, false, formatMoney)) b.push({ t: "text", text: o.startsWith("  ") ? `- ${o.trim()}` : o, size: 1.4 });
       for (const o of optionLines(l.options).filter((x) => x.startsWith("Note: "))) b.push({ t: "text", text: `- ${o}`, bold: true, size: 2 });
+      b.push(...packBlocks(l));
       continue;
     }
     for (const o of optionLines(l.options)) b.push(o.startsWith("Note: ") ? { t: "text", text: `- ${o}`, bold: true, size: 2 } : { t: "text", text: `- ${o}`, size: 1.4 });
+    b.push(...packBlocks(l));
+  }
+  b.push({ t: "rule" }, { t: "text", text: printedAt(ctx.now, ctx.timeZone) }, { t: "feed", n: 3 }, { t: "cut" });
+  return { blocks: b };
+}
+
+/**
+ * Take-away packaging under its own item, never at order level: which of the shop's containers and how many, and the bring-your-own count
+ * as a plain instruction at least as prominent (the kitchen acts on it; a missing container line is not an instruction).
+ */
+function packBlocks(l: Pick<OrderLine, "qty" | "pack">): Block[] {
+  const units = packUnits(l), own = ownUnits(l);
+  return [...(l.pack && units > 0 ? [{ t: "text", text: `- ${l.pack.name} x${units}`, bold: true, size: 1.4 } as Block] : []), ...(own > 0 ? [{ t: "text", text: `- ${BYO_LABEL} x${own}`, bold: true, size: 2 } as Block] : [])];
+}
+
+/** A small slip for the kitchen when the bring-your-own count of items already sent was changed (a container the customer did not bring after all). */
+export function packSlip(order: OrderState, lines: readonly OrderLine[], ctx: PrintContext, opts: { showQueue?: boolean } = {}): Doc {
+  const b: Block[] = [{ t: "text", text: "*** CONTAINERS UPDATED ***", align: "center", bold: true }];
+  if (opts.showQueue !== false) b.push({ t: "text", text: order.queueNumber ?? "-", align: "center", bold: true, size: 3 });
+  b.push({ t: "text", text: where(order), align: "center", bold: true, size: 2 }, { t: "rule" });
+  for (const l of lines) {
+    b.push({ t: "text", text: `${l.qty} x ${l.name}`, bold: true, size: 2 }, ...packBlocks(l));
+    if (!ownUnits(l)) b.push({ t: "text", text: `- No own container`, bold: true, size: 2 });
   }
   b.push({ t: "rule" }, { t: "text", text: printedAt(ctx.now, ctx.timeZone) }, { t: "feed", n: 3 }, { t: "cut" });
   return { blocks: b };
@@ -355,13 +389,15 @@ export function kitchenCuts(lines: readonly OrderLine[], mode: CutMode, category
   const at = new Map<string, number>();
   for (const l of lines) {
     if (l.qty <= 0) continue;
-    const key = `${l.productId}\u0000${optionLines(l.options).slice().sort().join("\u0001")}`;
+    const key = `${l.productId}\u0000${optionLines(l.options).slice().sort().join("\u0001")}\u0000${l.pack ? `${l.pack.productId}x${l.pack.per}${l.pack.fixed ? "f" : ""}` : ""}`;
     const i = at.get(key);
     if (i === undefined) {
       at.set(key, merged.length);
       merged.push({ line: { ...l }, ids: [l.lineId] });
     } else {
-      merged[i]!.line = { ...merged[i]!.line, qty: merged[i]!.line.qty + l.qty };
+      const was = merged[i]!.line, own = ownUnits(was) + ownUnits(l);
+      const { own: _o, ...box } = was.pack ?? ({} as LinePack);
+      merged[i]!.line = { ...was, qty: was.qty + l.qty, ...(was.pack ? { pack: { ...box, ...(own > 0 ? { own } : {}) } } : {}) };
       merged[i]!.ids.push(l.lineId);
     }
   }
@@ -376,7 +412,11 @@ export function kitchenCuts(lines: readonly OrderLine[], mode: CutMode, category
     }
     return [...groups.values()];
   }
-  if (mode === "unit") return merged.flatMap((m) => Array.from({ length: m.line.qty }, () => ({ lines: [{ ...m.line, qty: 1 }], lineIds: m.ids })));
+  // One cut a unit: the units in the shop's containers first, then the ones for the customer's own container.
+  if (mode === "unit") return merged.flatMap((m) => Array.from({ length: m.line.qty }, (_, n) => {
+    const { own: _o, ...box } = m.line.pack ?? ({} as LinePack);
+    return { lines: [{ ...m.line, qty: 1, ...(m.line.pack ? { pack: { ...box, ...(n >= m.line.qty - ownUnits(m.line) ? { own: 1 } : {}) } } : {}) }], lineIds: m.ids };
+  }));
   return merged.map((m) => ({ lines: [m.line], lineIds: m.ids }));
 }
 
@@ -402,7 +442,8 @@ export function itemLabel(order: OrderState, line: OrderLine, ctx: PrintContext,
   const put = (text: string, heightMm: number) => { fields.push({ t: "text", xMm: margin, yMm: r(y), text: text.slice(0, fits(heightMm)), heightMm }); y += heightMm + gap; };
   put(order.queueNumber ?? "-", hQueue);
   const foot = `${where(order)}  ${stamp(ctx.now, ctx.timeZone)}`;
-  const opts = optionLines(line.options).join(", ") || where(order);
+  // The container this item is packed in, and any bring-your-own units, read with its options.
+  const opts = [...optionLines(line.options), ...packNotes(line)].join(", ") || where(order);
   // Room for a second line of the name: what is left after the queue number, the name, the options and the foot.
   const spare = size.heightMm - (y + hName + gap + hOpt + gap + hFoot + 1);
   const nameFits = fits(hName);

@@ -22,6 +22,7 @@ export function eventTrail(events: readonly OrderEvent[], deviceName: (id: strin
     switch (e.type) {
       case "OrderOpened": add("opened", x.source === "online" ? "Order placed online" : "Order opened", x.source === "online" ? "Customer" : dev); break;
       case "ItemAdded": add("item", `Added ${x.qty} × ${x.name}${x.channelName ? ` (${x.channelName})` : ""}${x.hold ? " · held" : ""}`); break;
+      case "OwnContainersSet": add("item", x.units > 0 ? `Bring your own container · ${x.units} unit${x.units === 1 ? "" : "s"}` : "Bring your own container cancelled", x.byName ?? dev); break;
       case "ItemQtySet": add("item", x.qty === 0 ? "Removed an item" : `Changed an item's quantity to ${x.qty}`); break;
       case "PaymentRecorded": add("payment", `Payment ${formatMoney(x.amountCents)} by ${recordedTender(x.tender)?.label.toLowerCase() ?? (x.tenderName ? String(x.tenderName) : undefined) ?? METHOD[x.method] ?? x.method}${x.reference ? ` · ref ${x.reference}` : ""}${x.confirmed ? "" : " (waiting for confirmation)"}${x.note ? ` · ${x.note}` : ""}`); break;
       case "PaymentConfirmed": add("payment", "Payment confirmed"); break;
