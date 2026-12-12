@@ -13,7 +13,7 @@ import { telegramDispatcher } from "./telegramRouter.js";
 import { seedCatalog } from "./catalogSeed.js";
 import { loadBaileyPatch } from "./seed.js";
 import { PrintStore } from "./print.js";
-import { createPool, migrate } from "./db/pool.js";
+import { createPool, migrate, waitForDatabase } from "./db/pool.js";
 import { PgEventStore } from "./pgStore.js";
 import { loadSettings } from "./settings.js";
 import { JsonFileEventStore, type EventStore } from "./store.js";
@@ -30,7 +30,10 @@ const first: Merchant = { id: "bailey-patch", name: "Bailey & Patch", outletName
 
 // Postgres when DATABASE_URL is set; otherwise the JSON file, so local development needs nothing.
 const db = process.env.DATABASE_URL ? createPool(process.env.DATABASE_URL) : null;
-if (db) await migrate(db);
+if (db) {
+  await waitForDatabase(process.env.DATABASE_URL!);
+  await migrate(db);
+}
 const trustProxy = process.env.TRUST_PROXY === "1";
 const webDist = fileURLToPath(new URL("../../web/dist", import.meta.url));
 const landingDir = fileURLToPath(new URL("../../landing", import.meta.url));
