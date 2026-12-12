@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { askText } from "../proto/confirm";
 import type { Catalog, Product, ProductStock } from "@pos/core";
 import { staffFetch } from "../auth";
+import { ItemGroups } from "./ItemGroups";
 
 interface Item { id: string; name: string; unit: string; onHand: number; lowLevel?: number | null; low?: boolean }
 
@@ -80,16 +81,16 @@ export function StockPanel({ catalog, outletId, onChanged }: { catalog: Catalog;
       </div>
 
       <h4 style={{ marginTop: 16 }}>Which products use stock</h4>
-      {catalog.products.map((p) => (
-        <div key={p.id} style={{ marginBottom: 6 }}>
-          <div className="row" style={{ alignItems: "center" }}>
-            <span style={{ flex: 1 }}>{p.name}</span>
+      <ItemGroups catalog={catalog} note={(list) => `${list.filter((p) => p.stock).length} of ${list.length} use stock`}>
+        {(p) => <div key={p.id}>
+          <div className="stockuse">
+            <span className="nm">{p.name}</span>
             <span className="muted">{p.stock ? (p.stock.basis === "finished" ? `finished stock: ${items.find((x) => x.id === p.stock!.itemId)?.name ?? p.stock.itemId}` : `recipe of ${p.stock.recipe?.length ?? 0}`) : "not tracked"}</span>
             <button className="secondary sm" onClick={() => setEditing(editing === p.id ? null : p.id)}>{editing === p.id ? "Close" : "Set up"}</button>
           </div>
           {editing === p.id && <StockEditor product={p} items={items} onSave={(s) => void saveStock(p, s)} />}
-        </div>
-      ))}
+        </div>}
+      </ItemGroups>
     </div>
   );
 }

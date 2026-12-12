@@ -179,6 +179,10 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
   return (
     <div className="credit prices">
       <h2>Prices</h2>
+      <nav className="prices-jump" aria-label="Go to">
+        <span className="muted">Go to</span>
+        {([["add", "Add an item"], ["channels", "Channels"], ["costs", "Costs"], ["stock", "Stock"], ["tax", "Tax"], ["promotions", "Promotions"]] as const).map(([id, label]) => <button key={id} onClick={() => document.getElementById(`prices-${id}`)?.scrollIntoView({ behavior: "smooth", block: "start" })}>{label}</button>)}
+      </nav>
       {msg && <div className="flash">{msg}</div>}
       {priceScopeNote(scope, catalog) && <p className="flash" role="note">{priceScopeNote(scope, catalog)}</p>}
 
@@ -240,7 +244,7 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
         {catalog.products.filter((p) => !find.trim() || `${p.name} ${p.category} ${p.subcategory ?? ""}`.toLowerCase().includes(find.trim().toLowerCase())).map((p) => {
           const own = book.prices[p.id];
           return (
-            <div className="pricerow" key={p.id}>
+            <div className="pricerow prices-item" key={p.id}>
               <span className="nm">{p.name}{p.subcategory ? <i className="muted"> · {p.subcategory}</i> : null}{p.soldOut ? <i className="muted"> · sold out</i> : null}{" "}
                 <button className="pencil" aria-label={`Rename ${p.name}`} title="Rename, or move to another category" onClick={() => setRenaming({ id: p.id, name: p.name, category: p.category, subcategory: p.subcategory ?? "", names: { ...(p.names ?? {}) } })}>
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" /></svg>
@@ -437,7 +441,7 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
         );
       })()}
 
-      <h3>Add an item</h3>
+      <h3 id="prices-add">Add an item</h3>
       <div className="row">
         <input placeholder="Name" value={newItem.name} onChange={(e) => setNewItem({ ...newItem, name: e.target.value })} />
         <input placeholder="Category" value={newItem.category} onChange={(e) => setNewItem({ ...newItem, category: e.target.value })} list="cats" />
@@ -454,7 +458,7 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
         >Add</button>
       </div>
 
-      <h3>Channels</h3>
+      <h3 id="prices-channels">Channels</h3>
       <p className="muted">Each channel can use its own pricebook and decide whether service charge applies.</p>
       {catalog.channels.map((c) => (
         <div className="chrow" key={c.id}>
@@ -543,9 +547,9 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
         <button className="primary sm" disabled={!newBook.trim()} onClick={() => { void send("POST", "pricebooks", { name: newBook }, `${newBook} created. Pick it above and set its prices.`); setNewBook(""); }}>Create</button>
       </div>
       <ImportPanel catalog={catalog} outletId={outletId} onChanged={() => window.dispatchEvent(new Event("pos:catalog-refresh"))} />
-      <StockPanel catalog={catalog} outletId={outletId} />
+      <div id="prices-stock"><StockPanel catalog={catalog} outletId={outletId} /></div>
       <ZonesPanel catalog={catalog} />
-      <TaxPanel catalog={catalog} />
+      <div id="prices-tax"><TaxPanel catalog={catalog} /></div>
       <PromotionsPanel catalog={catalog} outletId={outletId} />
       <PromoPricesPanel catalog={catalog} />
       <PriceChangesPanel catalog={catalog} />

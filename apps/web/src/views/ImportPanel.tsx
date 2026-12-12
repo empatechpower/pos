@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { findPriceColumns, formatMoney, mapItemColumns, parseCsv, parseXlsx, pricesLookLikeCents, rowsToItems, type Catalog, type ImportItem, type ImportProblem, type ItemField } from "@pos/core";
 import { staffFetch } from "../auth";
+import { ItemGroups } from "./ItemGroups";
 
 interface Preview { applied: boolean; counts: { new: number; change: number; same: number; problems: number }; items: Array<{ row: number; name: string; what: "new" | "change"; changes: string[] }>; problems: ImportProblem[]; /** Items whose container deposit the import turns on (the new name says BCRS), and those whose name lost BCRS while the deposit is on. */ depositOn?: Array<{ row: number; name: string }>; depositReview?: Array<{ row: number; name: string }>; depositOff?: boolean }
 const FIELD: Record<ItemField, string> = { name: "Name", variant: "Size or variation", description: "Description", category: "Category", subcategory: "Subcategory", price: "Price", barcode: "Barcode", sku: "SKU", cost: "Cost", stock: "In stock", low: "Low-stock level", unit: "Unit" };
@@ -117,44 +118,47 @@ export function ImportPanel({ catalog, outletId, onChanged }: { catalog: Catalog
 /** What each item costs the shop, beside its price: the margin on every item at a glance. Only for staff who manage the menu. */
 function CostsTable({ catalog }: { catalog: Catalog }) {
   const [costs, setCosts] = useState<Record<string, number> | null>(null);
-  const [q, setQ] = useState("");
   const [typed, setTyped] = useState<Record<string, string>>({});
-  const [msg, setMsg] = useState("");
+  // What happened to the last cost saved, shown on that item's own row.
+  const [done, setDone] = useState<{ id: string; text: string; bad?: boolean } | null>(null);
   const load = async () => { const r = await staffFetch("/api/catalog/costs"); if ("res" in r && r.res.ok) setCosts(((await r.res.json()) as { costs: Record<string, number> }).costs); };
   useEffect(() => { void load(); }, [catalog.version]);
   if (!costs) return null;
   const prices = catalog.pricebooks.find((b) => b.id === catalog.defaultPricebookId)?.prices ?? {};
-  const list = catalog.products.filter((p) => !q.trim() || `${p.name} ${p.category} ${p.barcode ?? ""}`.toLowerCase().includes(q.trim().toLowerCase())).slice(0, 80);
-  const save = async (id: string, name: string) => {
-    const t = (typed[id] ?? "").trim();
+  const save = async (id: string) => {
+    if (typed[id] === undefined) return;
+    const t = typed[id]!.trim();
     const c = t === "" ? null : Math.round(Number(t) * 100);
-    if (c !== null && (!Number.isInteger(c) || c < 0)) return setMsg("A cost is an amount such as 9.80.");
+    if (c !== null && (!Number.isInteger(c) || c < 0)) return setDone({ id, text: "Type an amount such as 9.80.", bad: true });
     const r = await staffFetch(`/api/catalog/products/${encodeURIComponent(id)}/cost`, { method: "PUT", body: { costCents: c } });
-    setMsg("res" in r && r.res.ok ? `${name}: cost ${c === null ? "cleared" : `set to ${formatMoney(c)}`}.` : "Could not save the cost.");
+    // Not saved: what was typed stays in the box, to try again.
+    if (!("res" in r) || !r.res.ok) return setDone({ id, text: "Not saved. Try again.", bad: true });
+    await load();
     setTyped((x) => { const { [id]: _gone, ...rest } = x; return rest; });
-    void load();
+    setDone({ id, text: c === null ? "Cost removed" : "Saved" });
   };
-  const known = catalog.products.filter((p) => costs[p.id] !== undefined).length;
+  const count = (items: Catalog["products"]) => items.filter((p) => costs[p.id] !== undefined).length;
   return (
     <>
-      <h4 style={{ marginTop: 16 }}>Cost and margin</h4>
-      <p className="muted">What you pay for one of each item. It is shown only to staff who manage the menu, never to customers. {known} of {catalog.products.length} items have a cost.</p>
-      {catalog.products.length > 12 && <input placeholder="Find an item, category or barcode" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Find an item" style={{ maxWidth: 320 }} />}
-      {list.map((p) => {
-        const price = prices[p.id]; const cost = costs[p.id];
-        const margin = price !== undefined && cost !== undefined && price > 0 ? Math.round(((price - cost) / price) * 1000) / 10 : null;
-        return (
-          <div className="row" key={p.id} style={{ alignItems: "center" }}>
-            <span style={{ flex: 1 }}>{p.name} <span className="muted">· {p.category}</span></span>
-            <span style={{ minWidth: 80, textAlign: "right" }}>{price === undefined ? "no price" : formatMoney(price)}</span>
-            <input style={{ width: 90 }} inputMode="decimal" aria-label={`Cost of ${p.name}`} placeholder="cost" value={typed[p.id] ?? (cost === undefined ? "" : (cost / 100).toFixed(2))} onChange={(e) => setTyped({ ...typed, [p.id]: e.target.value.replace(/[^0-9.]/g, "") })} />
-            <span style={{ minWidth: 110, textAlign: "right", color: margin !== null && margin < 0 ? "var(--danger, #b00020)" : undefined }}>{margin === null ? "" : `${margin}% margin`}</span>
-            <button className="secondary sm" disabled={typed[p.id] === undefined} onClick={() => void save(p.id, p.name)}>Save</button>
-          </div>
-        );
-      })}
-      {catalog.products.length > list.length && <p className="muted">Showing {list.length} of {catalog.products.length}. Type above to find an item.</p>}
-      {msg && <div className="flash" role="status">{msg}</div>}
+      <h4 id="prices-costs" style={{ marginTop: 16, marginBottom: 0 }}>Cost and margin</h4>
+      <p className="muted">What you pay for one of each item. It is shown only to staff who manage the menu, never to customers. {count(catalog.products)} of {catalog.products.length} items have a cost. Open a category, type a cost and press Enter.</p>
+      <ItemGroups catalog={catalog} note={(items) => `${count(items)} of ${items.length} have a cost`} head={<div className="costrow head" aria-hidden="true"><span>Item</span><span>Price</span><span>Cost</span><span>Margin</span><span /></div>}>
+        {(p) => {
+          const price = prices[p.id]; const cost = costs[p.id];
+          const margin = price !== undefined && cost !== undefined && price > 0 ? Math.round(((price - cost) / price) * 1000) / 10 : null;
+          const changed = typed[p.id] !== undefined;
+          return (
+            <div className="costrow" key={p.id}>
+              <span className="nm">{p.name}</span>
+              <span className="num">{price === undefined ? <span className="muted">no price</span> : formatMoney(price)}</span>
+              <input inputMode="decimal" aria-label={`Cost of ${p.name}`} placeholder="0.00" value={typed[p.id] ?? (cost === undefined ? "" : (cost / 100).toFixed(2))} onChange={(e) => { setDone(null); setTyped({ ...typed, [p.id]: e.target.value.replace(/[^0-9.]/g, "") }); }} onKeyDown={(e) => { if (e.key === "Enter") void save(p.id); }} />
+              <span className={`num${margin !== null && margin < 0 ? " bad" : ""}`}>{margin === null ? <span className="muted">–</span> : `${margin}%`}</span>
+              <span className="act">{changed ? <button className="primary sm" onClick={() => void save(p.id)}>Save</button> : done?.id === p.id && !done.bad ? <span className="ok" role="status">{done.text}</span> : null}</span>
+              {done?.id === p.id && done.bad && <span className="why" role="alert">{done.text}</span>}
+            </div>
+          );
+        }}
+      </ItemGroups>
     </>
   );
 }
