@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { BYO_LABEL, ownUnits, packUnits, COURSE_NAMES, kitchenLines, kitchenRounds, lineChoiceLines, visibleToKitchen, type BusinessConfig, type Catalog, type OrderLine, type OrderState } from "@pos/core";
+import { packEntries, COURSE_NAMES, kitchenLines, kitchenRounds, lineChoiceLines, visibleToKitchen, type BusinessConfig, type Catalog, type OrderLine, type OrderState } from "@pos/core";
 import { currentStaff, staffFetch } from "../auth";
 import { record } from "../db";
 import { keepAwake, setKitchenScreen, useHealth } from "../health";
@@ -308,8 +308,9 @@ function Ticket({ order, label, added, since, now, tone, lines, others, doneCoun
             {l.seat ? <span className="kds-seat">Seat {l.seat}</span> : null}
             {l.options?.length || l.build ? <small className="optline">{lineChoiceLines(l).join(" · ")}</small> : null}
             {/* Take-away packaging, under its own item (never one count for the order): the container by the merchant's name, and bring-your-own made hard to miss. */}
-            {l.pack && packUnits(l) > 0 ? <small className="optline" style={{ fontWeight: 700 }}>{l.pack.name} x{packUnits(l)}</small> : null}
-            {l.pack && ownUnits(l) > 0 ? <strong style={{ display: "block", marginTop: 4, padding: "3px 8px", borderRadius: 6, background: "#b00020", color: "#fff", fontSize: "1.05em", textTransform: "uppercase", width: "fit-content" }}>{BYO_LABEL} x{ownUnits(l)}</strong> : null}
+            {packEntries(l).map((e) => (e.own
+              ? <strong key={e.text} style={{ display: "block", marginTop: 4, padding: "3px 8px", borderRadius: 6, background: "#b00020", color: "#fff", fontSize: "1.05em", textTransform: "uppercase", width: "fit-content" }}>{e.text}</strong>
+              : <small key={e.text} className="optline" style={{ fontWeight: 700 }}>{e.text}</small>))}
           </li>
           );
         })}

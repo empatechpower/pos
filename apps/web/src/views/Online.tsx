@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { askConfirm } from "../proto/confirm";
-import { formatMoney, newId, lineChoiceLines, packNotes, orderTotals, confirmedPaid, type BusinessConfig } from "@pos/core";
+import { formatMoney, newId, lineChoiceLines, hasPack, packNotes, orderTotals, confirmedPaid, type BusinessConfig } from "@pos/core";
 import { staffFetch, useStaff } from "../auth";
 import { record, deviceId } from "../db";
 import { useOrders } from "../hooks";
@@ -81,7 +81,7 @@ export function Online({ config, online }: { config: BusinessConfig; online: boo
           <b>{o.queueNumber}</b> <span className="muted">· {o.channelName}{o.spot ? ` · ${o.spot}` : ""} · {timeOf(o.openedAt)} · {formatMoney(t)}</span>
           <div>{o.customerName ?? "No name"}{o.customerPhone ? ` · ${o.customerPhone}` : ""}</div>
           <PrintBadge s={printState[o.orderId]} onReprint={() => void reprint(o.orderId)} />
-          <div className="muted">{o.lines.filter((l) => l.qty > 0).map((l) => `${l.qty} × ${l.name}${l.options?.length || l.build ? ` (${lineChoiceLines(l).join(", ")})` : ""}${l.pack ? ` [${packNotes(l).join(" · ")}]` : ""}`).join(", ")}</div>
+          <div className="muted">{o.lines.filter((l) => l.qty > 0).map((l) => `${l.qty} × ${l.name}${l.options?.length || l.build ? ` (${lineChoiceLines(l).join(", ")})` : ""}${hasPack(l) ? ` [${packNotes(l).join(" · ")}]` : ""}`).join(", ")}</div>
         </div>
         <div className="tabr">
           {isNew ? (

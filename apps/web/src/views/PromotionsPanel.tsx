@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import {
-  PROMO_EXAMPLES, discountOnOf, evaluatePromotions, proposeTarget, formatMoney, menuFor, promotionStatus, recommendMechanic, validatePromotion,
-  type Catalog, type DiscountOn, type PromoFunder, type PromoMechanic, type Promotion,
+  PROMO_EXAMPLES, discountOnOf, evaluatePromotions, proposeTarget, formatMoney, lineIdOfKey, menuFor, promotionLevel, productLines, promotionStatus, recommendMechanic, validatePromotion,
+  type Catalog, type DiscountOn, type PromoFunder, type PromoMechanic, type PromoTarget, type Promotion,
 } from "@pos/core";
 import { staffFetch } from "../auth";
 
@@ -69,6 +69,8 @@ export function PromotionsPanel({ catalog, outletId }: { catalog: Catalog; outle
   const [msg, setMsg] = useState("");
   const [basket, setBasket] = useState<Record<string, number>>({});
   const [find, setFind] = useState("");
+  const [findOut, setFindOut] = useState("");
+  const [asTakeaway, setAsTakeaway] = useState(true);
   const now = Date.now();
   const list = catalog.promotions ?? [];
   const categories = [...new Set(catalog.products.map((p) => p.category))].sort();
@@ -100,7 +102,9 @@ export function PromotionsPanel({ catalog, outletId }: { catalog: Catalog; outle
   }
   async function setStatus(p: Promotion, status: Promotion["status"]) {
     const r = await staffFetch("/api/catalog/promotions", { method: "PUT", body: { ...p, status } });
-    if ("res" in r && r.res.ok) window.dispatchEvent(new Event("pos:catalog-refresh"));
+    if (!("res" in r)) return setMsg(r.problem);
+    if (!r.res.ok) { const j = (await r.res.json().catch(() => ({}))) as { problems?: string[]; error?: string }; return setMsg(`${p.name} was not changed: ${j.problems?.join(" ") ?? j.error ?? "check the details"}`); }
+    setMsg(""); window.dispatchEvent(new Event("pos:catalog-refresh"));
   }
 
   const head = (
@@ -124,7 +128,7 @@ export function PromotionsPanel({ catalog, outletId }: { catalog: Catalog; outle
                 return (
                   <tr key={p.id}>
                     <td><b>{p.name}</b><small className="muted" style={{ display: "block" }}>{p.version ? `Version ${p.version} · ` : ""}{p.stackable ? "Stackable" : "Not stackable"} · funded by {p.funder.kind === "merchant" ? "the merchant" : p.funder.kind === "supplier" ? p.funder.name ?? "the supplier" : `${p.funder.name ?? "supplier"} ${p.funder.supplierPct}% / merchant ${100 - p.funder.supplierPct}%`}</small></td>
-                    <td>{describe(p)}</td>
+                    <td>{describe(p)}<small className="muted" style={{ display: "block" }}>{promotionLevel(p.mechanic) === "bill" ? "Bill level" : "Item level"}</small>{p.target?.exceptCategories?.length || p.target?.exceptProductIds?.length ? <small className="muted" style={{ display: "block" }}>Excludes {[...(p.target.exceptCategories ?? []), ...(p.target.exceptProductIds ?? []).map(nameOf)].join(", ")}</small> : null}</td>
                     <td>{new Date(p.startsAt).toLocaleDateString("en-SG", { timeZone: "Asia/Singapore", dateStyle: "medium" })} to {p.endsAt ? new Date(p.endsAt - 1).toLocaleDateString("en-SG", { timeZone: "Asia/Singapore", dateStyle: "medium" }) : "no end"}</td>
                     <td>{STATUS[st]}</td>
                     <td style={{ whiteSpace: "nowrap" }}>
@@ -148,7 +152,7 @@ export function PromotionsPanel({ catalog, outletId }: { catalog: Catalog; outle
           ))}
         </div>
         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-          <input type="text" value={words} onChange={(e) => { setWords(e.target.value); setSuggest(null); }} placeholder='In your own words, for example "buy 2 drinks get 1 free"' style={{ flex: 1 }} aria-label="Describe your promotion" />
+          <input type="text" value={words} onChange={(e) => { setWords(e.target.value); setSuggest(null); }} placeholder='For example "buy 2 drinks get 1 free" or "10% off the whole bill except packaging"' style={{ flex: 1 }} aria-label="Describe your promotion" />
           <button className="primary sm" disabled={!words.trim()} onClick={() => setSuggest(recommendMechanic(words) ?? "none")}>Suggest</button>
         </div>
         {suggest === "none" && <p className="muted">I could not match that to a mechanism. Pick the closest example above; every number can be changed in the next steps.</p>}
@@ -157,13 +161,15 @@ export function PromotionsPanel({ catalog, outletId }: { catalog: Catalog; outle
             <b>Suggested: {MECHANIC_NAME[suggest.mechanic.kind]}</b>
             <p className="muted" style={{ margin: "4px 0 8px" }}>{suggest.why} Nothing is created yet: you confirm the items, the choices and the dates in the next steps.</p>
             {(() => {
-              // The items the words point at are proposed too (not for a whole-bill reward, which has no items to choose).
-              const billWide = suggest.mechanic.kind === "spend" || (suggest.mechanic.kind === "discount" && suggest.mechanic.scope === "bill");
-              const prop = billWide ? null : proposeTarget(words, catalog.products.map((p) => ({ id: p.id, name: p.name, category: p.category })));
+              // The items the words point at are proposed too; for a whole-bill reward only what it excludes, as it has no items to choose.
+              const billWide = promotionLevel(suggest.mechanic) === "bill";
+              const said = proposeTarget(words, catalog.products.map((p) => ({ id: p.id, name: p.name, category: p.category })));
+              const prop = said && billWide ? { ...said, target: { exceptCategories: said.target.exceptCategories, exceptProductIds: said.target.exceptProductIds }, names: [] as string[] } : said;
               return (
                 <>
-                  {prop && <p className="muted" style={{ margin: "0 0 8px" }}><b>Proposed items:</b> {prop.target.categories ? `everything in ${prop.names.join(", ")}` : prop.names.join(", ")}. You can change them in step 2.</p>}
-                  {!prop && !billWide && <p className="muted" style={{ margin: "0 0 8px" }}>I could not tell which items you mean: you choose them in step 2.</p>}
+                  {prop?.exceptNames?.length ? <p className="muted" style={{ margin: "0 0 8px" }}><b>Proposed exclusion list:</b> {prop.exceptNames.join(", ")}. You can change it in step 2.</p> : null}
+                  {prop && prop.names.length > 0 && <p className="muted" style={{ margin: "0 0 8px" }}><b>Proposed items:</b> {"categories" in prop.target && prop.target.categories ? `everything in ${prop.names.join(", ")}` : prop.names.join(", ")}. You can change them in step 2.</p>}
+                  {!prop?.names.length && !prop?.exceptNames?.length && !billWide && <p className="muted" style={{ margin: "0 0 8px" }}>I could not tell which items you mean: you choose them in step 2.</p>}
                   <p className="muted" style={{ margin: "0 0 8px" }}>Next you confirm {suggest.mechanic.kind === "bxgy" ? "which unit is free, " : ""}the items and the dates.</p>
                   <button className="primary sm" onClick={() => start(suggest.mechanic, { name: words.trim().slice(0, 80), ...(prop ? { target: prop.target } : {}) })}>Continue with this</button>
                 </>
@@ -177,7 +183,7 @@ export function PromotionsPanel({ catalog, outletId }: { catalog: Catalog; outle
 
   const m = draft.mechanic;
   const target = draft.target ?? {};
-  const toggle = (key: "categories" | "productIds", v: string) => {
+  const toggle = (key: keyof PromoTarget, v: string) => {
     const cur = target[key] ?? [];
     const next = cur.includes(v) ? cur.filter((x) => x !== v) : [...cur, v];
     set({ target: { ...target, [key]: next } });
@@ -185,13 +191,33 @@ export function PromotionsPanel({ catalog, outletId }: { catalog: Catalog; outle
   const num = (label: string, value: string, on: (v: string) => void, width = 90): ReactNode => (
     <label style={{ display: "inline-flex", gap: 6, alignItems: "center", marginRight: 12 }}>{label}<input type="text" inputMode="decimal" value={value} onChange={(e) => on(e.target.value)} style={{ width }} /></label>
   );
+  // Both levels have it: only which items are CHOSEN belongs to item level.
+  const exclusions = (
+    <>
+          <h4 style={{ marginBottom: 4 }}>Exclusion list</h4>
+          <p className="muted">Anything on this list is excluded: it is not discounted and does not count towards the promotion. Take-away containers are items like any other, so they are covered unless their category is on this list.</p>
+          <p className="muted"><b>Example:</b> {m.kind === "spend" || m.kind === "voucher" ? "spend $13 or more, with Packaging on the list. Two Laksa at $6.00 and two containers at $0.30 come to $12.60, but only the $12.00 of Laksa counts." : m.kind === "discount" && m.scope === "bill" ? "10% off the whole bill, on two Laksa at $6.00 and two containers at $0.30 ($12.60). Nothing on the list: 10% of $12.60, $1.26 off. Packaging on the list: 10% of $12.00, $1.20 off." : "a promotion on every item, with Packaging on the list, works on the food and drinks only."} Try your own in step 6.</p>
+          <div role="group" aria-label="Categories to exclude" style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
+            {categories.map((c) => <button key={c} aria-pressed={(target.exceptCategories ?? []).includes(c)} className={(target.exceptCategories ?? []).includes(c) ? "primary sm" : "secondary sm"} onClick={() => toggle("exceptCategories", c)}>{c}</button>)}
+          </div>
+          <input type="text" value={findOut} onChange={(e) => setFindOut(e.target.value)} placeholder="Find an item to exclude" aria-label="Find an item to exclude" />
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, margin: "8px 0" }}>
+            {(target.exceptProductIds ?? []).map((id) => <button key={id} className="primary sm" onClick={() => toggle("exceptProductIds", id)}>{nameOf(id)} ×</button>)}
+            {findOut.trim() && catalog.products.filter((p) => p.name.toLowerCase().includes(findOut.toLowerCase()) && !(target.exceptProductIds ?? []).includes(p.id)).slice(0, 12).map((p) => <button key={p.id} className="secondary sm" onClick={() => toggle("exceptProductIds", p.id)}>+ {p.name}</button>)}
+          </div>
+    </>
+  );
   const problems = validatePromotion({ ...draft, id: draft.id || "new" });
   const STEPS = ["What it does", "Which items", "Choices", "Who funds it", "Dates", "Test and save"];
 
   // The simulator: the draft, as if active now, together with the promotions already running.
-  const lines = Object.entries(basket).filter(([, q]) => q > 0).map(([id, q]) => { const e = menu.find((x) => x.id === id); return { key: id, productId: id, category: e?.category, unitCents: e?.priceCents ?? 0, qty: q }; });
+  // A take-away basket carries each item's container, as a till's would.
+  const takeaway = catalog.channels.find((c) => c.active && c.kind === "takeaway");
+  const testMenu = asTakeaway && takeaway ? menuFor(catalog, { outletId, channelId: takeaway.id }) : menu;
+  const lines = productLines(Object.entries(basket).filter(([, q]) => q > 0).map(([id, q]) => { const e = testMenu.find((x) => x.id === id); return { lineId: id, productId: id, unitCents: e?.priceCents ?? 0, qty: q, ...(asTakeaway && e?.pack ? { pack: e.pack } : {}) }; }))
+    .map(({ lineId, ...l }) => ({ ...l, key: lineId, category: catalog.products.find((p) => p.id === l.productId)?.category }));
   const testAt = Math.max(now, Number.isFinite(draft.startsAt) ? draft.startsAt : now);
-  const sim = evaluatePromotions(lines, [...list.filter((p) => p.id !== draft.id), { ...draft, id: draft.id || "new", status: "active", days: undefined, fromMin: undefined, toMin: undefined }], { at: testAt, priceOf: (id) => menu.find((x) => x.id === id)?.priceCents });
+  const sim = evaluatePromotions(lines, [...list.filter((p) => p.id !== draft.id), { ...draft, id: draft.id || "new", status: "active", days: undefined, fromMin: undefined, toMin: undefined }], { at: testAt, priceOf: (id) => testMenu.find((x) => x.id === id)?.priceCents });
   const simSubtotal = lines.reduce((n, l) => n + l.unitCents * l.qty, 0);
 
   return (
@@ -207,16 +233,22 @@ export function PromotionsPanel({ catalog, outletId }: { catalog: Catalog; outle
           <label style={{ display: "block", marginBottom: 10 }}>Mechanism
             <select value={m.kind === "discount" ? `discount:${m.scope}` : m.kind} onChange={(e) => {
               const k = e.target.value;
-              set({ mechanic: k === "discount:item" ? { kind: "discount", scope: "item", percent: 10 } : k === "discount:bill" ? { kind: "discount", scope: "bill", percent: 10 } : k === "reprice" ? { kind: "reprice", priceCents: 0 } : k === "bxgy" ? { kind: "bxgy", buy: 2, get: 1, percentOff: 100, freeRule: "cheapest" } : k === "pool" ? { kind: "pool", qty: 3, priceCents: 1000 } : k === "pwp" ? { kind: "pwp", thresholdCents: 2500, priceCents: 990 } : k === "voucher" ? { kind: "voucher", thresholdCents: 5000, voucherCents: 500, validAfterDays: 1, validDays: 14, maxRedeem: 2 } : { kind: "spend", thresholdCents: 5000, amountCents: 500 } });
+              const next: PromoMechanic = k === "discount:item" ? { kind: "discount", scope: "item", percent: 10 } : k === "discount:bill" ? { kind: "discount", scope: "bill", percent: 10 } : k === "reprice" ? { kind: "reprice", priceCents: 0 } : k === "bxgy" ? { kind: "bxgy", buy: 2, get: 1, percentOff: 100, freeRule: "cheapest" } : k === "pool" ? { kind: "pool", qty: 3, priceCents: 1000 } : k === "pwp" ? { kind: "pwp", thresholdCents: 2500, priceCents: 990 } : k === "voucher" ? { kind: "voucher", thresholdCents: 5000, voucherCents: 500, validAfterDays: 1, validDays: 14, maxRedeem: 2 } : { kind: "spend", thresholdCents: 5000, amountCents: 500 };
+              // The whole bill has no chosen items of its own; the exclusion list stays.
+              set({ mechanic: next, ...(promotionLevel(next) === "bill" ? { target: { ...target, categories: undefined, productIds: undefined } } : {}) });
             }}>
-              <option value="discount:item">Percentage or amount off items</option>
-              <option value="discount:bill">Percentage or amount off the whole bill</option>
-              <option value="reprice">Set price (items ring at a price)</option>
-              <option value="bxgy">Buy X Get Y</option>
-              <option value="pool">Mix and match (any N for a price)</option>
-              <option value="spend">Spend threshold (spend $X, get a reward)</option>
-              <option value="voucher">Bounce-back voucher (spend $X, get a voucher for a later visit)</option>
-              <option value="pwp">Purchase with purchase (spend $X, buy chosen items at a special price)</option>
+              <optgroup label="Item level">
+                <option value="discount:item">Percentage or amount off items</option>
+                <option value="reprice">Set price (items ring at a price)</option>
+                <option value="bxgy">Buy X Get Y</option>
+                <option value="pool">Mix and match (any N for a price)</option>
+                <option value="pwp">Purchase with purchase (spend $X, buy chosen items at a special price)</option>
+              </optgroup>
+              <optgroup label="Bill level">
+                <option value="discount:bill">Percentage or amount off the whole bill</option>
+                <option value="spend">Spend threshold (spend $X, get a reward)</option>
+                <option value="voucher">Bounce-back voucher (spend $X, get a voucher for a later visit)</option>
+              </optgroup>
             </select>
           </label>
           {(m.kind === "discount" || m.kind === "spend") && (
@@ -246,9 +278,21 @@ export function PromotionsPanel({ catalog, outletId }: { catalog: Catalog; outle
         </div>
       )}
 
-      {step === 2 && (
+      {step === 2 && promotionLevel(m) === "bill" && (
         <div>
-          <p className="muted">{m.kind === "pwp" ? "The items sold at the special price once the spend is reached (required)." : m.kind === "bxgy" || m.kind === "pool" ? "The pool: the items that count towards the set." : m.kind === "spend" || (m.kind === "discount" && m.scope === "bill") ? "Leave everything unticked for the whole bill, or tick the categories or items the spend is counted on." : "The items it applies to."} Nothing ticked means every item.</p>
+          <p className="muted">This is a bill-level promotion: it covers the whole bill, take-away containers included, less anything on the exclusion list. To choose particular items instead, go back to step 1 and pick a promotion at item level.</p>
+          {[...(target.categories ?? []), ...(target.productIds ?? [])].length > 0 && (
+            <div role="alert">
+              <p>It was saved with chosen items, which a bill-level promotion no longer has.</p>
+              <button className="secondary" onClick={() => set({ target: { ...target, categories: undefined, productIds: undefined } })}>Clear the chosen items and use the whole bill</button>
+            </div>
+          )}
+          {exclusions}
+        </div>
+      )}
+      {step === 2 && promotionLevel(m) === "item" && (
+        <div>
+          <p className="muted">{m.kind === "pwp" ? "The items sold at the special price once the spend is reached (required)." : m.kind === "bxgy" || m.kind === "pool" ? "The pool: the items that count towards the set." : "The items it applies to."} Nothing ticked means every item.</p>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
             {categories.map((c) => <button key={c} className={(target.categories ?? []).includes(c) ? "primary sm" : "secondary sm"} onClick={() => toggle("categories", c)}>{c}</button>)}
           </div>
@@ -257,6 +301,7 @@ export function PromotionsPanel({ catalog, outletId }: { catalog: Catalog; outle
             {(target.productIds ?? []).map((id) => <button key={id} className="primary sm" onClick={() => toggle("productIds", id)}>{nameOf(id)} ×</button>)}
             {find.trim() && catalog.products.filter((p) => p.name.toLowerCase().includes(find.toLowerCase()) && !(target.productIds ?? []).includes(p.id)).slice(0, 12).map((p) => <button key={p.id} className="secondary sm" onClick={() => toggle("productIds", p.id)}>+ {p.name}</button>)}
           </div>
+          {exclusions}
         </div>
       )}
 
@@ -340,9 +385,10 @@ export function PromotionsPanel({ catalog, outletId }: { catalog: Catalog; outle
           <p><b>{draft.name || "(no name yet)"}</b>: {describe(draft)}. {draft.stackable ? "Stackable" : "Not stackable"}.</p>
           <h4>Try a test basket</h4>
           <p className="muted">Nothing here reaches a till. It shows what would fire, together with the promotions already running, on a day and hour this one runs.</p>
+          {takeaway && <label style={{ display: "block", marginBottom: 8 }}><input type="checkbox" style={{ width: "auto" }} checked={asTakeaway} onChange={(e) => setAsTakeaway(e.target.checked)} /> Take-away order (adds each item's container)</label>}
           <input type="text" value={find} onChange={(e) => setFind(e.target.value)} placeholder="Find an item to add to the test basket" />
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, margin: "8px 0" }}>
-            {find.trim() && menu.filter((p) => p.name.toLowerCase().includes(find.toLowerCase())).slice(0, 12).map((p) => <button key={p.id} className="secondary sm" onClick={() => setBasket((b) => ({ ...b, [p.id]: (b[p.id] ?? 0) + 1 }))}>+ {p.name} {formatMoney(p.priceCents)}</button>)}
+            {find.trim() && testMenu.filter((p) => p.name.toLowerCase().includes(find.toLowerCase())).slice(0, 12).map((p) => <button key={p.id} className="secondary sm" onClick={() => setBasket((b) => ({ ...b, [p.id]: (b[p.id] ?? 0) + 1 }))}>+ {p.name} {formatMoney(p.priceCents)}</button>)}
           </div>
           {lines.length > 0 && (
             <table className="pt-table" style={{ width: "100%", maxWidth: 560 }}>
@@ -350,7 +396,7 @@ export function PromotionsPanel({ catalog, outletId }: { catalog: Catalog; outle
                 {lines.map((l) => (
                   <tr key={l.key}>
                     <td>{nameOf(l.productId)}</td>
-                    <td><button className="secondary sm" onClick={() => setBasket((b) => ({ ...b, [l.key]: Math.max(0, (b[l.key] ?? 0) - 1) }))}>−</button> {l.qty} <button className="secondary sm" onClick={() => setBasket((b) => ({ ...b, [l.key]: (b[l.key] ?? 0) + 1 }))}>+</button></td>
+                    <td>{lineIdOfKey(l.key) !== l.key ? <>{l.qty} <small className="muted">added by the system</small></> : <><button className="secondary sm" onClick={() => setBasket((b) => ({ ...b, [l.key]: Math.max(0, (b[l.key] ?? 0) - 1) }))}>−</button> {l.qty} <button className="secondary sm" onClick={() => setBasket((b) => ({ ...b, [l.key]: (b[l.key] ?? 0) + 1 }))}>+</button></>}</td>
                     <td style={{ textAlign: "right" }}>{formatMoney(l.unitCents * l.qty)}{sim.lines[l.key]?.savingCents ? <small className="muted" style={{ display: "block" }}>−{formatMoney(sim.lines[l.key]!.savingCents)}</small> : null}</td>
                   </tr>
                 ))}

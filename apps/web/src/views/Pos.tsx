@@ -5,7 +5,7 @@ import { askConfirm, askText } from "../proto/confirm";
 import { ProtoDialog, ProtoModal } from "../proto/ProtoDialog";
 import { lookOf } from "../looks";
 import QRCode from "qrcode";
-import { promotionsForBasket, toOrderPromos, weighedPrice, confirmedPaid, formatMoney, formatQueueNumber, newId, nextQueueCounter, orderTotals, splitEqual, priceOrder, fulfilmentOf, checkStanding, paymentKey, paymentLabel, nextCourse, reduceOrder, COURSE_NAMES, menuFor, optionLines, findByBarcode, roundTotal, findOrderByCode, totalsLines, basePriceFor, RECORDED_TENDERS, recordedTender, comboSaving, isCombo, priceRange, resolveOptions, staffDiscountCents, feeCentsOf, type StaffDiscount, type BusinessConfig, type ChosenOption, type ChosenOptionInput, type Catalog, type MenuEntry, type PaymentMethod, type OrderState, type OrderEventBody, VOUCHER_MESSAGES } from "@pos/core";
+import { lineIdOfKey, nameOfKey, packCents, promoShares, qualifies, rekeyLine, rekeyPromos, ownPartsOf, ownUnits, promotionsForBasket, toOrderPromos, weighedPrice, confirmedPaid, formatMoney, formatQueueNumber, newId, nextQueueCounter, orderTotals, splitEqual, priceOrder, fulfilmentOf, checkStanding, paymentKey, paymentLabel, nextCourse, reduceOrder, COURSE_NAMES, menuFor, optionLines, findByBarcode, roundTotal, findOrderByCode, totalsLines, basePriceFor, RECORDED_TENDERS, recordedTender, comboSaving, isCombo, priceRange, resolveOptions, staffDiscountCents, feeCentsOf, type StaffDiscount, type BusinessConfig, type ChosenOption, type ChosenOptionInput, type Catalog, type MenuEntry, type PaymentMethod, type OrderState, type OrderEventBody, VOUCHER_MESSAGES } from "@pos/core";
 import { hasPerm, staffFetch, useStaff } from "../auth";
 import { allEvents, deviceId, getDeviceCode, record } from "../db";
 import { useOrders } from "../hooks";
@@ -17,7 +17,7 @@ import { DrawerDialog } from "../till/DrawerDialog";
 import { DiscountSheet, type DiscountChoice } from "./DiscountSheet";
 import { NoteSheet } from "./NoteSheet";
 import "../till/till.css";
-import { effUnit, packOf, type BagLine, type BillDiscount, type HeldOrder, type TaxOff, type TillFee } from "../till/types";
+import { effUnit, optionsOf, packOf, packsOf, type BagLine, type BillDiscount, type HeldOrder, type TaxOff, type TillFee } from "../till/types";
 import { askManager } from "../managerOk";
 import { WeighDialog } from "../till/WeighDialog";
 import { TicketPanel } from "../till/TicketPanel";
@@ -220,7 +220,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
         return e && r?.ok ? [{ ...l, item: e, options: r.options, unitCents: e.priceCents + r.extraCents }] : [];
       });
       if (next.length < cur.length) notify(`${cur.length - next.length} item(s) removed: not sold in ${channel.name}.`);
-      return next.length === cur.length && next.every((l, i) => l.unitCents === cur[i]!.unitCents && l.item.pricebookId === cur[i]!.item.pricebookId && l.item.taxGroup === cur[i]!.item.taxGroup && JSON.stringify(l.item.pack ?? null) === JSON.stringify(cur[i]!.item.pack ?? null)) ? cur : next;
+      return next.length === cur.length && next.every((l, i) => l.unitCents === cur[i]!.unitCents && l.item.pricebookId === cur[i]!.item.pricebookId && l.item.taxGroup === cur[i]!.item.taxGroup && JSON.stringify(l.item.pack ?? null) === JSON.stringify(cur[i]!.item.pack ?? null) && JSON.stringify(l.options.map((o) => o.pack ?? null)) === JSON.stringify(cur[i]!.options.map((o) => o.pack ?? null))) ? cur : next;
     });
   }, [menu]);
 
@@ -240,9 +240,9 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   /** Lines not yet sent whose item has since been marked sold out. */
   const soldOutNow = bag.filter((l) => !l.sent && !l.extra && menu.find((m) => m.id === l.item.id)?.soldOut);
   // Promotions on the bag as it stands, worked out on the device (so they apply with no network). A free product a promotion already added is left out.
-  const pickedKeys = Object.fromEntries(Object.entries(promoPicks).flatMap(([id, pk]) => { const b = bag.find((x) => (pk.key !== undefined && x.key === pk.key) || (pk.lineId !== undefined && x.sent?.lineId === pk.lineId)); return b ? [[id, b.key] as const] : []; }));
+  const pickedKeys = Object.fromEntries(Object.entries(promoPicks).flatMap(([id, pk]) => { const b = bag.find((x) => (pk.key !== undefined && x.key === lineIdOfKey(pk.key)) || (pk.lineId !== undefined && x.sent?.lineId === lineIdOfKey(pk.lineId))); return b ? [[id, rekeyLine(pk.key ?? pk.lineId!, () => b.key)] as const] : []; }));
   const promo = promotionsForBasket(
-    bag.map((b) => ({ lineId: b.key, productId: b.item.id, unitCents: effUnit(b), qty: b.qty, ...(b.promoGift ? { promoGift: b.promoGift } : {}) })),
+    bag.map((b) => ({ lineId: b.key, productId: b.item.id, unitCents: effUnit(b), qty: b.qty, pack: packOf(b), options: optionsOf(b), ...(b.promoGift ? { promoGift: b.promoGift } : {}) })),
     catalog.promotions,
     (id) => catalog.products.find((x) => x.id === id)?.category,
     { at: Date.now(), picks: pickedKeys, member: !!memberInfo && customerId === memberInfo.member.id, ...(memberInfo && customerId === memberInfo.member.id && memberInfo.promoExhausted?.length ? { exhausted: new Set(memberInfo.promoExhausted) } : {}), priceOf: (id) => { const m = menu.find((x) => x.id === id); return m && !m.soldOut && !m.byWeight ? m.priceCents : undefined; } },
@@ -255,7 +255,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     pwpWas.current = pwpOn;
     for (const id of gone) {
       const p = (catalog.promotions ?? []).find((x) => x.id === id);
-      const still = p && bag.some((b) => (p.target?.productIds ?? []).includes(b.item.id) || (p.target?.categories ?? []).includes(b.item.category));
+      const still = p && bag.some((b) => qualifies(p.target, { productId: b.item.id, category: b.item.category }));
       if (p && still && p.mechanic.kind === "pwp") notify(`${p.name}: the special price was withdrawn because the order is now below ${formatMoney(p.mechanic.thresholdCents)}. The items are back at their normal price.`);
     }
   }, [pwpOn]);
@@ -264,19 +264,20 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   const giftsToAdd = promo.gifts.map((g) => ({ ...g, qty: g.qty - giftsOnOrder(g.promotionId, g.productId) })).filter((g) => g.qty > 0);
   // For a split bill: each line's promotion share, and the sets that stay on one check when sharing is off (Ruling 4). By order line id.
   const orderLineId = (key: string) => bag.find((b) => b.key === key)?.sent?.lineId ?? key;
-  const promoByLine = new Map(Object.entries(promo.lines).map(([key, v]) => [orderLineId(key), v.savingCents]));
-  const promoSets = promo.applied.filter((a) => a.set && a.set.length > 0).map((a) => ({ name: a.name, lineIds: [...a.set!.map(orderLineId), ...bag.filter((b) => b.promoGift === a.promotionId).map((b) => b.sent?.lineId ?? b.key)] })).filter((k) => k.lineIds.length > 1);
+  const promoByLine = new Map<string, number>();
+  for (const [key, v] of Object.entries(promo.lines)) { const id = orderLineId(lineIdOfKey(key)); promoByLine.set(id, (promoByLine.get(id) ?? 0) + v.savingCents); }
+  const promoSets = promo.applied.filter((a) => a.set && a.set.length > 0).map((a) => ({ name: a.name, lineIds: [...new Set([...a.set!.map((k) => orderLineId(lineIdOfKey(k))), ...bag.filter((b) => b.promoGift === a.promotionId).map((b) => b.sent?.lineId ?? b.key)])] })).filter((k) => k.lineIds.length > 1);
   const priceInput = {
-    lines: bag.map((b) => ({ name: b.item.name, unitCents: effUnit(b), qty: b.qty, promoCents: promo.lines[b.key]?.savingCents, pointsExempt: b.item.pointsExempt, bcrs: !!b.item.bcrs, bcrsUnits: b.item.bcrsUnits, taxInclusive: b.item.taxInclusive, taxGroup: b.item.taxGroup, options: b.options, pack: packOf(b), ...lineService(b) })),
+    lines: bag.map((b) => ({ name: b.item.name, unitCents: effUnit(b), qty: b.qty, ...promoShares((k) => promo.lines[k]?.savingCents, b.key, { qty: b.qty, pack: packOf(b), options: optionsOf(b) }), pointsExempt: b.item.pointsExempt, bcrs: !!b.item.bcrs, bcrsUnits: b.item.bcrsUnits, taxInclusive: b.item.taxInclusive, taxGroup: b.item.taxGroup, options: optionsOf(b), pack: packOf(b), ...lineService(b) })),
     fulfilment,
     serviceCharge: channel.serviceCharge,
     promoCents: promo.savingCents,
     voucherCents: (openedOrder?.vouchersRedeemed ?? []).reduce((n, v) => n + v.amountCents, 0) + vouchers.reduce((n, v) => n + v.amountCents, 0),
-    discountCents: staffDiscountCents(bag.map((b) => ({ lineId: b.key, unitCents: effUnit(b), qty: b.qty })), staffDiscounts).totalCents,
+    discountCents: staffDiscountCents(bag.map((b) => ({ lineId: b.key, unitCents: effUnit(b), qty: b.qty, pack: packOf(b), options: optionsOf(b) })), staffDiscounts).totalCents,
     ...(taxOff ? { taxRemoved: true } : {}),
     points: pointsIn,
     // A coupon already on the order stays as it was applied; one just scanned is worked out on the items as they stand.
-    coupon: openedOrder?.coupon ? { amountCents: openedOrder.coupon.amountCents, minSpendCents: openedOrder.coupon.minSpendCents } : coupon ? { amountCents: couponCents(coupon, Math.max(0, bag.reduce((n, b) => n + effUnit(b) * b.qty, 0) - promo.savingCents)), minSpendCents: coupon.minSpendCents } : null,
+    coupon: openedOrder?.coupon ? { amountCents: openedOrder.coupon.amountCents, minSpendCents: openedOrder.coupon.minSpendCents } : coupon ? { amountCents: couponCents(coupon, Math.max(0, bag.reduce((n, b) => n + effUnit(b) * b.qty + packCents({ qty: b.qty, pack: packOf(b), options: optionsOf(b) }), 0) - promo.savingCents)), minSpendCents: coupon.minSpendCents } : null,
     // An order already opened keeps the tax answer it was opened with, even if the outlet's setting has changed since.
     config: (openedTax === undefined || openedTax === config.pricing.gstOn) && (openedOrder?.serviceRate === undefined || openedOrder.serviceRate === config.pricing.serviceRate) ? config.pricing : { ...config.pricing, ...(openedTax !== undefined ? { gstOn: openedTax } : {}), ...(openedOrder?.serviceRate !== undefined ? { serviceRate: openedOrder.serviceRate } : {}) },
   };
@@ -639,7 +640,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
         ...(l.weight ? { weight: { grams: l.weight.grams, perKgCents: l.memberPriced && l.item.memberPriceCents !== undefined ? l.item.memberPriceCents : l.item.priceCents, ...(l.weight.manual ? { manual: true } : {}) } } : {}),
         // A built item records its build (as the kiosk's orders do); the ticket's own lines for it are not written a second time.
         ...(l.stored ? { build: l.stored } : {}),
-        options: (l.stored ? false : l.options.length) || l.note ? [...(l.stored ? [] : l.options), ...(l.note ? [{ group: "Special request", name: `Note: ${l.note}`, qty: 1, priceCents: 0 }] : [])] : undefined,
+        options: (l.stored ? false : l.options.length) || l.note ? [...(l.stored ? [] : optionsOf(l)), ...(l.note ? [{ group: "Special request", name: `Note: ${l.note}`, qty: 1, priceCents: 0 }] : [])] : undefined,
       });
     }
     // Promotions: a named free product is added at 0; one no longer earned comes off; and what the promotions come to is frozen on the order.
@@ -653,9 +654,9 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       const keep = Math.max(0, Math.min(b.qty, earned - before));
       if (keep !== b.qty) await record(id, { type: "ItemQtySet", lineId: b.sent!.lineId, qty: keep });
     }
-    const promosNow = toOrderPromos(promo, catalog.promotions ?? []).map((p) => ({ ...p, lines: p.lines.map((s) => ({ lineId: lineIds.get(s.lineId) ?? s.lineId, cents: s.cents })), ...(p.setLineIds ? { setLineIds: p.setLineIds.map((k) => lineIds.get(k) ?? k) } : {}), ...(p.pickedLineId ? { pickedLineId: lineIds.get(p.pickedLineId) ?? p.pickedLineId, pickedByName: promoPicks[p.promotionId]?.byName ?? staff?.name ?? "" } : {}) }));
+    const promosNow = rekeyPromos(toOrderPromos(promo, catalog.promotions ?? []), (k) => lineIds.get(k)).map((p) => ({ ...p, ...(p.pickedLineId ? { pickedByName: promoPicks[p.promotionId]?.byName ?? staff?.name ?? "" } : {}) }));
     // The lines now have their order ids: the cashier's choices follow them.
-    if (Object.keys(promoPicks).length) setPromoPicks((cur) => Object.fromEntries(Object.entries(cur).map(([pid, pk]) => [pid, { ...pk, ...(pk.key !== undefined && lineIds.get(pk.key) ? { lineId: lineIds.get(pk.key)! } : {}) }])));
+    if (Object.keys(promoPicks).length) setPromoPicks((cur) => Object.fromEntries(Object.entries(cur).map(([pid, pk]) => [pid, { ...pk, ...(pk.key !== undefined && lineIds.get(lineIdOfKey(pk.key)) ? { lineId: rekeyLine(pk.key, (k) => lineIds.get(k)) } : {}) }])));
     if (JSON.stringify(promosNow) !== JSON.stringify(linked?.promos ?? [])) await record(id, { type: "PromotionsApplied", applied: promosNow, ...(staff ? { byName: staff.name } : {}) });
     const note = orderNote.trim();
     if (note !== (linked?.note ?? "")) await record(id, { type: "OrderNoted", note, ...(staff ? { byName: staff.name } : {}) });
@@ -833,7 +834,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     setHeld((cur) => [...cur.filter((x) => x.id !== id), ...mine]);
     setBag(h.bag); setBillDiscounts(h.billDiscounts); setOrderNote(h.orderNote); setChosenChannel(h.channelId); setSpot(h.spot); setPax(h.pax); setCustomerId(h.customerId); setOrderId(h.orderId ?? null); setFees(h.fees ?? []); setTaxOff(h.taxOff ?? null); setPayView(false); setFlash(null); setView("order");
   };
-  const heldTotal = (h: HeldOrder) => priceOrder({ lines: h.bag.map((b) => ({ name: b.item.name, unitCents: effUnit(b), qty: b.qty, pointsExempt: b.item.pointsExempt, bcrs: !!b.item.bcrs, bcrsUnits: b.item.bcrsUnits, taxInclusive: b.item.taxInclusive, taxGroup: b.item.taxGroup, options: b.options, pack: packOf(b) })), fulfilment: fulfilmentOf((channels.find((c) => c.id === h.channelId) ?? channel).kind), serviceCharge: (channels.find((c) => c.id === h.channelId) ?? channel).serviceCharge, config: config.pricing }).total;
+  const heldTotal = (h: HeldOrder) => priceOrder({ lines: h.bag.map((b) => ({ name: b.item.name, unitCents: effUnit(b), qty: b.qty, pointsExempt: b.item.pointsExempt, bcrs: !!b.item.bcrs, bcrsUnits: b.item.bcrsUnits, taxInclusive: b.item.taxInclusive, taxGroup: b.item.taxGroup, options: optionsOf(b), pack: packOf(b) })), fulfilment: fulfilmentOf((channels.find((c) => c.id === h.channelId) ?? channel).kind), serviceCharge: (channels.find((c) => c.id === h.channelId) ?? channel).serviceCharge, config: config.pricing }).total;
   const cancelOrder = () => {
     if (splitLocked()) return notify("This bill is split into checks. Refund any payments and clear the split before cancelling.");
     if (orderId) {
@@ -854,7 +855,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       const m = menu.find((x) => x.id === l.productId);
       const item = { ...(m ?? ({ id: l.productId, name: l.name, priceCents: l.unitCents, pricebookId: "" } as unknown as MenuEntry)), name: l.name, bcrs: l.bcrs, bcrsUnits: l.bcrsUnits, pointsExempt: l.pointsExempt, taxInclusive: l.taxInclusive, taxGroup: l.taxGroup, pack: l.pack } as MenuEntry; // the container is the one the line was sold with, not today's
       return {
-        key: `sent:${l.lineId}`, item, qty: l.qty, ...(l.promoGift ? { promoGift: l.promoGift } : {}), selection: [], options: l.build ? [...builtLines(l.build), ...(l.options ?? [])] : l.options ?? [], unitCents: l.unitCents, sent: { lineId: l.lineId }, ...(l.pack?.own ? { own: l.pack.own } : {}),
+        key: `sent:${l.lineId}`, item, qty: l.qty, ...(l.promoGift ? { promoGift: l.promoGift } : {}), selection: [], options: l.build ? [...builtLines(l.build), ...(l.options ?? [])] : l.options ?? [], unitCents: l.unitCents, sent: { lineId: l.lineId }, ...(l.pack?.own ? { own: l.pack.own } : {}), ...(ownPartsOf(l.options) ? { ownParts: ownPartsOf(l.options)! } : {}),
         ...(l.course ? { course: l.course } : {}), ...(l.seat ? { seat: l.seat } : {}), ...(l.channelId ? { channelId: l.channelId, ...(l.channelName ? { channelName: l.channelName } : {}) } : {}), ...(l.held ? { hold: true } : {}),
         discounts: (o.discounts ?? []).filter((d) => d.scope === "line" && d.lineId === l.lineId).map((d) => ({ id: d.id, kind: d.kind, value: d.value, reason: d.reason, existing: true })),
       };
@@ -1187,7 +1188,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
         {promo.applied.filter((a) => a.savingCents > 0 && a.choice && a.choice.keys.length > 1).map((a) => (
           <div className="row promo-pick" key={`pick:${a.promotionId}`} role="group" aria-label={`${a.name}: which item carries the discount`} style={{ flexWrap: "wrap", gap: 6, justifyContent: "flex-start" }}>
             <small className="muted">Discount on{a.choice!.picked ? "" : " (tap to choose)"}:</small>
-            {a.choice!.keys.map((k) => { const b = bag.find((x) => x.key === k); const on = a.lines.some((l) => l.key === k); return b ? <button key={k} className={on ? "primary sm" : "secondary sm"} style={{ padding: "3px 10px", fontSize: 12, minHeight: 0, height: "auto", lineHeight: 1.4, boxShadow: "none" }} aria-pressed={on} disabled={!staff} onClick={() => setPromoPicks((cur) => ({ ...cur, [a.promotionId]: { key: k, ...(b.sent ? { lineId: b.sent.lineId } : {}), byName: staff?.name ?? "" } }))}>{b.item.name}</button> : null; })}
+            {a.choice!.keys.map((k) => { const b = bag.find((x) => x.key === lineIdOfKey(k)); const label = b && nameOfKey([{ lineId: b.key, name: b.item.name, qty: b.qty, pack: packOf(b), options: optionsOf(b) }], k); const on = a.lines.some((l) => l.key === k); return b ? <button key={k} className={on ? "primary sm" : "secondary sm"} style={{ padding: "3px 10px", fontSize: 12, minHeight: 0, height: "auto", lineHeight: 1.4, boxShadow: "none" }} aria-pressed={on} disabled={!staff} onClick={() => setPromoPicks((cur) => ({ ...cur, [a.promotionId]: { key: k, ...(b.sent ? { lineId: rekeyLine(k, () => b.sent!.lineId) } : {}), byName: staff?.name ?? "" } }))}>{label}</button> : null; })}
           </div>
         ))}
         {promo.offers.map((o) => <div className="row" key={`offer:${o.promotionId}`}><span>Unlocked: {o.name} · {formatMoney(o.priceCents)} each{o.left !== null ? ` (${o.left} more)` : ""}</span></div>)}
@@ -1372,18 +1373,24 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
           )}
           {(() => {
             // Take-away: the customer brings their own container for some or all units. An instruction only: no price, no stock. Never on delivery.
-            const pack = packOf(line);
-            if (!pack || pack.fixed) return null;
-            const own = pack.own ?? 0;
+            // A set whose parts have containers gets one row for each, so the count is kept under the item it belongs to.
+            const slots = packsOf(line).filter((s) => !s.pack.fixed);
+            if (!slots.length) return null;
             const paid = !!linked && linked.payments.length > 0;
-            const set = (n: number) => {
-              const units = Math.max(0, Math.min(line.qty, n));
-              if (line.sent) { if (!linked || paid) return; void record(linked.orderId, { type: "OwnContainersSet", lineId: line.sent.lineId, units, ...(staff ? { byName: staff.name } : {}) }).then(() => patch((x) => ({ ...x, own: units || undefined }))); }
-              else patch((x) => ({ ...x, own: units || undefined }));
+            const set = (part: string | undefined, max: number, n: number) => {
+              const units = Math.max(0, Math.min(max, n));
+              const put = (x: BagLine): BagLine => (part ? { ...x, ownParts: { ...x.ownParts, [part]: units } } : { ...x, own: units || undefined });
+              if (line.sent) { if (!linked || paid) return; void record(linked.orderId, { type: "OwnContainersSet", lineId: line.sent.lineId, units, ...(part ? { part } : {}), ...(staff ? { byName: staff.name } : {}) }).then(() => patch(put)); }
+              else patch(put);
             };
             return (
               <>
-                <div className="row"><span>Bring your own container<br /><small className="muted">{pack.name}{pack.unitCents > 0 ? ` · ${formatMoney(pack.unitCents * pack.per)} each` : ""}{line.qty - own > 0 ? ` · shop packs ${line.qty - own}` : " · no container charged"}</small></span><div className="stepper"><button aria-label="Fewer own containers" disabled={own <= 0 || (!!line.sent && paid)} onClick={() => set(own - 1)}>−</button><strong>{own}</strong><button aria-label="More own containers" disabled={own >= line.qty || (!!line.sent && paid)} onClick={() => set(own + 1)}>+</button></div></div>
+                {slots.map(({ item, qty, pack }) => {
+                  const own = ownUnits({ qty, pack }), of = item ? ` for ${item}` : "";
+                  return (
+                    <div className="row" key={pack.part ?? ""}><span>Bring your own container{item ? ` · ${item}` : ""}<br /><small className="muted">{pack.name}{pack.unitCents > 0 ? ` · ${formatMoney(pack.unitCents * pack.per)} each` : ""}{qty - own > 0 ? ` · shop packs ${qty - own}` : " · no container charged"}</small></span><div className="stepper"><button aria-label={`Fewer own containers${of}`} disabled={own <= 0 || (!!line.sent && paid)} onClick={() => set(pack.part, qty, own - 1)}>−</button><strong>{own}</strong><button aria-label={`More own containers${of}`} disabled={own >= qty || (!!line.sent && paid)} onClick={() => set(pack.part, qty, own + 1)}>+</button></div></div>
+                  );
+                })}
                 {line.sent && paid && <p className="muted">Paid already: to change the containers, refund and ring the order again.</p>}
               </>
             );
@@ -1508,7 +1515,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       {splitOpen && (
         <SplitDialog
           totalCents={linked ? orderTotals(linked, config).total : priced.total}
-          lines={(linked && !bag.some((l) => !l.sent) ? linked.lines.filter((l) => l.qty > 0).map((l) => ({ lineId: l.lineId, name: l.name, qty: l.qty, unitCents: l.unitCents, seat: l.seat })) : bag.map((l) => ({ lineId: l.sent?.lineId ?? l.key, name: l.item.name, qty: l.qty, unitCents: effUnit(l), seat: l.seat }))).map((l) => ({ ...l, netCents: l.qty * l.unitCents - (promoByLine.get(l.lineId) ?? 0) }))}
+          lines={(linked && !bag.some((l) => !l.sent) ? linked.lines.filter((l) => l.qty > 0).map((l) => ({ lineId: l.lineId, name: l.name, qty: l.qty, unitCents: l.unitCents, seat: l.seat, packs: packCents(l) })) : bag.map((l) => ({ lineId: l.sent?.lineId ?? l.key, name: l.item.name, qty: l.qty, unitCents: effUnit(l), seat: l.seat, packs: packCents({ qty: l.qty, pack: packOf(l), options: optionsOf(l) }) }))).map(({ packs, ...l }) => ({ ...l, netCents: l.qty * l.unitCents + packs - (promoByLine.get(l.lineId) ?? 0) }))}
           keep={config.pricing.splitSharePromo ? [] : promoSets}
           guests={pax}
           onCreate={(m, plan) => void createSplit(m, plan)} onClose={() => setSplitOpen(false)}

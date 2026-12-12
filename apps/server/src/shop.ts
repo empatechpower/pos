@@ -1,6 +1,6 @@
 import { savedTables } from "./floor.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { packNotes, packCents, placeQuote, stampCardByItem, type ChosenOptionInput, applyOutletMenu, applyStockToMenu, orderConsumption, shortfalls, availabilityOf, menuFor, priceBuild, hasBuilder, type BuildInput, type StoredBuild, isValidSlot, pickupSlots, localParts, lastBoundaryAt, menuState, cleanNote, collectionNumber, confirmedPaid, newId, optionLines, orderTotals, totalsLines, queueView, quoteOrder, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type OrderEvent, type OrderState } from "@pos/core";
+import { couponLines, hasPack, withoutPacks, packNotes, packCents, placeQuote, stampCardByItem, type ChosenOptionInput, applyOutletMenu, applyStockToMenu, orderConsumption, shortfalls, availabilityOf, menuFor, priceBuild, hasBuilder, type BuildInput, type StoredBuild, isValidSlot, pickupSlots, localParts, lastBoundaryAt, menuState, cleanNote, collectionNumber, confirmedPaid, newId, optionLines, orderTotals, totalsLines, queueView, quoteOrder, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type OrderEvent, type OrderState } from "@pos/core";
 import { audit, type Permission } from "./auth.js";
 import type { BrandStore } from "./brand.js";
 import type { CatalogStore, PgCatalogStore } from "./catalog.js";
@@ -68,6 +68,12 @@ interface ShopDeps {
 }
 
 /** One option pick as a client sent it: ids, a count, and (split modifiers) the parts it is on. Whether those are allowed is decided when the order is priced. */
+/** A set's own-container counts by part, from a client: whole numbers only. The quote keeps each within its part's units and ignores any part that is not there. */
+const cleanOwnParts = (v: unknown): Record<string, number> | undefined => {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
+  const out = Object.entries(v as Record<string, unknown>).slice(0, 40).filter((e): e is [string, number] => Number.isInteger(e[1]) && (e[1] as number) > 0);
+  return out.length ? Object.fromEntries(out) : undefined;
+};
 const cleanPick = (o: { groupId?: unknown; choiceId?: unknown; qty?: unknown; parts?: unknown } | null | undefined): ChosenOptionInput => ({
   groupId: String(o?.groupId ?? ""), choiceId: String(o?.choiceId ?? ""),
   ...(o?.qty === undefined ? {} : { qty: Number(o.qty) }),
@@ -644,7 +650,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
 
   interface OrderBody {
     channelId?: string;
-    items?: Array<{ productId?: string; qty?: number; note?: string; build?: BuildInput; ownContainers?: number; options?: Array<{ groupId?: string; choiceId?: string; qty?: number; parts?: number[] }> }>;
+    items?: Array<{ productId?: string; qty?: number; note?: string; build?: BuildInput; ownContainers?: number; ownContainerParts?: Record<string, number>; options?: Array<{ groupId?: string; choiceId?: string; qty?: number; parts?: number[] }> }>;
     customerName?: string;
     customerPhone?: string;
     spot?: string;
@@ -683,6 +689,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       options: (Array.isArray(i?.options) ? i.options.slice(0, 40) : []).map(cleanPick),
       // Take-away: how many units of this line the customer brings their own container for. Clamped to the line; ignored where no container applies.
       ...(Number.isInteger(i?.ownContainers) && (i!.ownContainers as number) > 0 ? { ownContainers: i!.ownContainers as number } : {}),
+      ...(cleanOwnParts(i?.ownContainerParts) ? { ownContainerParts: cleanOwnParts(i?.ownContainerParts)! } : {}),
     }));
 
     // Quick service takes no table. Table service takes dine-in only, at one of the shop's own tables (any table name when it has no list).
@@ -794,7 +801,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     if (coupon && (coupon.productIds.length || coupon.categories.length)) {
       const base = quoteOrder(cat, cfgOf(outlet.id), { outletId: outlet.id, channelId: b.channelId, member: !!member }, items, null, null);
       if (!base.ok) return reply.code(400).send({ error: base.error, productId: base.productId, ...(base.validation ? { validation: base.validation } : {}) });
-      couponCents = couponWorth(coupon, base.lines.map((l) => ({ productId: l.productId, category: cat.products.find((p) => p.id === l.productId)?.category, cents: l.unitCents * l.qty }))).amountCents;
+      couponCents = couponWorth(coupon, couponLines(base.lines, cat)).amountCents;
       if (couponCents <= 0) return reply.code(400).send({ error: "coupon_not_for_these_items", message: "This voucher is for particular items, and none of them is in this order." });
     }
     const discountIn = coupon || promo ? { amountCents: couponCents + (promo?.discountCents ?? 0), minSpendCents: coupon?.minSpendCents ?? 0 } : null;
@@ -809,7 +816,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     if (!quote.ok) return reply.code(400).send({ error: quote.error, productId: quote.productId, ...(quote.validation ? { validation: quote.validation } : {}) });
     // Stock: the whole order is covered or none of it is taken (never a partial deduction). The stock of each ingredient and linked part is counted once.
     // A take-away container that has run out never blocks the food: its stock is still taken down, and the count shows the shortage.
-    const short = shortfalls(orderConsumption(cat, quote.lines.map(({ pack: _pack, ...l }) => l)), stockNow);
+    const short = shortfalls(orderConsumption(cat, quote.lines.map(withoutPacks)), stockNow);
     if (short.length) {
       const names = await itemNames(d.db, merchantId);
       return reply.code(409).send({ error: "out_of_stock", items: short.map((x) => ({ itemId: x.itemId, name: names.get(x.itemId) ?? x.itemId, needed: x.needed, onHand: Math.max(0, x.onHand) })) });
@@ -1184,13 +1191,13 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
   });
 
   /** Check a typed code against a cart before ordering: accepted with what it takes off, or rejected with the reason. Never a silent failure. */
-  app.post<{ Body: { outletId?: string; channelId?: string; items?: Array<{ productId?: string; qty?: number; note?: string; build?: BuildInput; options?: Array<{ groupId?: string; choiceId?: string; qty?: number; parts?: number[] }> }>; code?: string } }>("/api/shop/promo/validate", async (req, reply) => {
+  app.post<{ Body: { outletId?: string; channelId?: string; items?: Array<{ productId?: string; qty?: number; note?: string; build?: BuildInput; ownContainers?: number; ownContainerParts?: Record<string, number>; options?: Array<{ groupId?: string; choiceId?: string; qty?: number; parts?: number[] }> }>; code?: string } }>("/api/shop/promo/validate", async (req, reply) => {
     if (limited(readLimit, req, reply)) return;
     const b = req.body ?? {};
     if (!Array.isArray(b.items)) return reply.code(400).send({ error: "items are required" });
     const v = await outletView(b.outletId);
     const member = members ? await members.fromToken(bearer(req)) : null;
-    const items = b.items.map((i) => ({ productId: String(i?.productId ?? ""), qty: Number(i?.qty), note: cleanNote(i?.note), build: cleanBuild(i?.build), options: (Array.isArray(i?.options) ? i.options.slice(0, 40) : []).map(cleanPick) }));
+    const items = b.items.map((i) => ({ productId: String(i?.productId ?? ""), qty: Number(i?.qty), note: cleanNote(i?.note), build: cleanBuild(i?.build), options: (Array.isArray(i?.options) ? i.options.slice(0, 40) : []).map(cleanPick), ...(Number.isInteger(i?.ownContainers) && (i!.ownContainers as number) > 0 ? { ownContainers: i!.ownContainers as number } : {}), ...(cleanOwnParts(i?.ownContainerParts) ? { ownContainerParts: cleanOwnParts(i?.ownContainerParts)! } : {}) }));
     const base = quoteOrder(v.cat, cfgOf(v.outlet.id), { outletId: v.outlet.id, channelId: defaultChannel(v.cat, b.channelId), member: !!member }, items, null, null);
     if (!base.ok) return reply.code(400).send({ error: base.error, productId: base.productId });
     // A bounce-back voucher from a receipt goes in the same box.
@@ -1256,7 +1263,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       spot: order.spot,
       tables: await tablesAt(await outletFor(await outletOfOrder(order.orderId))),
       canChangeTable: !!order.spot && !order.onTab && order.stage !== "completed" && order.stage !== "cancelled",
-      items: order.lines.filter((l) => l.qty > 0).map((l) => ({ name: l.name, qty: l.qty, unitCents: l.unitCents, options: optionLines(l.options), ...(l.pack ? { packaging: packNotes(l), packagingCents: packCents(l) } : {}) })),
+      items: order.lines.filter((l) => l.qty > 0).map((l) => ({ name: l.name, qty: l.qty, unitCents: l.unitCents, options: optionLines(l.options), ...(hasPack(l) ? { packaging: packNotes(l), packagingCents: packCents(l) } : {}) })),
       totalCents: total,
       // The bill line by line, with the tax basis said plainly (tax inside the prices is shown, never added) and the deposit as its own line.
       totals: totalsLines(priced),

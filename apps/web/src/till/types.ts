@@ -1,4 +1,4 @@
-import type { BuildInput, ChosenOption, ChosenOptionInput, LinePack, MenuEntry, StoredBuild } from "@pos/core";
+import { linePacks, withOwn, withOwnParts, type BuildInput, type ChosenOption, type ChosenOptionInput, type LinePack, type MenuEntry, type PackSlot, type StoredBuild } from "@pos/core";
 
 export interface BagLine {
   /** The item and its chosen options: the same item with different options is a different line. */
@@ -26,6 +26,8 @@ export interface BagLine {
   discounts?: Array<{ id: string; kind: "percent" | "amount"; value: number; reason: string; approver?: { id: string; name: string }; existing?: boolean }>;
   /** Take-away: units of this line the customer brings their own container for (no container is charged or used for them). */
   own?: number;
+  /** The same for a set's parts that carry containers of their own, by part. */
+  ownParts?: Record<string, number>;
   /** A note for the kitchen on this item ("no ice"). */
   note?: string;
   /** Table service: 1 Starter, 2 Main, 3 Dessert; and the seat it is for (split by seat). */
@@ -48,10 +50,12 @@ export const effUnit = (b: BagLine) => b.override?.unitCents ?? b.unitCents;
 /** The take-away container the system puts on a line (nobody keys it): the item's own, on its channel, less the units the customer brings a container for. */
 export const packOf = (b: BagLine): LinePack | undefined => {
   if (b.extra || !b.item.pack) return undefined;
-  const { own: _own, ...p } = b.item.pack;
-  const own = p.fixed ? 0 : Math.max(0, Math.min(b.own ?? 0, b.qty));
-  return own > 0 ? { ...p, own } : p;
+  return withOwn(b.item.pack, Math.min(b.own ?? 0, b.qty));
 };
+/** The line's choices, a set's parts with the customer's own containers counted on them. */
+export const optionsOf = (b: BagLine): ChosenOption[] => (b.options.some((o) => o.pack) ? withOwnParts(b.options, b.qty, b.ownParts) : b.options);
+/** Every container on a line with the item it belongs to: the item's (or set's) own, then its parts'. */
+export const packsOf = (b: BagLine): PackSlot[] => linePacks({ qty: b.qty, pack: packOf(b), options: optionsOf(b) });
 
 /** An order put aside ("held") so another can be taken; it comes back exactly as it was. */
 /** The tax taken off an order at the till (Add/Remove Tax), with why. `existing` = already written to the order. */

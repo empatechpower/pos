@@ -1,7 +1,7 @@
 import { LANGS } from "../shopI18n";
 import { askConfirm, askText } from "../proto/confirm";
 import { useEffect, useState } from "react";
-import { subcategoryKey, brandColoursFromPixels, formatMoney, isCombo, sellDatesAt, type Catalog, type Product, type ChannelKind, type OptionGroup } from "@pos/core";
+import { type SetPackaging, subcategoryKey, brandColoursFromPixels, formatMoney, isCombo, sellDatesAt, type Catalog, type Product, type ChannelKind, type OptionGroup } from "@pos/core";
 import { OptionsEditor } from "./OptionsEditor";
 import { StockPanel } from "./StockPanel";
 import { ImportPanel } from "./ImportPanel";
@@ -53,7 +53,7 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
   const [renaming, setRenaming] = useState<{ id: string; name: string; category: string; subcategory: string; names: Record<string, string> } | null>(null);
   const [editingOptions, setEditingOptions] = useState<string | null>(null);
   /** Take-away packaging for one item: whether it is a container itself, or which container it is packed in and how many. */
-  const [packing, setPacking] = useState<{ id: string; container: boolean; link: string; per: string } | null>(null);
+  const [packing, setPacking] = useState<{ id: string; container: boolean; link: string; per: string; /** A set (combo): whose containers it carries. */ boxes: SetPackaging } | null>(null);
   /** Sale dates: for every outlet (the brand's), or one outlet's own. Staff tied to an outlet or franchise only see theirs. */
   const [outlets, setOutlets] = useState<{ list: Array<{ id: string; name: string }>; brandWide: boolean }>({ list: [], brandWide: true });
   const scope = usePriceScope(catalog);
@@ -278,8 +278,8 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
                 {isCombo(p.options) ? "Combo" : p.options?.length ? `Options (${p.options.length})` : "Options"}
               </button>
               {(() => { const d = datesOf(p); const set = d.from !== undefined || d.until !== undefined; return <button className={set && d.own ? "primary sm" : "secondary sm"} title={datesOutlet ? `The first and last day this item is sold at ${datesOutlet.name}${d.own ? " (its own dates)" : set ? " (following the brand's dates)" : ""}` : "Seasonal: the first and last day this item is sold"} onClick={() => void sellDates(p)}>{set ? `Sold ${sellLabel(d)}${datesOutlet && !d.own ? " (brand)" : ""}` : "Dates"}</button>; })()}
-              <button className={p.systemManaged || p.packagingProductId ? "primary sm" : "secondary sm"} title="Take-away packaging: mark this product as a container, or choose the container this item is packed in. The till adds the container by itself on take-away and delivery." onClick={() => setPacking({ id: p.id, container: !!p.systemManaged, link: p.packagingProductId ?? "", per: String(p.containersPerUnit ?? 1) })}>
-                {p.systemManaged ? "Container" : p.packagingProductId ? `Packed: ${catalog.products.find((x) => x.id === p.packagingProductId)?.name ?? "?"}${(p.containersPerUnit ?? 1) > 1 ? ` ×${p.containersPerUnit}` : ""}` : "Packaging"}
+              <button className={p.systemManaged || p.packagingProductId || (isCombo(p.options) && p.setPackaging) ? "primary sm" : "secondary sm"} title="Take-away packaging: mark this product as a container, or choose the container this item is packed in. The till adds the container by itself on take-away and delivery." onClick={() => setPacking({ id: p.id, container: !!p.systemManaged, link: p.packagingProductId ?? "", per: String(p.containersPerUnit ?? 1), boxes: p.setPackaging ?? "set" })}>
+                {p.systemManaged ? "Container" : isCombo(p.options) && p.setPackaging === "parts" ? "Packed: parts' own" : p.packagingProductId ? `Packed: ${catalog.products.find((x) => x.id === p.packagingProductId)?.name ?? "?"}${(p.containersPerUnit ?? 1) > 1 ? ` ×${p.containersPerUnit}` : ""}${isCombo(p.options) && p.setPackaging === "both" ? " + parts'" : ""}` : isCombo(p.options) && p.setPackaging === "both" ? "Packed: parts' own" : "Packaging"}
               </button>
               <button className="secondary sm" title="A copy of this item with everything (options, modifiers, photo, prices in every price list), except its barcode/SKU. You give the new name and price." onClick={() => void clone(p)}>Clone</button>
               <button className={p.byWeight ? "primary sm" : "secondary sm"} aria-pressed={!!p.byWeight} title="Sold by weight: its prices are per kg and the till weighs each sale. Not sold online or at the kiosk." onClick={() => void send("POST", "products", { id: p.id, name: p.name, category: p.category, byWeight: !p.byWeight }, p.byWeight ? `${p.name} is sold by the piece again.` : `${p.name} is now sold by weight: its prices are per kg.`)}>
@@ -299,8 +299,9 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
         const containers = catalog.products.filter((x) => x.systemManaged && x.id !== p.id);
         const per = Number(packing.per);
         const perOk = Number.isInteger(per) && per >= 1 && per <= 20;
-        const body = packing.container ? { systemManaged: true, packagingProductId: null, containersPerUnit: 1 } : { systemManaged: false, packagingProductId: packing.link || null, containersPerUnit: packing.link && perOk ? per : 1 };
-        const save = () => { setPacking(null); void send("POST", "products", { id: p.id, name: p.name, category: p.category, ...body }, packing.container ? `${p.name} is a take-away container: the till adds it by itself, and it is not sold on its own.` : packing.link ? `${p.name} is packed in ${containers.find((c) => c.id === packing.link)?.name ?? "its container"} on take-away.` : `${p.name} has no take-away container.`); };
+        const combo = isCombo(p.options);
+        const body = packing.container ? { systemManaged: true, packagingProductId: null, containersPerUnit: 1 } : { systemManaged: false, packagingProductId: packing.link || null, containersPerUnit: packing.link && perOk ? per : 1, ...(combo ? { setPackaging: packing.boxes } : {}) };
+        const save = () => { setPacking(null); void send("POST", "products", { id: p.id, name: p.name, category: p.category, ...body }, packing.container ? `${p.name} is a take-away container: the till adds it by itself, and it is not sold on its own.` : combo && packing.boxes !== "set" ? `${p.name} carries ${packing.boxes === "both" ? "its own container and its parts' containers" : "its parts' containers"} on take-away.` : packing.link ? `${p.name} is packed in ${containers.find((c) => c.id === packing.link)?.name ?? "its container"} on take-away.` : `${p.name} has no take-away container.`); };
         return (
           <div className="rn-back" onClick={() => setPacking(null)}>
             <div className="rn-modal" role="dialog" aria-modal="true" aria-label={`Take-away packaging for ${p.name}`} onClick={(e) => e.stopPropagation()}>
@@ -311,6 +312,16 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
               </label>
               {!packing.container && (
                 <>
+                  {combo && (
+                    <label className="field">Containers for this set
+                      <select value={packing.boxes} aria-label="Containers for this set" onChange={(e) => setPacking({ ...packing, boxes: e.target.value as SetPackaging })}>
+                        <option value="set">The set's own container only</option>
+                        <option value="parts">The parts' containers only</option>
+                        <option value="both">Both the set's and the parts' containers</option>
+                      </select>
+                      <small className="muted">{packing.boxes === "set" ? "One container for the whole set, chosen below." : packing.boxes === "parts" ? "Each item in the set uses the container set on that item. The container below is not used." : "The container below, and the container set on each item in the set."}</small>
+                    </label>
+                  )}
                   <label className="field">Packed in
                     <select value={packing.link} aria-label="Packed in" onChange={(e) => setPacking({ ...packing, link: e.target.value })}>
                       <option value="">No container</option>

@@ -142,6 +142,12 @@ describe("take-away packaging (addendum of 11 Dec 2026)", () => {
     expect(mix.find((r) => r.name === "Round Tub 500ml")).toMatchObject({ qty: 2, cents: 60, category: "Packaging" });
   });
 
+  it("a channel whose price list does not price the container charges the container's own price, and can set its own (0 for none)", () => {
+    const grab = (prices: Record<string, number>) => ({ ...catalog, pricebooks: [...catalog.pricebooks, { id: "grab", name: "Grab", missing: "hide", prices }], assignments: [{ channelId: "del", pricebookId: "grab" }] }) as unknown as Catalog;
+    expect(menuFor(grab({ wtm: 900 }), ctx("del")).find((m) => m.id === "wtm")!.pack).toMatchObject({ productId: "tub", unitCents: 30, fixed: true });
+    expect(menuFor(grab({ wtm: 900, tub: 0 }), ctx("del")).find((m) => m.id === "wtm")!.pack).toMatchObject({ productId: "tub", unitCents: 0 });
+  });
+
   it("a container cannot be packed in a container, and a link must point at one", () => {
     const bad = { ...catalog, products: [...catalog.products, { id: "x", name: "X", category: "C", packagingProductId: "wanton" }] } as Catalog;
     expect(validateCatalog(bad).join(" ")).toContain("not set up as a container");

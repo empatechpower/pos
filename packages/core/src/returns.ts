@@ -1,10 +1,11 @@
-import { ownUnits, packCents, packSummary, type LinePack } from "./packaging.js";
+import { hasPack, lineIdOfKey, promoShares, rekeyLine, ownUnits, packCents, packSummary, withOwn, type LinePack } from "./packaging.js";
 import { menuFor, type Catalog } from "./catalog.js";
 import type { BusinessConfig } from "./config.js";
 import { confirmedPaid, newId, orderTotals, type OrderLine, type OrderPromo, type OrderState } from "./events.js";
 import { formatMoney, type Cents } from "./money.js";
 import { containersPer, priceOrder, type PriceResult } from "./pricing.js";
-import { promotionsForBasket, toOrderPromos } from "./promotions.js";
+import type { ChosenOption, OptionGroup } from "./options.js";
+import { promotionsForBasket, rekeyPromos, toOrderPromos } from "./promotions.js";
 import type { Block, Doc } from "./print/doc.js";
 
 /**
@@ -31,6 +32,8 @@ export interface ReturnKeptLine {
   key: string;
   /** Take-away packaging on the new bill: worked out afresh from today's menu, keeping the bring-your-own count (never more than the units kept). */
   pack?: LinePack;
+  /** The line's choices, a set's parts with their containers worked out afresh in the same way. */
+  options?: ChosenOption[];
 }
 
 export interface ReturnSimulation {
@@ -75,7 +78,7 @@ export function simulateReturn(order: OrderState, asks: readonly ReturnAsk[], ca
 
   // The kept items, priced fresh. A free product the old bill's promotion added is dropped: the new bill earns its own, or none.
   const member = !!order.memberId;
-  const menus = new Map<string, Map<string, { priceCents: Cents; name: string; category: string; soldOut?: boolean; byWeight?: boolean; bcrs?: boolean; bcrsUnits?: number; pack?: LinePack }>>();
+  const menus = new Map<string, Map<string, { priceCents: Cents; name: string; category: string; soldOut?: boolean; byWeight?: boolean; bcrs?: boolean; bcrsUnits?: number; pack?: LinePack; options?: OptionGroup[] }>>();
   const menuOf = (channelId: string) => {
     let m = menus.get(channelId);
     if (!m) { m = new Map(menuFor(catalog, { outletId: ctx.outletId, channelId, at: ctx.at, member }).map((e) => [e.id, e])); menus.set(channelId, m); }
@@ -92,20 +95,26 @@ export function simulateReturn(order: OrderState, asks: readonly ReturnAsk[], ca
     // Packaging is worked out afresh on the new sale: today's container and price, for the units kept. An item no longer on the menu keeps what it had.
     const box = entry ? entry.pack : l.pack;
     const own = box && !box.fixed ? Math.min(ownUnits(l), qty) : 0;
-    const { own: _o, ...boxBase } = box ?? ({} as LinePack);
-    const pack = box ? { ...boxBase, ...(own > 0 ? { own } : {}) } : undefined;
-    kept.push({ fromLineId: l.lineId, productId: l.productId, name: l.name, qty, unitCents: unit, ...(pack ? { pack } : {}), ...(unit !== l.unitCents ? { wasUnitCents: l.unitCents } : {}), key: `k${kept.length}`, line: l });
+    const pack = box ? withOwn(box, own) : undefined;
+    // A set's parts: the container each is packed in today, under the set's own setting as it is now.
+    const options = l.options?.map(({ pack: was, ...o }) => {
+      const g = entry && o.productId && !o.partOf ? entry.options?.find((x) => x.name === o.group && x.choices.some((c) => c.productId === o.productId && c.name === o.name)) : undefined;
+      const c = g?.choices.find((x) => x.productId === o.productId && x.name === o.name);
+      const now = entry ? (c?.pack ? { ...c.pack, part: `${g!.id}:${c.id}` } : undefined) : was;
+      return now ? { ...o, pack: withOwn(now, Math.min(was ? ownUnits({ qty: l.qty * Math.max(1, o.qty), pack: was }) : 0, qty * Math.max(1, o.qty))) } : o;
+    });
+    kept.push({ fromLineId: l.lineId, productId: l.productId, name: l.name, qty, unitCents: unit, ...(pack ? { pack } : {}), ...(options ? { options } : {}), ...(unit !== l.unitCents ? { wasUnitCents: l.unitCents } : {}), key: `k${kept.length}`, line: l });
   }
-  const promo = promotionsForBasket(kept.map((k) => ({ lineId: k.key, productId: k.productId, unitCents: k.unitCents, qty: k.qty })), catalog.promotions, (id) => catalog.products.find((p) => p.id === id)?.category, {
+  const promo = promotionsForBasket(kept.map((k) => ({ lineId: k.key, productId: k.productId, unitCents: k.unitCents, qty: k.qty, pack: k.pack, options: k.options })), catalog.promotions, (id) => catalog.products.find((p) => p.id === id)?.category, {
     at: ctx.at, member, priceOf: (id) => { const e = menuOf(home).get(id); return e && !e.soldOut && !e.byWeight ? e.priceCents : undefined; },
     // A discount the cashier placed on a line stays on that line, if the customer keeps it.
-    picks: Object.fromEntries((order.promos ?? []).flatMap((p) => { const k = p.pickedLineId ? kept.find((x) => x.fromLineId === p.pickedLineId) : undefined; return k ? [[p.promotionId, k.key] as const] : []; })),
+    picks: Object.fromEntries((order.promos ?? []).flatMap((p) => { const k = p.pickedLineId ? kept.find((x) => x.fromLineId === lineIdOfKey(p.pickedLineId!)) : undefined; return k ? [[p.promotionId, rekeyLine(p.pickedLineId!, () => k.key)] as const] : []; })),
   });
   const gifts: ReturnKeptLine[] = kept.length ? promo.gifts.flatMap((g, i) => { const e = menuOf(home).get(g.productId); return e ? [{ productId: g.productId, name: e.name, qty: g.qty, unitCents: 0, promoGift: g.promotionId, key: `g${i}` }] : []; }) : [];
   const priced = kept.length
     ? priceOrder({
         lines: [
-          ...kept.map((k) => ({ name: k.name, unitCents: k.unitCents, qty: k.qty, promoCents: promo.lines[k.key]?.savingCents, pointsExempt: k.line.pointsExempt, bcrs: k.line.bcrs, bcrsUnits: k.line.bcrsUnits, taxInclusive: k.line.taxInclusive, taxGroup: k.line.taxGroup, ...(k.pack ? { pack: k.pack } : {}), ...(k.line.options ? { options: k.line.options } : {}), ...(k.line.serviceCharge !== undefined ? { serviceCharge: k.line.serviceCharge } : {}) })),
+          ...kept.map((k) => ({ name: k.name, unitCents: k.unitCents, qty: k.qty, ...promoShares((x) => promo.lines[x]?.savingCents, k.key, k), pointsExempt: k.line.pointsExempt, bcrs: k.line.bcrs, bcrsUnits: k.line.bcrsUnits, taxInclusive: k.line.taxInclusive, taxGroup: k.line.taxGroup, ...(k.pack ? { pack: k.pack } : {}), ...(k.options ? { options: k.options } : {}), ...(k.line.serviceCharge !== undefined ? { serviceCharge: k.line.serviceCharge } : {}) })),
           ...gifts.map((g) => { const e = menuOf(home).get(g.productId); return { name: g.name, unitCents: 0, qty: g.qty, pointsExempt: true, bcrs: !!e?.bcrs, ...(e?.bcrs && containersPer(e.bcrsUnits) > 1 ? { bcrsUnits: containersPer(e.bcrsUnits) } : {}) }; }),
         ],
         fulfilment: order.fulfilment, serviceCharge: order.serviceCharge, promoCents: promo.savingCents, config: config.pricing,
@@ -116,7 +125,7 @@ export function simulateReturn(order: OrderState, asks: readonly ReturnAsk[], ca
   const lines: ReturnKeptLine[] = [...kept.map(({ line: _l, ...k }) => k), ...gifts];
   const promos = kept.length ? toOrderPromos(promo, catalog.promotions ?? []) : [];
   const returned = [...back].map(([lineId, qty]) => ({ lineId, name: live.find((l) => l.lineId === lineId)!.name, qty }));
-  const fingerprint = [order.orderId, refundCents, newTotalCents, ...returned.map((r) => `${r.lineId}x${r.qty}`), ...lines.map((k) => `${k.productId}:${k.qty}@${k.unitCents}${k.pack ? `+${packCents(k)}` : ""}`), ...promos.map((p) => `${p.promotionId}-${p.savingCents}`)].join("|");
+  const fingerprint = [order.orderId, refundCents, newTotalCents, ...returned.map((r) => `${r.lineId}x${r.qty}`), ...lines.map((k) => `${k.productId}:${k.qty}@${k.unitCents}${hasPack(k) ? `+${packCents(k)}` : ""}`), ...promos.map((p) => `${p.promotionId}-${p.savingCents}`)].join("|");
   return { ok: true, sim: { orderId: order.orderId, oldTotalCents, refundCents, returned, kept: lines, promos, priced, newTotalCents, topUpCents: Math.max(0, newTotalCents - refundCents), refundDueCents: Math.max(0, refundCents - newTotalCents), fingerprint } };
 }
 
@@ -192,8 +201,8 @@ export function replacementSaleBodies(order: OrderState, sim: ReturnSimulation, 
   return [
         ({ type: "OrderOpened", replacesOrderId: order.orderId, fulfilment: order.fulfilment, channelId: order.channelId, channelName: order.channelName, serviceCharge: order.serviceCharge, taxOn: cfg.pricing.gstOn, serviceRate: cfg.pricing.serviceRate, ...(order.spot ? { spot: order.spot } : {}), ...(order.queueNumber ? { queueNumber: order.queueNumber } : {}), ...(order.customerName ? { customerName: order.customerName } : {}), ...(order.customerPhone ? { customerPhone: order.customerPhone } : {}) }),
         // The kitchen already made these: they are carried over, not sent again.
-        ...sim.kept.map((k) => { const l = k.fromLineId ? lineOf.get(k.fromLineId) : undefined; return ({ type: "ItemAdded", lineId: idOf.get(k.key)!, productId: k.productId, name: k.name, unitCents: k.unitCents, qty: k.qty, carried: true, ...(k.pack ? { pack: k.pack } : {}), ...(k.promoGift ? { promoGift: k.promoGift, pointsExempt: true } : {}), ...(l ? { ...(l.sku ? { sku: l.sku } : {}), pointsExempt: l.pointsExempt, bcrs: l.bcrs, ...(l.bcrsUnits ? { bcrsUnits: l.bcrsUnits } : {}), ...(l.taxInclusive !== undefined ? { taxInclusive: l.taxInclusive } : {}), ...(l.taxGroup ? { taxGroup: l.taxGroup } : {}), ...(l.options ? { options: l.options } : {}), ...(l.build ? { build: l.build } : {}), ...(l.weight ? { weight: l.weight } : {}), ...(l.channelId ? { channelId: l.channelId, ...(l.channelName ? { channelName: l.channelName } : {}), ...(l.serviceCharge !== undefined ? { serviceCharge: l.serviceCharge } : {}) } : {}) } : {}) }); }),
-        ...(sim.promos.length ? [({ type: "PromotionsApplied", applied: sim.promos.map((p) => ({ ...p, lines: p.lines.map((s) => ({ lineId: idOf.get(s.lineId) ?? s.lineId, cents: s.cents })), ...(p.setLineIds ? { setLineIds: p.setLineIds.map((x) => idOf.get(x) ?? x) } : {}), ...(p.pickedLineId ? { pickedLineId: idOf.get(p.pickedLineId) ?? p.pickedLineId, ...(order.promos?.find((x) => x.promotionId === p.promotionId)?.pickedByName ? { pickedByName: order.promos.find((x) => x.promotionId === p.promotionId)!.pickedByName } : {}) } : {}) })) })] : []),
+        ...sim.kept.map((k) => { const l = k.fromLineId ? lineOf.get(k.fromLineId) : undefined; return ({ type: "ItemAdded", lineId: idOf.get(k.key)!, productId: k.productId, name: k.name, unitCents: k.unitCents, qty: k.qty, carried: true, ...(k.pack ? { pack: k.pack } : {}), ...(k.promoGift ? { promoGift: k.promoGift, pointsExempt: true } : {}), ...(l ? { ...(l.sku ? { sku: l.sku } : {}), pointsExempt: l.pointsExempt, bcrs: l.bcrs, ...(l.bcrsUnits ? { bcrsUnits: l.bcrsUnits } : {}), ...(l.taxInclusive !== undefined ? { taxInclusive: l.taxInclusive } : {}), ...(l.taxGroup ? { taxGroup: l.taxGroup } : {}), ...(k.options ? { options: k.options } : {}), ...(l.build ? { build: l.build } : {}), ...(l.weight ? { weight: l.weight } : {}), ...(l.channelId ? { channelId: l.channelId, ...(l.channelName ? { channelName: l.channelName } : {}), ...(l.serviceCharge !== undefined ? { serviceCharge: l.serviceCharge } : {}) } : {}) } : {}) }); }),
+        ...(sim.promos.length ? [({ type: "PromotionsApplied", applied: rekeyPromos(sim.promos, (k) => idOf.get(k)).map((p) => ({ ...p, ...(p.pickedLineId ? { ...(order.promos?.find((x) => x.promotionId === p.promotionId)?.pickedByName ? { pickedByName: order.promos.find((x) => x.promotionId === p.promotionId)!.pickedByName } : {}) } : {}) })) })] : []),
         ...(order.memberId ? [({ type: "MemberAttached", memberId: order.memberId })] : []),
         ...carry.map((c) => ({ type: "PaymentRecorded", paymentId: c.sameId ? c.paymentId : `carry-${key}-${c.paymentId}`.replace(/[^A-Za-z0-9-]/g, "").slice(0, 80), method: c.method, ...(c.reference ? { reference: c.reference } : {}), ...(c.tender ? { tender: c.tender } : {}), ...(c.tenderName ? { tenderName: c.tenderName } : {}), amountCents: c.cents, confirmed: true, note: `Carried from voided bill ${order.queueNumber ?? order.orderId.slice(0, 8)}`, ...(c.shiftId ? { shiftId: c.shiftId } : {}) })),
         ...(order.stage !== "open" && order.stage !== "cancelled" ? [({ type: "StageSet", stage: order.stage })] : []),

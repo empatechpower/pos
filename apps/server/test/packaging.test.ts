@@ -125,4 +125,48 @@ describe("take-away packaging on the server", () => {
     expect((await call("/api/catalog/products", { body: { name: "Pack Drink", category: "PackDrinks", priceCents: 200 }, staff: owner })).status).toBe(200);
     expect((await products()).find((p) => p.name === "Pack Drink").packagingProductId).toBeUndefined();
   });
+
+  it("a set says whose containers it carries: its own (default), its parts', or both, and own containers are kept on the part", async () => {
+    const made = await call("/api/catalog/products", { body: { name: "Pack Set", category: "Sets", priceCents: 900, packagingProductId: tub, options: [{ id: "main", name: "Main", kind: "single", required: true, choices: [{ id: "a", name: "Laksa", priceCents: 0, productId: laksa }] }] }, staff: owner });
+    expect(made.status).toBe(200);
+    const set = await idOf("Pack Set");
+    expect((await products()).find((p) => p.id === set).setPackaging).toBeUndefined();
+    await call("/api/catalog/products", { body: { id: laksa, name: "Pack Laksa", category: "Noodles", packagingProductId: tub, containersPerUnit: 1 }, staff: owner });
+    const total = async (more: object = {}) => { const r = await order("take-away", [{ productId: set, qty: 2, options: [{ groupId: "main", choiceId: "a" }], ...more }]); expect(r.status).toBe(200); return r.json as { orderId: string; totalCents: number }; };
+    const save = (setPackaging: string) => call("/api/catalog/products", { body: { id: set, name: "Pack Set", category: "Sets", setPackaging }, staff: owner });
+    expect((await total()).totalCents).toBe(1800 + 60);
+    expect((await save("some")).status).toBe(400);
+    expect((await save("both")).status).toBe(200);
+    // a save that does not mention it leaves it as it is
+    await call("/api/catalog/products", { body: { id: set, name: "Pack Set", category: "Sets", soldOut: false }, staff: owner });
+    expect((await products()).find((p) => p.id === set)).toMatchObject({ setPackaging: "both" });
+    expect((await total()).totalCents).toBe(1800 + 120);
+    expect((await save("parts")).status).toBe(200);
+    const before = (await onHand("tub"))!;
+    const r = await total({ ownContainerParts: { "main:a": 1, x: "2" } });
+    expect(r.totalCents).toBe(1800 + 30);
+    expect(await onHand("tub")).toBe(before - 1);
+    const line = (await stateOf(r.orderId)).lines[0]!;
+    expect(line.pack).toBeUndefined();
+    expect(line.options![0]!.pack).toMatchObject({ productId: tub, part: "main:a", own: 1 });
+  });
+
+  it("a promotion off the whole bill covers the container ; with Packaging on its exclusion list it does not", async () => {
+    const promotion = { name: "Ten off", mechanic: { kind: "discount", scope: "bill", percent: 10 }, stackable: true, funder: { kind: "merchant" }, startsAt: Date.now() - 60_000, status: "active" };
+    const save = (body: object) => call("/api/catalog/promotions", { method: "PUT", body, staff: owner });
+    expect((await save(promotion)).status).toBe(200);
+    const saved = (await call("/api/catalog")).json.promotions.find((p: any) => p.name === "Ten off");
+    const on = (await order("take-away", [{ productId: laksa, qty: 1 }])).json;
+    const promos = (await stateOf(on.orderId)).promos!;
+    expect(promos[0]!.savingCents).toBe(63);
+    expect(promos[0]!.lines).toHaveLength(2);
+    // The levels are never mixed: the whole bill chooses no items, but it has an exclusion list.
+    expect((await save({ ...saved, target: { categories: ["Noodles"] } })).status).toBe(400);
+    expect((await save({ ...saved, target: { exceptCategories: ["Packaging"] } })).status).toBe(200);
+    expect((await call("/api/catalog")).json.promotions.find((p: any) => p.id === saved.id).target).toEqual({ exceptCategories: ["Packaging"] });
+    const off = (await order("take-away", [{ productId: laksa, qty: 1 }])).json;
+    expect((await stateOf(off.orderId)).promos![0]!.savingCents).toBe(60);
+    expect((await save({ ...saved, target: { exceptProductIds: ["nothing-here"] } })).status).toBe(400);
+    expect((await call(`/api/catalog/promotions/${saved.id}`, { method: "DELETE", staff: owner })).status).toBe(200);
+  });
 });

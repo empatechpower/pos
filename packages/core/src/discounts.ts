@@ -1,4 +1,5 @@
 import type { Cents } from "./money.js";
+import { packLineKey, packLines, type PackedLine } from "./packaging.js";
 
 /** A discount a staff member gave: on one line, or on the whole bill. */
 export interface StaffDiscount {
@@ -25,10 +26,14 @@ const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n
  * What the staff discounts come to, in whole cents. Line discounts come off their line first (never below zero); bill discounts then come
  * off what is left of the whole bill, in the order they were given. Worked out from the order each time, so changing a quantity keeps it right.
  */
-export function staffDiscountCents(lines: ReadonlyArray<{ lineId?: string; unitCents: Cents; qty: number }>, discounts: ReadonlyArray<StaffDiscount>): { totalCents: Cents; byDiscount: Record<string, Cents> } {
+export function staffDiscountCents(lines: ReadonlyArray<PackedLine & { lineId?: string; unitCents: Cents }>, discounts: ReadonlyArray<StaffDiscount>): { totalCents: Cents; byDiscount: Record<string, Cents> } {
   const byDiscount: Record<string, Cents> = {};
   const gross = new Map<string, number>();
-  for (const l of lines) if (l.lineId && l.qty > 0) gross.set(l.lineId, l.unitCents * l.qty);
+  for (const l of lines) if (l.lineId && l.qty > 0) {
+    gross.set(l.lineId, l.unitCents * l.qty);
+    // A container is a product line of its own: a bill discount covers it, a discount on the item does not.
+    for (const p of packLines(l)) gross.set(packLineKey(l.lineId, p.id), p.unitCents * p.qty);
+  }
   const left = new Map(gross);
   const take = (base: number, d: StaffDiscount) => (d.kind === "percent" ? Math.round((base * clamp(d.value, 0, 100)) / 100) : Math.round(Math.max(0, d.value)));
   for (const d of discounts.filter((x) => x.scope === "line")) {

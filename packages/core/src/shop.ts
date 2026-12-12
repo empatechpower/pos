@@ -1,11 +1,12 @@
-import type { LinePack } from "./packaging.js";
+import { ownPartsOf, productLines, promoShares, withOwnParts, type LinePack } from "./packaging.js";
 import type { BusinessConfig } from "./config.js";
 import { channelById, menuFor, fulfilmentOf, type Catalog, type Channel, type PriceContext } from "./catalog.js";
 import { isFullyPaid, visibleToKitchen, type OrderState } from "./events.js";
 import { resolveOptions, type ChosenOption, type ChosenOptionInput, type OptionError } from "./options.js";
 import { groupedBuild, hasBuilder, priceBuild, type BuildInput, type BuildValidation, type StoredBuild } from "./builder.js";
-import { promotionsForBasket, toOrderPromos } from "./promotions.js";
+import { promotionsForBasket, rekeyPromos, toOrderPromos } from "./promotions.js";
 import { newId, type OrderPromo } from "./events.js";
+import type { Cents } from "./money.js";
 import { containersPer, priceOrder, type CouponInput, type PointsInput, type PriceResult } from "./pricing.js";
 
 /**
@@ -25,6 +26,8 @@ export interface QuoteItem {
   note?: string;
   /** Take-away: units of this item the customer brings their own container for (packaging.ts). Ignored where no container applies. */
   ownContainers?: number;
+  /** The same for the parts of a set that carry containers of their own, by part ("group:choice"). */
+  ownContainerParts?: Record<string, number>;
   /** What the customer picked on a build-your-own product (ids only; names and prices come from the menu). */
   build?: BuildInput;
 }
@@ -114,22 +117,32 @@ export function quoteOrder(catalog: Catalog, config: BusinessConfig, ctx: PriceC
     // The system attaches the item's container on take-away and delivery; the units the customer brings their own for carry none.
     const ownAsk = m.pack && !m.pack.fixed && Number.isInteger(it.ownContainers) && it.ownContainers! > 0 ? Math.min(it.ownContainers!, it.qty) : 0;
     const own = (have?.pack?.own ?? 0) + ownAsk;
+    // In a set whose parts have containers, the same for each part; a line that merges into another adds its counts to it.
+    if (r.options.some((o) => o.pack)) {
+      const mine = ownPartsOf(withOwnParts(r.options, it.qty, it.ownContainerParts)) ?? {}, before = ownPartsOf(have?.options) ?? {};
+      const sum = Object.fromEntries([...new Set([...Object.keys(mine), ...Object.keys(before)])].map((k) => [k, (mine[k] ?? 0) + (before[k] ?? 0)]));
+      r = { ...r, options: withOwnParts(r.options, qty, sum) };
+    }
     merged.set(key, { productId: it.productId, name: m.name, unitCents: m.priceCents + r.extraCents, qty, ...(m.pack ? { pack: { ...m.pack, ...(own > 0 ? { own } : {}) } } : {}), pointsExempt: m.pointsExempt, bcrs: !!m.bcrs, ...(m.bcrs && containersPer(m.bcrsUnits) > 1 ? { bcrsUnits: containersPer(m.bcrsUnits) } : {}), ...(m.taxInclusive !== undefined ? { taxInclusive: m.taxInclusive } : {}), ...(m.taxGroup ? { taxGroup: m.taxGroup } : {}), ...(built ? { build: built } : {}), options: note ? [...r.options, { group: "Special request", name: `Note: ${note}`, qty: 1, priceCents: 0 }] : r.options });
   }
   const lines = [...merged.values()].map((l, i) => ({ ...l, key: `q${i}` }));
   if (lines.length > MAX_LINES) return { ok: false, error: "too_many_items" };
   // Promotions, on the basket as ordered. A named free product is added at 0 when it can be sold here.
   const at = ctx.at ?? Date.now();
-  const promo = promotionsForBasket(lines.map((l) => ({ lineId: l.key, productId: l.productId, unitCents: l.unitCents, qty: l.qty })), catalog.promotions, (id) => menu.get(id)?.category, { at, member: !!ctx.member, ...(ctx.promoExhausted?.length ? { exhausted: new Set(ctx.promoExhausted) } : {}), priceOf: (id) => { const g = menu.get(id); return g && !g.soldOut && !g.byWeight ? g.priceCents : undefined; } });
+  const promo = promotionsForBasket(lines.map((l) => ({ lineId: l.key, productId: l.productId, unitCents: l.unitCents, qty: l.qty, pack: l.pack, options: l.options })), catalog.promotions, (id) => menu.get(id)?.category ?? catalog.products.find((p) => p.id === id)?.category, { at, member: !!ctx.member, ...(ctx.promoExhausted?.length ? { exhausted: new Set(ctx.promoExhausted) } : {}), priceOf: (id) => { const g = menu.get(id); return g && !g.soldOut && !g.byWeight ? g.priceCents : undefined; } });
   const promos = toOrderPromos(promo, catalog.promotions ?? []);
   for (const g of promo.gifts) {
     const m = menu.get(g.productId);
     if (m) lines.push({ productId: m.id, name: m.name, unitCents: 0, qty: g.qty, ...(m.pack ? { pack: m.pack } : {}), pointsExempt: true, bcrs: !!m.bcrs, ...(m.bcrs && containersPer(m.bcrsUnits) > 1 ? { bcrsUnits: containersPer(m.bcrsUnits) } : {}), key: `q${lines.length}`, promoGift: g.promotionId, options: [] });
   }
   const fulfilment = fulfilmentOf(channel.kind);
-  const priced = priceOrder({ lines: lines.map((l) => ({ name: l.name, unitCents: l.unitCents, qty: l.qty, promoCents: promo.lines[l.key]?.savingCents, pointsExempt: l.pointsExempt, bcrs: l.bcrs, bcrsUnits: l.bcrsUnits, taxInclusive: l.taxInclusive, taxGroup: l.taxGroup, options: l.options, pack: l.pack })), fulfilment, serviceCharge: channel.serviceCharge, points: points ?? null, coupon: coupon ?? null, promoCents: promo.savingCents, ...(voucherCents ? { voucherCents } : {}), config: config.pricing });
+  const priced = priceOrder({ lines: lines.map((l) => ({ name: l.name, unitCents: l.unitCents, qty: l.qty, ...promoShares((k) => promo.lines[k]?.savingCents, l.key, l), pointsExempt: l.pointsExempt, bcrs: l.bcrs, bcrsUnits: l.bcrsUnits, taxInclusive: l.taxInclusive, taxGroup: l.taxGroup, options: l.options, pack: l.pack })), fulfilment, serviceCharge: channel.serviceCharge, points: points ?? null, coupon: coupon ?? null, promoCents: promo.savingCents, ...(voucherCents ? { voucherCents } : {}), config: config.pricing });
   return { ok: true, channel, fulfilment, lines, priced, promos };
 }
+
+/** A quote's items (containers included) as a voucher for particular items reads them: product, category, and what each comes to. */
+export const couponLines = (lines: readonly QuoteLine[], catalog: Pick<Catalog, "products">): Array<{ productId: string; category?: string; cents: Cents }> =>
+  productLines(lines.map((l, i) => ({ lineId: l.key ?? `q${i}`, productId: l.productId, unitCents: l.unitCents, qty: l.qty, pack: l.pack, options: l.options }))).map((l) => ({ productId: l.productId, category: catalog.products.find((p) => p.id === l.productId)?.category, cents: l.unitCents * l.qty }));
 
 // ---- what the customer is told ----------------------------------------------------------------
 
@@ -218,5 +231,5 @@ export function queueView(orders: readonly OrderState[], mine: OrderState, confi
 export function placeQuote(quote: Extract<Quote, { ok: true }>): { lines: Array<QuoteLine & { lineId: string }>; promos: OrderPromo[] } {
   const lines = quote.lines.map((l) => ({ ...l, lineId: newId() }));
   const idOf = new Map(lines.map((l) => [l.key, l.lineId]));
-  return { lines, promos: quote.promos.map((p) => ({ ...p, lines: p.lines.map((s) => ({ lineId: idOf.get(s.lineId) ?? s.lineId, cents: s.cents })), ...(p.setLineIds ? { setLineIds: p.setLineIds.map((k) => idOf.get(k) ?? k) } : {}) })) };
+  return { lines, promos: rekeyPromos(quote.promos, (k) => idOf.get(k)) };
 }

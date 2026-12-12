@@ -1,3 +1,4 @@
+import type { LinePack } from "./packaging.js";
 import type { Cents } from "./money.js";
 
 /**
@@ -42,6 +43,8 @@ export interface OptionChoice {
   partOptions?: OptionGroup[];
   /** Combos, filled in when the menu is served: the tax group the part's own item is sold under here ("default" = the standard rate). */
   taxGroup?: string;
+  /** Combos, filled in when the menu is served: the container this part is packed in on take-away, when the set is set to use its parts' containers. */
+  pack?: LinePack;
   /** In a variant group (a size): how many parts an item of this size is cut into, when it differs from the split group's own number (a small cake in 4, a large one in 8). */
   splitParts?: number;
   /**
@@ -226,6 +229,8 @@ export interface ChosenOption {
   setCents?: Cents;
   /** Combos, kept as it was at the sale: the tax group this part's own item was sold under ("default" = the standard rate). Used where the country taxes a set part by part. */
   taxGroup?: string;
+  /** Combos: the container this part is packed in on take-away, with the units of it the customer brings their own for. */
+  pack?: LinePack;
   /** A choice made for one part of a combo (the burger's extra cheese): that part's item. */
   partOf?: string;
   /** Kept as they were at the sale: what this choice cost the shop, and the stock it used, for one unit of it. */
@@ -368,7 +373,7 @@ function resolveFlat(groups: readonly OptionGroup[] | undefined, input: readonly
       const free = freeBy.get(g.id)?.get(c.id) ?? 0;
       const ps = split?.get(c.id);
       const price = ps ? shares[splitChoices.indexOf(c)]! : c.priceCents;
-      options.push({ group: g.name, name: c.name, qty: q, priceCents: price, ...(c.productId ? { productId: c.productId } : {}), ...(c.productId && !g.partOf && c.aloneCents !== undefined ? { aloneCents: c.aloneCents } : {}), ...(c.productId && !g.partOf && g.allocCents !== undefined ? { setCents: g.allocCents } : {}), ...(c.productId && !g.partOf && c.taxGroup ? { taxGroup: c.taxGroup } : {}), ...(g.partOf ? { partOf: g.partOf } : {}), ...(c.costCents ? { costCents: c.costCents } : {}), ...(c.uses?.length ? { uses: c.uses } : {}), ...(free ? { freeQty: free } : {}), ...(c.prefix ? { prefix: c.prefix } : {}), ...(g.variant ? { variant: true } : {}), ...(ps ? { parts: ps, ofParts: n } : {}) });
+      options.push({ group: g.name, name: c.name, qty: q, priceCents: price, ...(c.productId ? { productId: c.productId } : {}), ...(c.productId && !g.partOf && c.aloneCents !== undefined ? { aloneCents: c.aloneCents } : {}), ...(c.productId && !g.partOf && g.allocCents !== undefined ? { setCents: g.allocCents } : {}), ...(c.productId && !g.partOf && c.taxGroup ? { taxGroup: c.taxGroup } : {}), ...(c.productId && !g.partOf && c.pack ? { pack: { ...c.pack, part: `${g.id}:${c.id}` } } : {}), ...(g.partOf ? { partOf: g.partOf } : {}), ...(c.costCents ? { costCents: c.costCents } : {}), ...(c.uses?.length ? { uses: c.uses } : {}), ...(free ? { freeQty: free } : {}), ...(c.prefix ? { prefix: c.prefix } : {}), ...(g.variant ? { variant: true } : {}), ...(ps ? { parts: ps, ofParts: n } : {}) });
       made.set(`${g.id}\u0000${c.id}`, options[options.length - 1]!);
       extra += price * (q - free);
       keyParts.push(`${g.id}:${c.id}:${q}${ps ? `@${ps.join(".")}/${n}` : ""}`);
@@ -587,15 +592,19 @@ export function comboAllocation(line: { qty: number; unitCents: Cents; options?:
  * (the drink to the drink printer, the burger to the kitchen). Choices that are not parts (a "no ice" note) stay with the first part.
  * A line that is not a combo comes back unchanged. Part line ids are the combo's id plus "#n".
  */
-export function splitComboLine<L extends { lineId: string; productId: string; name: string; qty: number; unitCents: Cents; options?: ChosenOption[] }>(line: L): L[] {
+export function splitComboLine<L extends { lineId: string; productId: string; name: string; qty: number; unitCents: Cents; options?: ChosenOption[]; pack?: LinePack; setPack?: { name: string; qty: number; pack: LinePack } }>(line: L): L[] {
   const parts = (line.options ?? []).filter(isComboPart);
   if (!parts.length) return [line];
   // A choice made for one part goes to the kitchen with that part, under its own group's name; the rest stay with the first part.
   const own = (o: ChosenOption) => (line.options ?? []).filter((x) => x.partOf === o.productId && x.group.startsWith(`${o.name}: `)).map(({ partOf: _p, ...x }) => ({ ...x, group: x.group.slice(o.name.length + 2) }));
   const taken = new Set(parts.flatMap((o) => (line.options ?? []).filter((x) => x.partOf === o.productId && x.group.startsWith(`${o.name}: `))));
   const others = (line.options ?? []).filter((o) => !isComboPart(o) && !taken.has(o));
+  // Packaging: each part goes with its own container; the set's own container is there once, with the first part.
+  const { pack: setPack, setPack: _s, ...rest } = line;
   return parts.map((o, i) => ({
-    ...line,
+    ...(rest as L),
+    ...(o.pack ? { pack: o.pack } : {}),
+    ...(setPack && i === 0 ? { setPack: { name: line.name, qty: line.qty, pack: setPack } } : {}),
     lineId: `${line.lineId}#${i}`,
     productId: o.productId!,
     name: o.name,

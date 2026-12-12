@@ -1,7 +1,7 @@
 import { type Cents, percentOf } from "./money.js";
 import { roundTotal, type ComboTax, type RoundingRule } from "./taxPacks.js";
 import { comboAllocation, isComboPart, type ChosenOption } from "./options.js";
-import { packUnits, type LinePack } from "./packaging.js";
+import { packLines, type LinePack } from "./packaging.js";
 
 /**
  * Price engine. Ported from the Bailey & Patch prototype rules (all in integer cents).
@@ -84,6 +84,8 @@ export interface PricedLine {
   serviceCharge?: boolean;
   /** Take-away packaging the system attached (packaging.ts): the shop's containers for this line, priced and taxed as the container product. */
   pack?: LinePack;
+  /** Each container's own share of the promotions, by its place on the line (packaging.ts `promoShares`). Part of `promoCents` on the order, like a line's own share. */
+  packPromo?: Record<string, Cents>;
 }
 
 export interface CouponInput {
@@ -285,8 +287,9 @@ export function priceOrder(input: PriceInput): PriceResult {
   // A line's containers are a product line of their own for every total: the container's price, its own tax class, the line's channel.
   const packs: PricedLine[] = [];
   for (const l of input.lines) {
-    const units = l.qty > 0 ? packUnits(l) : 0;
-    if (l.pack && units > 0) packs.push({ name: l.pack.name, unitCents: Math.max(0, l.pack.unitCents), qty: units, bcrs: false, ...(l.pack.pointsExempt ? { pointsExempt: true } : {}), ...(l.pack.taxInclusive !== undefined ? { taxInclusive: l.pack.taxInclusive } : {}), ...(l.pack.taxGroup ? { taxGroup: l.pack.taxGroup } : {}), ...(l.serviceCharge !== undefined ? { serviceCharge: l.serviceCharge } : {}) });
+    for (const s of packLines(l)) {
+      packs.push({ name: s.name, unitCents: s.unitCents, qty: s.qty, bcrs: false, ...(l.packPromo?.[s.id] ? { promoCents: l.packPromo[s.id] } : {}), ...(s.pack.pointsExempt ? { pointsExempt: true } : {}), ...(s.pack.taxInclusive !== undefined ? { taxInclusive: s.pack.taxInclusive } : {}), ...(s.pack.taxGroup ? { taxGroup: s.pack.taxGroup } : {}), ...(l.serviceCharge !== undefined ? { serviceCharge: l.serviceCharge } : {}) });
+    }
   }
   const lines = [...input.lines.filter((l) => l.qty > 0), ...packs];
   const packaging = packs.length ? { units: packs.reduce((n, l) => n + l.qty, 0), cents: packs.reduce((n, l) => n + l.unitCents * l.qty, 0) } : undefined;

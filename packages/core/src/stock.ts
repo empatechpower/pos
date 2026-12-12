@@ -1,4 +1,4 @@
-import { packUnits, type LinePack } from "./packaging.js";
+import { linePacks, packUnits, type LinePack } from "./packaging.js";
 import type { Catalog, Product } from "./catalog.js";
 import type { ChosenOption } from "./options.js";
 import type { StoredBuild } from "./builder.js";
@@ -87,7 +87,7 @@ export function consumptionPlan(catalog: Pick<Catalog, "products">, line: { prod
   }
   for (const s of line.build?.selections ?? []) if (s.productId) add(s.productId, line.qty * Math.max(1, s.qty));
   // Take-away packaging: the shop's containers for this line, once (none for the units the customer brings their own for).
-  if (line.pack) { const units = packUnits(line); if (units > 0) add(line.pack.productId, units); }
+  for (const s of linePacks(line)) { const units = packUnits(s); if (units > 0) add(s.pack.productId, units); }
   return merge(uses);
 }
 

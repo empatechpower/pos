@@ -1,8 +1,8 @@
-import { packPer, type LinePack } from "./packaging.js";
+import { SET_PACKAGING, packPer, setPackagingOf, type LinePack, type SetPackaging } from "./packaging.js";
 import { validateProductStock, type ProductStock } from "./stock.js";
 import type { Cents } from "./money.js";
 import { hasBuilder, validateBuilderSpec, type BuilderSpec } from "./builder.js";
-import { CELL_SEP, OPTION_PREFIXES, PART_SEP, SPLIT_MAX_PARTS, SPLIT_MIN_PARTS, cellChoiceId, defaultSelection, resolveOptions, variantAxes, withPartDefaults, type ChosenOptionInput, type OptionGroup } from "./options.js";
+import { CELL_SEP, OPTION_PREFIXES, PART_SEP, SPLIT_MAX_PARTS, SPLIT_MIN_PARTS, cellChoiceId, defaultSelection, isCombo, resolveOptions, variantAxes, withPartDefaults, type ChosenOptionInput, type OptionGroup } from "./options.js";
 import type { Availability } from "./windows.js";
 import type { Promotion } from "./promotions.js";
 
@@ -77,6 +77,8 @@ export interface Product {
    */
   packagingProductId?: string;
   containersPerUnit?: number;
+  /** A set (combo): whose containers it carries on take-away (missing = "set", the set's own only). */
+  setPackaging?: SetPackaging;
   /** A container: managed by the system, never on the selling screen or the online menu, never sold as a line of its own. */
   systemManaged?: boolean;
 }
@@ -401,7 +403,7 @@ export function greyedFor(catalog: Catalog, ctx: PriceContext): Product[] {
 
 /**
  * The container the system attaches to one of this item in this context: the item's packaging link, priced by the same price list
- * resolver as everything else and taxed as the container product. None on dine-in, with no link, or where the container has no price.
+ * resolver as everything else and taxed as the container product. None on dine-in or with no link.
  */
 export function packFor(catalog: Catalog, p: Pick<Product, "id" | "packagingProductId" | "containersPerUnit">, ctx: PriceContext, byId?: ReadonlyMap<string, Product>): LinePack | undefined {
   if (!p.packagingProductId || p.packagingProductId === p.id) return undefined;
@@ -409,7 +411,10 @@ export function packFor(catalog: Catalog, p: Pick<Product, "id" | "packagingProd
   if (!kind || kind === "dine_in") return undefined;
   const box = byId ? byId.get(p.packagingProductId) : catalog.products.find((x) => x.id === p.packagingProductId);
   if (!box?.systemManaged) return undefined;
-  const r = resolvePrice(catalog, box.id, { ...ctx, member: false }, box);
+  // The container's price on this channel's price list; a list that does not price it uses the container's own (default) price.
+  // A linked container is never silently dropped (kickoff spec C3.12): the kitchen still needs to pack in it.
+  const main = catalog.pricebooks.find((b) => b.id === catalog.defaultPricebookId);
+  const r = resolvePrice(catalog, box.id, { ...ctx, member: false }, box) ?? (main && Object.prototype.hasOwnProperty.call(main.prices, box.id) ? { priceCents: main.prices[box.id]!, pricebookId: main.id } : null);
   if (!r) return undefined;
   const g = catalog.taxRules?.length ? taxGroupFor(catalog, box, { pricebookId: r.pricebookId, channelId: ctx.channelId }) : box.taxGroup;
   return { productId: box.id, name: box.name, unitCents: r.priceCents, per: packPer(p.containersPerUnit), ...(kind === "delivery" ? { fixed: true } : {}), ...(box.taxInclusive !== undefined ? { taxInclusive: box.taxInclusive } : {}), ...(g ? { taxGroup: g } : {}), ...(box.pointsExempt ? { pointsExempt: true } : {}) };
@@ -452,7 +457,9 @@ export function menuFor(catalog: Catalog, ctx: PriceContext): MenuEntry[] {
     const r = resolvePrice(catalog, p.id, ctx, p);
     if (!r) continue;
     const e: MenuEntry = { ...p, ...r };
-    if (p.packagingProductId) { const pack = packFor(catalog, p, ctx, (byId ??= new Map(catalog.products.map((x) => [x.id, x])))); if (pack) e.pack = pack; }
+    // A set carries its own container, its parts' containers, or both: the merchant's choice for each set.
+    const boxes = isCombo(p.options) ? setPackagingOf(p.setPackaging) : "set";
+    if (p.packagingProductId && boxes !== "parts") { const pack = packFor(catalog, p, ctx, (byId ??= new Map(catalog.products.map((x) => [x.id, x])))); if (pack) e.pack = pack; }
     // Options are priced by the same price list as the item (handout 1.6).
     const book = (books ??= new Map(catalog.pricebooks.map((b) => [b.id, b]))).get(r.pricebookId);
     if (p.options && book?.optionPrices) e.options = bookOptions(p.options, p.id, book);
@@ -471,7 +478,8 @@ export function menuFor(catalog: Catalog, ctx: PriceContext): MenuEntry[] {
         const own = bookOptions(part.options ?? [], part.id, partPrice ? books!.get(partPrice.pricebookId) : book).filter((x) => !x.split);
         // The tax group the part's own item is sold under here, for countries that tax a set part by part.
         const partTax = taxGroupFor(catalog, part, { pricebookId: partPrice?.pricebookId ?? r.pricebookId, channelId: ctx.channelId }) ?? STANDARD_TAX;
-        return { ...c, ...(alone !== undefined ? { aloneCents: alone } : {}), ...(own.length ? { partOptions: own } : {}), taxGroup: partTax };
+        const partPack = boxes === "set" ? undefined : packFor(catalog, part, ctx, byId);
+        return { ...c, ...(alone !== undefined ? { aloneCents: alone } : {}), ...(own.length ? { partOptions: own } : {}), taxGroup: partTax, ...(partPack ? { pack: partPack } : {}) };
       }) } : g));
     }
     out.push(e);
@@ -522,6 +530,7 @@ export function validateCatalog(c: Catalog): string[] {
   }
   for (const p of c.products) {
     if (p.containersPerUnit !== undefined && packPer(p.containersPerUnit) !== p.containersPerUnit) problems.push(`${p.name}: containers in each must be a whole number from 1 to 20`);
+    if (p.setPackaging !== undefined && !SET_PACKAGING.includes(p.setPackaging)) problems.push(`${p.name}: a set carries its own container, its parts' containers, or both`);
     if (p.packagingProductId === undefined) continue;
     const box = byId.get(p.packagingProductId);
     if (p.systemManaged) problems.push(`${p.name} is a container, so it cannot be packed in another container`);

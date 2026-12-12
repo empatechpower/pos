@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { COURSE_NAMES, formatMoney, recordedTender, reduceOrder, type OrderEvent } from "@pos/core";
+import { COURSE_NAMES, cleanPack, formatMoney, packLineKey, recordedTender, reduceOrder, type OrderEvent } from "@pos/core";
 import { audit, type Permission } from "./auth.js";
 import type { Db } from "./db/pool.js";
 import type { EventStore } from "./store.js";
@@ -15,7 +15,13 @@ export function eventTrail(events: readonly OrderEvent[], deviceName: (id: strin
   /** The cashier's last choice per promotion, so the same choice is listed once. */
   const placed = new Map<string, string>();
   for (const e of events) {
-    if (e.type === "ItemAdded") lineName.set(e.lineId, e.name);
+    if (e.type === "ItemAdded") {
+      lineName.set(e.lineId, e.name);
+      // A container is a line of its own for promotions.
+      const pack = cleanPack(e.pack);
+      if (pack) lineName.set(packLineKey(e.lineId, "pack"), pack.name);
+      for (const o of e.options ?? []) if (o.pack?.part) lineName.set(packLineKey(e.lineId, o.pack.part), o.pack.name);
+    }
     const x = e as OrderEvent & Record<string, any>;
     const dev = deviceName(e.deviceId);
     const add = (kind: string, text: string, who = dev) => out.push({ at: e.ts, kind, text, who });

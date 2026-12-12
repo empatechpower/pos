@@ -1,4 +1,5 @@
 import type { Cents } from "./money.js";
+import { productLines, rekeyLine, type PackedLine } from "./packaging.js";
 import { DEFAULT_TIME_ZONE, localParts, zonedToEpoch } from "./windows.js";
 
 /**
@@ -15,8 +16,11 @@ import { DEFAULT_TIME_ZONE, localParts, zonedToEpoch } from "./windows.js";
  * the one that saves the customer most applies: each non-stackable promotion competes with the others and with the whole stackable set.
  */
 
-/** Which items a promotion is about. Nothing listed = every item. */
-export interface PromoTarget { productIds?: string[]; categories?: string[] }
+/**
+ * Which items a promotion is about. Nothing listed = every item. Items and categories left out (`except...`) are not part of the promotion
+ * at all: they are not discounted, do not count towards a set, and do not count towards a spend.
+ */
+export interface PromoTarget { productIds?: string[]; categories?: string[]; exceptProductIds?: string[]; exceptCategories?: string[] }
 
 /** Which item a "buy X get Y at % off" discount lands on (Addendum 1). */
 export type DiscountOn = "dearest" | "added" | "cheapest" | "cashier";
@@ -120,8 +124,23 @@ export function promotionRuns(p: Promotion, at: number, timeZone: string = DEFAU
 const whole = (n: unknown, lo: number, hi: number) => typeof n === "number" && Number.isInteger(n) && n >= lo && n <= hi;
 const MAX_CENTS = 100_000_000;
 
+/**
+ * Every promotion is on one level, never a mix (TengSern, 12 Dec 2026). Bill level: the whole bill (a discount off the bill, a spend
+ * threshold, a bounce-back voucher); it chooses no items. Item level: the items it names. Either may have an exclusion list: what is on it
+ * is neither discounted nor counted towards a spend.
+ */
+export const promotionLevel = (m: PromoMechanic): "item" | "bill" => (m.kind === "spend" || m.kind === "voucher" || (m.kind === "discount" && m.scope === "bill") ? "bill" : "item");
+const choosesItems = (t: PromoTarget | undefined) => !!(t?.productIds?.length || t?.categories?.length);
+
 /** Why a promotion cannot be saved, in plain words. Empty = fine. */
 export function validatePromotion(p: Promotion): string[] {
+  // One saved before the levels were kept apart can still be switched off.
+  const mixed = p.status !== "disabled" && !!p.mechanic && promotionLevel(p.mechanic) === "bill" && choosesItems(p.target);
+  return [...(mixed ? ["This promotion is on the whole bill, so it cannot choose items. Clear the chosen items, or use an item-level promotion. (It can still have an exclusion list.)"] : []), ...ruleProblems(p)];
+}
+
+/** What stops a promotion from working at all. (One already running keeps running as it was saved, until it is next edited.) */
+function ruleProblems(p: Promotion): string[] {
   const out: string[] = [];
   if (!p.name?.trim()) out.push("Give the promotion a name.");
   if (!Number.isFinite(p.startsAt)) out.push("A start date is required.");
@@ -133,6 +152,8 @@ export function validatePromotion(p: Promotion): string[] {
   if (p.maxTotal !== undefined && !whole(p.maxTotal, 1, 99999999)) out.push("The total limit must be a whole number, 1 or more.");
   if (p.funder?.kind === "shared" && !(typeof p.funder.supplierPct === "number" && p.funder.supplierPct > 0 && p.funder.supplierPct < 100)) out.push("For shared funding, state the supplier's share as a percentage between 0 and 100.");
   if (!p.funder || !["merchant", "supplier", "shared"].includes(p.funder.kind)) out.push("Say who funds the promotion: the merchant, the supplier, or shared.");
+  const t = p.target;
+  if (t?.categories?.some((c) => t.exceptCategories?.includes(c)) || t?.productIds?.some((c) => t.exceptProductIds?.includes(c))) out.push("The same item or category is both chosen and on the exclusion list. Keep it in one place.");
   const m = p.mechanic;
   const rate = (pct: unknown) => typeof pct === "number" && pct > 0 && pct <= 100;
   const money = (c: unknown, min = 1) => whole(c, min, MAX_CENTS);
@@ -269,7 +290,11 @@ interface Unit { key: string; productId: string; value: number; used: boolean }
 interface Work { lines: PromoLine[]; net: Map<string, number>; units: Unit[] }
 type Fired = Omit<PromoApplied, "merchantCents" | "supplierCents">;
 
-const qualifies = (t: PromoTarget | undefined, l: { productId: string; category?: string }) => {
+const leftOut = (t: PromoTarget | undefined, l: { productId: string; category?: string }) =>
+  !!t?.exceptProductIds?.includes(l.productId) || (l.category !== undefined && !!t?.exceptCategories?.includes(l.category));
+/** Whether a promotion covers an item. */
+export const qualifies = (t: PromoTarget | undefined, l: { productId: string; category?: string }) => {
+  if (leftOut(t, l)) return false;
   const ids = t?.productIds ?? [], cats = t?.categories ?? [];
   if (!ids.length && !cats.length) return true;
   return ids.includes(l.productId) || (l.category !== undefined && cats.includes(l.category));
@@ -404,7 +429,7 @@ function run(promos: readonly Promotion[], lines: readonly PromoLine[], ctx: Pro
     if (!mine.length) continue;
     if (m.kind === "pwp") {
       // The spend is counted on everything else in the order, as it stands at this step; the unlocked items never count towards it.
-      const spent = w.lines.filter((l) => !qualifies(p.target, l)).reduce((n, l) => n + (w.net.get(l.key) ?? 0), 0);
+      const spent = w.lines.filter((l) => !qualifies(p.target, l) && !leftOut(p.target, l)).reduce((n, l) => n + (w.net.get(l.key) ?? 0), 0);
       if (spent < m.thresholdCents) continue;
       let left = p.maxPerOrder ?? Infinity;
       const alloc: Array<{ key: string; cents: number }> = [];
@@ -439,7 +464,7 @@ function run(promos: readonly Promotion[], lines: readonly PromoLine[], ctx: Pro
 
 /** Which promotions fire on a basket, what each takes off which line, and what is left. */
 export function evaluatePromotions(lines: readonly PromoLine[], promotions: readonly Promotion[], ctx: PromoContext): PromoResult {
-  const can = promotions.filter((p) => promotionRuns(p, ctx.at, ctx.timeZone) && (!p.memberOnly || ctx.member) && !ctx.exhausted?.has(p.id) && validatePromotion(p).length === 0);
+  const can = promotions.filter((p) => promotionRuns(p, ctx.at, ctx.timeZone) && (!p.memberOnly || ctx.member) && !ctx.exhausted?.has(p.id) && ruleProblems(p).length === 0);
   const total = (fs: Fired[]) => fs.reduce((n, f) => n + worth(f), 0);
   // The stackable set together, against each non-stackable promotion alone: the larger saving applies (Ruling 2). On a tie the stackable set stays.
   // A voucher promotion takes nothing off this order, so it never competes with the discounts: it is judged afterwards.
@@ -481,7 +506,7 @@ export function evaluatePromotions(lines: readonly PromoLine[], promotions: read
     offers: can.flatMap((p) => {
       if (p.mechanic.kind !== "pwp" || (!p.stackable && best.length > 0 && !best.some((f) => f.promotionId === p.id))) return [];
       const live = lines.filter((l) => l.qty > 0);
-      const spent = live.filter((l) => !qualifies(p.target, l)).reduce((n, l) => n + (out[l.key]?.netCents ?? 0), 0);
+      const spent = live.filter((l) => !qualifies(p.target, l) && !leftOut(p.target, l)).reduce((n, l) => n + (out[l.key]?.netCents ?? 0), 0);
       const taken = live.filter((l) => qualifies(p.target, l)).reduce((n, l) => n + l.qty, 0);
       const left = p.maxPerOrder === undefined ? null : Math.max(0, p.maxPerOrder - taken);
       return spent >= p.mechanic.thresholdCents && left !== 0 ? [{ promotionId: p.id, name: p.name, priceCents: p.mechanic.priceCents, left, productIds: p.target?.productIds ?? [], categories: p.target?.categories ?? [] }] : [];
@@ -502,18 +527,23 @@ export function toOrderPromos(r: PromoResult, promotions: readonly Promotion[]):
 
 /**
  * The promotions for a basket of order or bag lines. A free product a promotion added (`promoGift`) is left out of the basket, so it never
- * earns anything itself; `gifts` says which free products the basket should now carry.
+ * earns anything itself; `gifts` says which free products the basket should now carry. A line's take-away containers are product lines too,
+ * with their own product, category and price, so each promotion's own conditions decide about them (keys: packaging.ts `packLineKey`).
  */
 export function promotionsForBasket(
-  lines: ReadonlyArray<{ lineId: string; productId: string; unitCents: Cents; qty: number; promoGift?: string }>,
+  lines: ReadonlyArray<PackedLine & { lineId: string; productId: string; unitCents: Cents; promoGift?: string }>,
   promotions: readonly Promotion[] | undefined,
   categoryOf: (productId: string) => string | undefined,
   ctx: PromoContext,
 ): PromoResult & { gifts: Array<{ promotionId: string; productId: string; qty: number }> } {
-  const basket = lines.filter((l) => !l.promoGift && l.qty > 0).map((l) => ({ key: l.lineId, productId: l.productId, category: categoryOf(l.productId), unitCents: l.unitCents, qty: l.qty }));
+  const basket = productLines(lines.filter((l) => !l.promoGift && l.qty > 0)).map((l) => ({ key: l.lineId, productId: l.productId, category: categoryOf(l.productId), unitCents: l.unitCents, qty: l.qty }));
   const r = evaluatePromotions(basket, promotions ?? [], ctx);
   return { ...r, gifts: r.applied.flatMap((a) => (a.gifts ?? []).map((g) => ({ promotionId: a.promotionId, productId: g.productId, qty: g.qty }))) };
 }
+
+/** Order promotions whose line keys follow the lines to their order ids (a bag or quote that became an order). */
+export const rekeyPromos = <P extends { lines: Array<{ lineId: string; cents: Cents }>; setLineIds?: string[]; pickedLineId?: string }>(promos: readonly P[], idOf: (lineId: string) => string | undefined): P[] =>
+  promos.map((p) => ({ ...p, lines: p.lines.map((s) => ({ lineId: rekeyLine(s.lineId, idOf), cents: s.cents })), ...(p.setLineIds ? { setLineIds: p.setLineIds.map((k) => rekeyLine(k, idOf)) } : {}), ...(p.pickedLineId ? { pickedLineId: rekeyLine(p.pickedLineId, idOf) } : {}) }));
 
 /** A promotion from untrusted input, with only the fields the engine knows. Null when it has no usable shape; `validatePromotion` then says what is wrong with the rest. */
 export function cleanPromotion(x: unknown): Promotion | null {
@@ -536,7 +566,7 @@ export function cleanPromotion(x: unknown): Promotion | null {
     default: return null;
   }
   const t = (b.target ?? {}) as Record<string, unknown>;
-  const productIds = strs(t.productIds), categories = strs(t.categories);
+  const target = Object.fromEntries((["productIds", "categories", "exceptProductIds", "exceptCategories"] as const).flatMap((k) => { const v = strs(t[k]); return v.length ? [[k, v]] : []; })) as PromoTarget;
   const f = (b.funder ?? {}) as Record<string, unknown>;
   const fname = typeof f.name === "string" && f.name.trim() ? { name: f.name.trim().slice(0, 80) } : {};
   const funder: PromoFunder = f.kind === "supplier" ? { kind: "supplier", ...fname } : f.kind === "shared" ? { kind: "shared", supplierPct: num(f.supplierPct) ?? 0, ...fname } : { kind: "merchant" };
@@ -546,7 +576,7 @@ export function cleanPromotion(x: unknown): Promotion | null {
     name: String(b.name ?? "").trim().slice(0, 80),
     ...(typeof b.code === "string" && b.code.trim() ? { code: b.code.trim().slice(0, 40) } : {}),
     mechanic,
-    ...(productIds.length || categories.length ? { target: { ...(productIds.length ? { productIds } : {}), ...(categories.length ? { categories } : {}) } } : {}),
+    ...(Object.keys(target).length ? { target } : {}),
     ...(b.memberOnly === true ? { memberOnly: true } : {}),
     ...opt("maxPerOrder", num(b.maxPerOrder)), ...opt("maxPerCustomer", num(b.maxPerCustomer)), ...opt("maxTotal", num(b.maxTotal)),
     stackable: b.stackable !== false,
@@ -579,9 +609,16 @@ export const PROMO_EXAMPLES: ReadonlyArray<{ id: string; title: string; hint: st
 /**
  * The items a description points at (handbook S4: "buy 2 drinks get 1 free" proposes the drinks pool): the menu's categories whose name
  * shares a word with the description (drink and beverage count as the same word), and products named in full. Proposed only; the merchant
- * confirms them.
+ * confirms them. What follows "except" or "excluding" is proposed for the exclusion list instead ("10% off the whole bill except packaging").
  */
-export function proposeTarget(text: string, menu: ReadonlyArray<{ id: string; name: string; category?: string }>): { target: PromoTarget; names: string[] } | null {
+export function proposeTarget(text: string, menu: ReadonlyArray<{ id: string; name: string; category?: string }>): { target: PromoTarget; names: string[]; exceptNames?: string[] } | null {
+  const cut = /\b(?:except(?:\s+for)?|excluding|excludes?|but\s+not|not\s+including)\b/i.exec(text);
+  if (cut) {
+    const on = proposeTarget(text.slice(0, cut.index), menu), out = proposeTarget(text.slice(cut.index + cut[0].length), menu);
+    if (!out) return on;
+    const { productIds, categories } = out.target;
+    return { target: { ...on?.target, ...(productIds ? { exceptProductIds: productIds } : {}), ...(categories ? { exceptCategories: categories } : {}) }, names: on?.names ?? [], exceptNames: out.names };
+  }
   const SAME: Record<string, string> = { beverage: "drink", bev: "drink", snack: "snack", dessert: "dessert", sweet: "dessert" };
   const SKIP = new Set(["buy", "get", "free", "off", "for", "the", "and", "any", "half", "price", "spend", "from", "with", "bill", "whole", "each", "every", "percent", "all", "item", "items", "order", "one", "two", "three", "day", "pm", "am"]);
   const stem = (w: string) => { const s = w.length > 3 && w.endsWith("s") ? w.slice(0, -1) : w; return SAME[s] ?? s; };

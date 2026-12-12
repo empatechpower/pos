@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import QRCode from "qrcode";
 import { atBase } from "../base";
-import { ownUnits, packCents, packUnits, bySubcategory, subcategoryKey, cleanNote, defaultSelection, formatMoney, hasBuilder, menuFor, priceBuild, priceRange, quoteOrder, readableOn, resolveOptions, type BuildInput, type BusinessConfig, type Catalog, type ChosenOptionInput, type MenuEntry } from "@pos/core";
+import { linePacks, ownUnits, packCents, packUnits, bySubcategory, subcategoryKey, cleanNote, defaultSelection, formatMoney, hasBuilder, menuFor, priceBuild, priceRange, quoteOrder, readableOn, resolveOptions, type BuildInput, type BusinessConfig, type Catalog, type ChosenOptionInput, type MenuEntry } from "@pos/core";
 import { OptionSheet } from "./OptionSheet";
 import { BuilderSheet } from "./BuilderSheet";
 import { RollMoney } from "./RollMoney";
@@ -168,8 +168,8 @@ function KioskSession({ info, catalog, config }: { info: Info; catalog: Catalog;
   // Items sold by weight are weighed at the till only: not offered here.
   const menu = useMemo(() => menuFor(catalog, ctx).filter((m) => !m.byWeight), [catalog, info.outletId, info.outletName, channelId, !!member]);
   const byId = useMemo(() => new Map(menu.map((m) => [m.id, m])), [menu]);
-  const setOwn = (key: string, n: number) => setBag((cur) => cur.map((x) => (x.key === key ? { ...x, own: Math.max(0, Math.min(x.qty, n)) || undefined } : x)));
-  const items = bag.map((l) => ({ productId: l.productId, qty: l.qty, options: l.selection, ...(l.build ? { build: l.build } : {}), ...(l.note ? { note: l.note } : {}), ...(l.own ? { ownContainers: l.own } : {}) }));
+  const setOwn = (key: string, part: string | undefined, n: number) => setBag((cur) => cur.map((x) => (x.key !== key ? x : part ? { ...x, ownParts: { ...x.ownParts, [part]: Math.max(0, n) } } : { ...x, own: Math.max(0, Math.min(x.qty, n)) || undefined })));
+  const items = bag.map((l) => ({ productId: l.productId, qty: l.qty, options: l.selection, ...(l.build ? { build: l.build } : {}), ...(l.note ? { note: l.note } : {}), ...(l.own ? { ownContainers: l.own } : {}), ...(l.ownParts ? { ownContainerParts: l.ownParts } : {}) }));
   // Points and a coupon, for a signed-in member (handover 4.2). The core applies them in the shop's order: the coupon off the items first,
   // points paid at the end, and usable points capped at items + service charge (never the deposit).
   const chosenCoupon = member?.coupons.find((c) => c.id === couponId) ?? null;
@@ -560,13 +560,20 @@ function KioskSession({ info, catalog, config }: { info: Info; catalog: Catalog;
                     <small>{formatMoney(pl?.unitCents ?? m.priceCents)} {tx("each")}</small>
                     {m.options?.length || l.build ? <small className="k-edit">{tx("Change")}</small> : null}
                     {/* Take-away packaging: added by the system, with the choice to bring your own container (never on delivery). */}
-                    {pl?.pack && packUnits(pl) > 0 ? <small>{pl.pack.name} × {packUnits(pl)}{packCents(pl) > 0 ? ` · +${formatMoney(packCents(pl))}` : ""}</small> : null}
-                    {pl?.pack && !pl.pack.fixed ? (
-                      <small style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 4 }} onClick={(e) => e.stopPropagation()}>
-                        {tx("Bring your own container")}
-                        <span className="k-step"><button aria-label={`${tx("Bring your own container")} −`} disabled={ownUnits(pl) <= 0} onClick={() => setOwn(l.key, ownUnits(pl) - 1)}>−</button><span>{ownUnits(pl)}</span><button aria-label={`${tx("Bring your own container")} +`} disabled={ownUnits(pl) >= l.qty} onClick={() => setOwn(l.key, ownUnits(pl) + 1)}>+</button></span>
-                      </small>
-                    ) : null}
+                    {(pl ? linePacks(pl) : []).map((s) => {
+                      const of = s.item ? `${s.item}: ` : "", cents = packCents({ qty: s.qty, pack: s.pack }), own = ownUnits(s), byo = `${of}${tx("Bring your own container")}`;
+                      return (
+                        <Fragment key={s.pack.part ?? ""}>
+                          {packUnits(s) > 0 ? <small>{of}{s.pack.name} × {packUnits(s)}{cents > 0 ? ` · +${formatMoney(cents)}` : ""}</small> : null}
+                          {!s.pack.fixed ? (
+                            <small style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 4 }} onClick={(e) => e.stopPropagation()}>
+                              {byo}
+                              <span className="k-step"><button aria-label={`${byo} −`} disabled={own <= 0} onClick={() => setOwn(l.key, s.pack.part, own - 1)}>−</button><span>{own}</span><button aria-label={`${byo} +`} disabled={own >= s.qty} onClick={() => setOwn(l.key, s.pack.part, own + 1)}>+</button></span>
+                            </small>
+                          ) : null}
+                        </Fragment>
+                      );
+                    })}
                   </div>
                   <div className="k-step"><button aria-label="−" onClick={() => (l.build ? addBuild(m, l.build, -1, l.note) : addLine(m, l.selection, -1, l.note))}>−</button><span>{l.qty}</span><button aria-label="+" onClick={() => (l.build ? addBuild(m, l.build, 1, l.note) : addLine(m, l.selection, 1, l.note))}>+</button></div>
                   <span className="k-line-price"><RollMoney cents={(pl?.unitCents ?? m.priceCents) * l.qty} /></span>

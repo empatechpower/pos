@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { CELL_SEP, PART_SEP, optionPriceKey, subcategoryKey, validateCatalog, variantAxes, withComboAvailability, type BuilderSpec, type Catalog, type Channel, type ChannelKind, type OptionGroup, type PricebookAssignment, type PriceChange, type PriceOverride, type PriceZone, type Product, type TaxGroup, type TaxRule, validateTax, type ProductStock, type Promotion, validatePromotion } from "@pos/core";
+import { SET_PACKAGING, setPackagingOf, type SetPackaging, CELL_SEP, PART_SEP, optionPriceKey, subcategoryKey, validateCatalog, variantAxes, withComboAvailability, type BuilderSpec, type Catalog, type Channel, type ChannelKind, type OptionGroup, type PricebookAssignment, type PriceChange, type PriceOverride, type PriceZone, type Product, type TaxGroup, type TaxRule, validateTax, type ProductStock, type Promotion, validatePromotion } from "@pos/core";
 import { MAX_IMAGE_BYTES, sniffImage } from "./brand.js";
 import type pg from "pg";
 import type { Db } from "./db/pool.js";
@@ -95,7 +95,7 @@ export class PgCatalogStore implements CatalogStore {
     const m = this.merchantId;
     const [meta, products, books, prices, channels, assigns, offs, catNames, zoneRows, zoneOutlets, zoneBooks, overrideRows, changeRows, promoRows, outletDates, taxGroupRows, taxRuleRows, optionPriceRows] = await Promise.all([
       q.query("SELECT version, default_pricebook_id FROM catalog_meta WHERE merchant_id=$1", [m]),
-      q.query("SELECT barcode,id,name,category,subcategory,sold_out,points_exempt,description,alt_name,options,image_version,bcrs,bcrs_units,names,builder,tax_inclusive,tax_group,stock,by_weight,packaging_product_id,containers_per_unit,system_managed,extract(epoch from sell_from)*1000 AS sell_from_ms,extract(epoch from sell_until)*1000 AS sell_until_ms FROM products WHERE merchant_id=$1 ORDER BY sort", [m]),
+      q.query("SELECT barcode,id,name,category,subcategory,sold_out,points_exempt,description,alt_name,options,image_version,bcrs,bcrs_units,names,builder,tax_inclusive,tax_group,stock,by_weight,packaging_product_id,containers_per_unit,system_managed,set_packaging,extract(epoch from sell_from)*1000 AS sell_from_ms,extract(epoch from sell_until)*1000 AS sell_until_ms FROM products WHERE merchant_id=$1 ORDER BY sort", [m]),
       q.query("SELECT id,name,missing FROM pricebooks WHERE merchant_id=$1 ORDER BY name", [m]),
       q.query("SELECT pricebook_id, product_id, price_cents, member_price_cents FROM pricebook_prices WHERE merchant_id=$1", [m]),
       q.query("SELECT id,name,kind,service_charge,active,commission_rate_pct FROM channels WHERE merchant_id=$1 ORDER BY sort", [m]),
@@ -172,6 +172,7 @@ export class PgCatalogStore implements CatalogStore {
           ...(p.by_weight ? { byWeight: true } : {}),
           ...(p.packaging_product_id ? { packagingProductId: p.packaging_product_id as string, ...(Number(p.containers_per_unit) > 1 ? { containersPerUnit: Number(p.containers_per_unit) } : {}) } : {}),
           ...(p.system_managed ? { systemManaged: true } : {}),
+          ...(setPackagingOf(p.set_packaging) !== "set" ? { setPackaging: setPackagingOf(p.set_packaging) } : {}),
           ...(p.sell_from_ms !== null && p.sell_from_ms !== undefined ? { sellFrom: Number(p.sell_from_ms) } : {}),
           ...(p.sell_until_ms !== null && p.sell_until_ms !== undefined ? { sellUntil: Number(p.sell_until_ms) } : {}),
           ...(datesBy.get(p.id) ? { outletSell: datesBy.get(p.id)! } : {}),
@@ -499,7 +500,7 @@ export class PgCatalogStore implements CatalogStore {
       const m = this.merchantId;
       const problems = validatePromotion(p);
       if (problems.length) throw new ChangeError(problems.join(" "));
-      const ids = [...(p.target?.productIds ?? []), ...(p.mechanic.kind === "bxgy" && p.mechanic.namedProductId ? [p.mechanic.namedProductId] : [])];
+      const ids = [...(p.target?.productIds ?? []), ...(p.target?.exceptProductIds ?? []), ...(p.mechanic.kind === "bxgy" && p.mechanic.namedProductId ? [p.mechanic.namedProductId] : [])];
       if (ids.length) {
         const known = new Set((await c.query("SELECT id FROM products WHERE merchant_id=$1 AND id = ANY($2)", [m, ids])).rows.map((r) => r.id as string));
         const gone = ids.filter((x) => !known.has(x));
@@ -583,7 +584,7 @@ export class PgCatalogStore implements CatalogStore {
     });
   }
 
-  upsertProduct(p: { id?: string; name: string; category: string; subcategory?: string | null; soldOut?: boolean; pointsExempt?: boolean; bcrs?: boolean; priceCents?: number; description?: string; altName?: string; names?: Record<string, string>; builder?: BuilderSpec | null; taxInclusive?: boolean | null; taxGroup?: string | null; stock?: ProductStock | null; options?: OptionGroup[]; byWeight?: boolean; bcrsUnits?: number; sellFrom?: number | null; sellUntil?: number | null; /** Take-away packaging: the container this item is packed in (null = none), how many go with one, and whether this product is itself a container. */ packagingProductId?: string | null; containersPerUnit?: number; systemManaged?: boolean }) {
+  upsertProduct(p: { id?: string; name: string; category: string; subcategory?: string | null; soldOut?: boolean; pointsExempt?: boolean; bcrs?: boolean; priceCents?: number; description?: string; altName?: string; names?: Record<string, string>; builder?: BuilderSpec | null; taxInclusive?: boolean | null; taxGroup?: string | null; stock?: ProductStock | null; options?: OptionGroup[]; byWeight?: boolean; bcrsUnits?: number; sellFrom?: number | null; sellUntil?: number | null; /** Take-away packaging: the container this item is packed in (null = none), how many go with one, and whether this product is itself a container. */ packagingProductId?: string | null; containersPerUnit?: number; systemManaged?: boolean; /** A set: its own container, its parts' containers, or both. */ setPackaging?: SetPackaging }) {
     return this.change(async (c) => {
       const m = this.merchantId;
       const id = p.id ?? shortId("item");
@@ -640,6 +641,10 @@ export class PgCatalogStore implements CatalogStore {
       if (p.containersPerUnit !== undefined) {
         if (!Number.isInteger(p.containersPerUnit) || p.containersPerUnit < 1 || p.containersPerUnit > 20) throw new ChangeError("containers in each must be a whole number from 1 to 20");
         await c.query("UPDATE products SET containers_per_unit=$3 WHERE merchant_id=$1 AND id=$2", [m, id, p.containersPerUnit]);
+      }
+      if (p.setPackaging !== undefined) {
+        if (!SET_PACKAGING.includes(p.setPackaging)) throw new ChangeError("a set carries its own container (set), its parts' containers (parts), or both");
+        await c.query("UPDATE products SET set_packaging=$3 WHERE merchant_id=$1 AND id=$2", [m, id, p.setPackaging]);
       }
       // Seasonal dates: sent = set (null clears), not sent = left as they are. The end must come after the start.
       if (p.sellFrom !== undefined) await c.query("UPDATE products SET sell_from=$3 WHERE merchant_id=$1 AND id=$2", [m, id, p.sellFrom === null ? null : new Date(p.sellFrom)]);
@@ -789,9 +794,9 @@ export class PgCatalogStore implements CatalogStore {
       // Stock: a recipe's ingredients come with it; an item counted as itself (its own stock item) starts uncounted.
       const stock = src.stock && (src.stock as ProductStock).basis !== "finished" ? src.stock : null;
       await c.query(
-        `INSERT INTO products (merchant_id,id,name,category,sold_out,points_exempt,sort,description,options,image_version,bcrs,builder,tax_inclusive,tax_group,stock,by_weight,sell_from,sell_until,bcrs_units,subcategory,packaging_product_id,containers_per_unit,system_managed)
-         VALUES ($1,$2,$3,$4,false,$5,$6,$7,$8::jsonb,$9,$10,$11::jsonb,$12,$13,$14::jsonb,$15,$16,$17,$18,$19,$20,$21,$22)`,
-        [m, id, name, src.category, src.points_exempt, src.sort, src.description, options ? JSON.stringify(options) : null, src.image_version, src.bcrs, src.builder ? JSON.stringify(src.builder) : null, src.tax_inclusive, src.tax_group, stock ? JSON.stringify(stock) : null, src.by_weight, src.sell_from, src.sell_until, src.bcrs_units ?? 1, src.subcategory ?? null, src.packaging_product_id ?? null, src.containers_per_unit ?? 1, src.system_managed ?? false],
+        `INSERT INTO products (merchant_id,id,name,category,sold_out,points_exempt,sort,description,options,image_version,bcrs,builder,tax_inclusive,tax_group,stock,by_weight,sell_from,sell_until,bcrs_units,subcategory,packaging_product_id,containers_per_unit,system_managed,set_packaging)
+         VALUES ($1,$2,$3,$4,false,$5,$6,$7,$8::jsonb,$9,$10,$11::jsonb,$12,$13,$14::jsonb,$15,$16,$17,$18,$19,$20,$21,$22,$23)`,
+        [m, id, name, src.category, src.points_exempt, src.sort, src.description, options ? JSON.stringify(options) : null, src.image_version, src.bcrs, src.builder ? JSON.stringify(src.builder) : null, src.tax_inclusive, src.tax_group, stock ? JSON.stringify(stock) : null, src.by_weight, src.sell_from, src.sell_until, src.bcrs_units ?? 1, src.subcategory ?? null, src.packaging_product_id ?? null, src.containers_per_unit ?? 1, src.system_managed ?? false, src.set_packaging ?? "set"],
       );
       if (src.image_version) await c.query("INSERT INTO product_images (merchant_id,product_id,bytes,type,version) SELECT merchant_id,$3,bytes,type,version FROM product_images WHERE merchant_id=$1 AND product_id=$2", [m, fromId, id]);
       const prices = (await c.query("SELECT pricebook_id, price_cents, member_price_cents FROM pricebook_prices WHERE merchant_id=$1 AND product_id=$2", [m, fromId])).rows;

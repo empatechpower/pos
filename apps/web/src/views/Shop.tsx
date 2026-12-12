@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ownUnits, packCents, packUnits, upsellOffers, type UpsellOffer, bySubcategory, subcategoryKey, buildTicketLines, couponWorth, cleanNote, comboSaving, defaultSelection, formatMoney, hasBuilder, isCombo, menuFor, optionLines, priceBuild, priceRange, quoteOrder, readableOn, resolveOptions, type BuildInput, type BusinessConfig, type Catalog, type ChosenOptionInput, type MenuEntry, type ShopStatus } from "@pos/core";
+import { couponLines, linePacks, withOwn, withOwnParts, type ChosenOption, ownUnits, packCents, packUnits, upsellOffers, type UpsellOffer, bySubcategory, subcategoryKey, buildTicketLines, couponWorth, cleanNote, comboSaving, defaultSelection, formatMoney, hasBuilder, isCombo, menuFor, optionLines, priceBuild, priceRange, quoteOrder, readableOn, resolveOptions, type BuildInput, type BusinessConfig, type Catalog, type ChosenOptionInput, type MenuEntry, type ShopStatus } from "@pos/core";
 import { OptionSheet } from "./OptionSheet";
 import { BuilderSheet } from "./BuilderSheet";
 import { RollMoney } from "./RollMoney";
@@ -79,6 +79,8 @@ export interface BagLine {
   build?: BuildInput;
   /** Take-away: units the customer brings their own container for. */
   own?: number;
+  /** The same for a set's parts that carry containers of their own, by part. */
+  ownParts?: Record<string, number>;
 }
 
 const LS_LAST = "shop.lastOrder";
@@ -786,7 +788,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
 
   useEffect(() => { if (screen === "payment" && member && (member.creditCents ?? 0) >= shownTotal && payMethod === "counter") setPayMethod("credit"); }, [screen]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (!usePoints) { setPointsPts(null); setPEdit(false); setPEditAmt(false); } }, [usePoints]);
-  const items = bag.map((l) => ({ productId: l.productId, qty: l.qty, options: l.selection, ...(l.build ? { build: l.build } : {}), ...(l.note ? { note: l.note } : {}), ...(l.own ? { ownContainers: l.own } : {}) }));
+  const items = bag.map((l) => ({ productId: l.productId, qty: l.qty, options: l.selection, ...(l.build ? { build: l.build } : {}), ...(l.note ? { note: l.note } : {}), ...(l.own ? { ownContainers: l.own } : {}), ...(l.ownParts ? { ownContainerParts: l.ownParts } : {}) }));
   const count = bag.reduce((n, l) => n + l.qty, 0);
   // Rewards (points, coupons, stamps) can be switched off for a shop. Then none of their screens or wording shows.
   const rewardsOn = config.rewards.pointsEnabled || config.rewards.welcomeVoucherCents > 0 || config.rewards.stampCard.enabled;
@@ -801,7 +803,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
   const itemsSubtotal = preview?.ok ? preview.priced.subtotal : 0;
   // A coupon only counts once the items alone reach its minimum spend.
   // A voucher for named items comes off those items only: it is worth what they cost in this order, and nothing when none is in it.
-  const worthOf = (c: CouponView) => couponWorth(c, preview?.ok ? preview.lines.map((l) => ({ productId: l.productId, category: catalog.products.find((p) => p.id === l.productId)?.category, cents: l.unitCents * l.qty })) : []);
+  const worthOf = (c: CouponView) => couponWorth(c, preview?.ok ? couponLines(preview.lines, catalog) : []);
   const usable = (c: CouponView) => itemsSubtotal >= c.minSpendCents && worthOf(c).amountCents > 0;
   const chosenOk = !!chosen && usable(chosen);
   useEffect(() => {
@@ -1127,12 +1129,10 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
     </>
   );
   /** Take-away packaging on a line: the container the shop adds by itself, and the units the customer brings their own for (never on delivery). */
-  const packView = (m: MenuEntry, l: BagLine) => {
-    if (!m.pack) return null;
-    const line = { qty: l.qty, pack: { ...m.pack, own: m.pack.fixed ? 0 : Math.min(l.own ?? 0, l.qty) } };
-    return { name: m.pack.name, fixed: !!m.pack.fixed, units: packUnits(line), own: ownUnits(line), cents: packCents(line) };
-  };
-  const setOwn = (l: BagLine, n: number) => { setBag((cur) => cur.map((x) => (x.key === l.key ? { ...x, own: Math.max(0, Math.min(x.qty, n)) || undefined } : x))); setAgreed(null); };
+  const packView = (m: MenuEntry, l: BagLine, options: ChosenOption[] = []) =>
+    linePacks({ qty: l.qty, ...(m.pack ? { pack: withOwn(m.pack, Math.min(l.own ?? 0, l.qty)) } : {}), options: withOwnParts(options, l.qty, l.ownParts) })
+      .map((s) => ({ part: s.pack.part, of: s.item ? `${s.item}: ` : "", name: s.pack.name, fixed: !!s.pack.fixed, qty: s.qty, units: packUnits(s), own: ownUnits(s), cents: packCents({ qty: s.qty, pack: s.pack }) }));
+  const setOwn = (l: BagLine, part: string | undefined, n: number) => { setBag((cur) => cur.map((x) => (x.key !== l.key ? x : part ? { ...x, ownParts: { ...x.ownParts, [part]: Math.max(0, n) } } : { ...x, own: Math.max(0, Math.min(x.qty, n)) || undefined }))); setAgreed(null); };
   const lineView = (l: BagLine) => {
     const m = byId.get(l.productId);
     if (m && l.build && hasBuilder(m.builder)) {
@@ -1142,7 +1142,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
     }
     const r = m ? resolveOptions(m.options, l.selection) : null;
     if (!m || !r?.ok) return null;
-    return { m, r, pack: packView(m, l), lineCents: (m.priceCents + r.extraCents) * l.qty, opts: optionLines(r.options).join(" · "), note: l.note ? `${tx("Special request")}: ${l.note}` : "" };
+    return { m, r, pack: packView(m, l, r.options), lineCents: (m.priceCents + r.extraCents) * l.qty, opts: optionLines(r.options).join(" · "), note: l.note ? `${tx("Special request")}: ${l.note}` : "" };
   };
   const itemRows = (thumbs: boolean) =>
     bag.map((l) => {
@@ -1151,7 +1151,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
       const img = photo(v.m) ?? b.heroUrl;
       return (
         <div className="sum-row" key={l.key}>
-          <span className="k with-thumb">{thumbs && img && <img className="status-thumb" src={img} alt="" />}<span>{itemName(v.m)} × {l.qty}{v.opts && <small className="muted" style={{ display: "block" }}>{v.opts}</small>}{v.note && <small className="muted" style={{ display: "block" }}>{v.note}</small>}{v.pack && v.pack.units > 0 && <small className="muted" style={{ display: "block" }}>{v.pack.name} × {v.pack.units}{v.pack.cents > 0 ? ` · +${formatMoney(v.pack.cents)}` : ""}</small>}{v.pack && v.pack.own > 0 && <small className="muted" style={{ display: "block" }}>{tx("Bring your own container")} × {v.pack.own}</small>}</span></span>
+          <span className="k with-thumb">{thumbs && img && <img className="status-thumb" src={img} alt="" />}<span>{itemName(v.m)} × {l.qty}{v.opts && <small className="muted" style={{ display: "block" }}>{v.opts}</small>}{v.note && <small className="muted" style={{ display: "block" }}>{v.note}</small>}{v.pack.map((p) => <Fragment key={p.part ?? ""}>{p.units > 0 && <small className="muted" style={{ display: "block" }}>{p.of}{p.name} × {p.units}{p.cents > 0 ? ` · +${formatMoney(p.cents)}` : ""}</small>}{p.own > 0 && <small className="muted" style={{ display: "block" }}>{p.of}{tx("Bring your own container")} × {p.own}</small>}</Fragment>)}</span></span>
           <span className="v"><RollMoney cents={v.lineCents} /></span>
         </div>
       );
@@ -1727,13 +1727,17 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
                 {(v.opts || !v.note) && <p className="bag-desc">{v.opts || v.m.description || v.m.category}</p>}
                 {v.note && <p className="bag-desc bag-note">{v.note}</p>}
                 <div className="bag-pricerow">{coveredLines.has(l.key) ? <><RollMoney cents={0} /> <span className="orig-pill" aria-label={`${tx("Original price")} ${formatMoney(v.lineCents)}`}>{formatMoney(v.lineCents)}</span></> : <RollMoney cents={v.lineCents} />}</div>
-                {v.pack && v.pack.units > 0 && <p className="bag-desc">{v.pack.name} × {v.pack.units}{v.pack.cents > 0 ? ` · +${formatMoney(v.pack.cents)}` : ""}</p>}
-                {v.pack && !v.pack.fixed && (
-                  <div className="bag-desc" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <span>{tx("Bring your own container")}</span>
-                    <span className="sc-step"><button className="minus" aria-label={`${tx("Bring your own container")}: −`} disabled={v.pack.own <= 0} onClick={() => setOwn(l, v.pack!.own - 1)}>−</button><b>{v.pack.own}</b><button className="plus" aria-label={`${tx("Bring your own container")}: +`} disabled={v.pack.own >= l.qty} onClick={() => setOwn(l, v.pack!.own + 1)}>+</button></span>
-                  </div>
-                )}
+                {v.pack.map((p) => (
+                  <Fragment key={p.part ?? ""}>
+                    {p.units > 0 && <p className="bag-desc">{p.of}{p.name} × {p.units}{p.cents > 0 ? ` · +${formatMoney(p.cents)}` : ""}</p>}
+                    {!p.fixed && (
+                      <div className="bag-desc" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <span>{p.of}{tx("Bring your own container")}</span>
+                        <span className="sc-step"><button className="minus" aria-label={`${p.of}${tx("Bring your own container")}: −`} disabled={p.own <= 0} onClick={() => setOwn(l, p.part, p.own - 1)}>−</button><b>{p.own}</b><button className="plus" aria-label={`${p.of}${tx("Bring your own container")}: +`} disabled={p.own >= p.qty} onClick={() => setOwn(l, p.part, p.own + 1)}>+</button></span>
+                      </div>
+                    )}
+                  </Fragment>
+                ))}
                 <button className="shop-link bag-remove" aria-label={`${tx("Remove")} ${v.m.name}`} onClick={() => removeLine(l)}>{tx("Remove")}</button>
               </div>
               <div className="sc-act sc-act-col"><button className="sc-edit" aria-label={`Edit ${v.m.name}`} onClick={() => setEditing(l)}>{t("edit", "Edit")}</button><span className="sc-step"><button className="minus" aria-label={`Fewer ${v.m.name}`} onClick={() => bump(l, -1)}>−</button><b>{l.qty}</b><button className="plus" aria-label={`More ${v.m.name}`} onClick={() => bump(l, 1)}>+</button></span></div>
@@ -2510,7 +2514,7 @@ function Status({ orderId, info }: { orderId: string; info: Info }) {
         <div className="e2e-card">
           <h3>{t("itemsCardT", "Items")}</h3>
           {o.items.map((i, n) => (
-            <div key={n} className="sum-row"><span className="k">{i.name} × {i.qty}{i.options.length > 0 && <small className="muted" style={{ display: "block" }}>{i.options.join(" · ")}</small>}{i.packaging?.map((x) => <small key={x} className="muted" style={{ display: "block" }}>{x}{i.packagingCents && !x.startsWith("Bring") ? ` · +${formatMoney(i.packagingCents)}` : ""}</small>)}</span><span className="v"><RollMoney cents={i.qty * i.unitCents} /></span></div>
+            <div key={n} className="sum-row"><span className="k">{i.name} × {i.qty}{i.options.length > 0 && <small className="muted" style={{ display: "block" }}>{i.options.join(" · ")}</small>}{i.packaging?.length ? <small className="muted" style={{ display: "block" }}>{i.packaging.join(" · ")}{i.packagingCents ? ` · +${formatMoney(i.packagingCents)}` : ""}</small> : null}</span><span className="v"><RollMoney cents={i.qty * i.unitCents} /></span></div>
           ))}
           <div className="sum-row grand"><span className="k">{t("total", "Total")}</span><span className="v">{formatMoney(o.totalCents)}</span></div>
         </div>

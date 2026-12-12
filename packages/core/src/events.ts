@@ -1,5 +1,5 @@
 import { cleanWeight, type LineWeight } from "./weight.js";
-import { cleanPack, type LinePack } from "./packaging.js";
+import { cleanPack, productLines, promoShares, withOwn, type LinePack } from "./packaging.js";
 import { staffDiscountCents, type StaffDiscount } from "./discounts.js";
 import { CUSTOM_TENDER_ID, cleanTenderName, recordedTender } from "./tenders.js";
 import type { BusinessConfig } from "./config.js";
@@ -57,7 +57,7 @@ export type OrderEventBody =
   | { type: "PointsRedeemed"; points: number }
   | { type: "ItemAdded"; lineId: string; productId: string; name: string; /** The item's barcode or SKU when it had one, as the receipt prints it before the name. */ sku?: string; /** includes the price of any options */ unitCents: Cents; qty: number; /** Table service: 1 = Starter, 2 = Main, 3 = Dessert. The kitchen gets it when that course is fired. Missing = no course, goes out at once. */ course?: number; /** The seat it was ordered for (split by seat). */ seat?: number; /** Moved here from a table that was merged in: the kitchen already has it, so it is not printed again. */ carried?: boolean; /** Sold through another dining channel than the order's (its price came from that channel's pricebook). */ channelId?: string; channelName?: string; /** Whether that other channel carries the service charge (the line then follows it, not the order). */ serviceCharge?: boolean; /** Held back from the kitchen until it is fired by hand, whatever its course (an exception to the course order). */ hold?: boolean; bcrs?: boolean; /** Containers in one of the item (a 6-pack = 6), each charged the deposit. Missing = 1. */ bcrsUnits?: number; /** A free product a promotion added at 0: the promotion's id. */ promoGift?: string; pointsExempt?: boolean; taxInclusive?: boolean; taxGroup?: string; options?: ChosenOption[]; /** Build-your-own: the frozen structured build. */ build?: StoredBuild; /** Sold by weight: the weight and the price per kg (the line is quantity 1 at the weighed price). */ weight?: LineWeight; /** Take-away packaging the system attached: the container product, frozen at the sale (packaging.ts). */ pack?: LinePack }
   /** How many units of a line the customer brings their own container for (0 = none). The shop's containers follow. */
-  | { type: "OwnContainersSet"; lineId: string; units: number; byName?: string }
+  | { type: "OwnContainersSet"; lineId: string; units: number; /** On a set: the part it is for ("group:choice"); left out = the line's own container. */ part?: string; byName?: string }
   | { type: "ItemQtySet"; lineId: string; qty: number }
   /** The kitchen is told to start this course (table service). Lines with a later course wait. */
   | { type: "CourseFired"; course: number; byName?: string }
@@ -193,8 +193,8 @@ export interface OrderLine extends PricedLine {
   servedAt?: number;
   /** Sold by weight: grams, price per kg, and whether the weight was typed (weight.ts). */
   weight?: LineWeight;
-  /** How many times the bring-your-own count was changed after the line was added: a change after the kitchen has it prints a correction. */
-  packRev?: number;
+  /** Kitchen tickets only (never stored): the own container of the set this part belongs to, carried once by its first part. */
+  setPack?: { name: string; qty: number; pack: LinePack };
   /** Taken off after it was sent: why, and who allowed it. Its quantity is then 0, so it is in no total and off the kitchen screen. */
   voided?: { reason: string; approvedByName: string; at: number; qty: number };
   /** When it reached the kitchen: added (not held), released from hold, or its course fired. Groups later additions into their own ticket. */
@@ -320,7 +320,7 @@ export function reduceOrder(orderId: string, events: readonly OrderEvent[]): Ord
     switch (e.type) {
       case "ItemAdded": {
         if (state.lines.some((l) => l.lineId === e.lineId)) break;
-        state.lines.push({ lineId: e.lineId, productId: e.productId, name: e.name, ...(typeof e.sku === "string" && e.sku ? { sku: e.sku.slice(0, 40) } : {}), ...(e.channelId && typeof e.serviceCharge === "boolean" ? { serviceCharge: e.serviceCharge } : {}), unitCents: e.unitCents, qty: e.qty, bcrs: e.bcrs, ...(e.bcrs && containersPer(e.bcrsUnits) > 1 ? { bcrsUnits: containersPer(e.bcrsUnits) } : {}), ...(typeof e.promoGift === "string" && e.promoGift ? { promoGift: e.promoGift } : {}), pointsExempt: e.pointsExempt, ...(e.taxInclusive !== undefined ? { taxInclusive: e.taxInclusive } : {}), ...(e.taxGroup ? { taxGroup: e.taxGroup } : {}), ...(e.build ? { build: e.build } : {}), ...(e.course ? { course: e.course } : {}), ...(e.seat ? { seat: e.seat } : {}), ...(e.carried ? { carried: true } : {}), ...(e.channelId ? { channelId: e.channelId, ...(e.channelName ? { channelName: e.channelName } : {}) } : {}), ...(e.hold ? { held: true } : {}), ...(cleanWeight(e.weight) ? { weight: cleanWeight(e.weight)! } : {}), ...(cleanPack(e.pack) ? { pack: cleanPack(e.pack)! } : {}), options: e.options });
+        state.lines.push({ lineId: e.lineId, productId: e.productId, name: e.name, ...(typeof e.sku === "string" && e.sku ? { sku: e.sku.slice(0, 40) } : {}), ...(e.channelId && typeof e.serviceCharge === "boolean" ? { serviceCharge: e.serviceCharge } : {}), unitCents: e.unitCents, qty: e.qty, bcrs: e.bcrs, ...(e.bcrs && containersPer(e.bcrsUnits) > 1 ? { bcrsUnits: containersPer(e.bcrsUnits) } : {}), ...(typeof e.promoGift === "string" && e.promoGift ? { promoGift: e.promoGift } : {}), pointsExempt: e.pointsExempt, ...(e.taxInclusive !== undefined ? { taxInclusive: e.taxInclusive } : {}), ...(e.taxGroup ? { taxGroup: e.taxGroup } : {}), ...(e.build ? { build: e.build } : {}), ...(e.course ? { course: e.course } : {}), ...(e.seat ? { seat: e.seat } : {}), ...(e.carried ? { carried: true } : {}), ...(e.channelId ? { channelId: e.channelId, ...(e.channelName ? { channelName: e.channelName } : {}) } : {}), ...(e.hold ? { held: true } : {}), ...(cleanWeight(e.weight) ? { weight: cleanWeight(e.weight)! } : {}), ...(cleanPack(e.pack) ? { pack: cleanPack(e.pack)! } : {}), options: e.options?.some((o) => o.pack) ? e.options.map(({ pack, ...o }) => { const c = cleanPack(pack); return c ? { ...o, pack: c } : o; }) : e.options });
         if (!e.carried && !e.hold) { state.lastSentAt = e.ts; state.lines[state.lines.length - 1]!.sentAt = e.ts; }
         break;
       }
@@ -331,10 +331,15 @@ export function reduceOrder(orderId: string, events: readonly OrderEvent[]): Ord
       }
       case "OwnContainersSet": {
         const l = state.lines.find((x) => x.lineId === e.lineId);
-        if (!l?.pack || l.pack.fixed || !Number.isInteger(e.units) || e.units < 0) break;
-        const { own: _was, ...rest } = l.pack;
-        l.pack = e.units > 0 ? { ...rest, own: e.units } : rest;
-        l.packRev = (l.packRev ?? 0) + 1;
+        if (!l || !Number.isInteger(e.units) || e.units < 0) break;
+        if (e.part) {
+          const o = l.options?.find((x) => x.pack?.part === e.part);
+          if (!o?.pack || o.pack.fixed) break;
+          l.options = l.options!.map((x) => (x === o ? { ...o, pack: { ...withOwn(o.pack!, e.units), rev: (o.pack!.rev ?? 0) + 1 } } : x)); // a new list: the event's own is never changed
+        } else {
+          if (!l.pack || l.pack.fixed) break;
+          l.pack = { ...withOwn(l.pack, e.units), rev: (l.pack.rev ?? 0) + 1 };
+        }
         break;
       }
       case "PaymentRecorded": {
@@ -569,7 +574,7 @@ function frozenPricing(state: Pick<OrderState, "taxOn" | "serviceRate">, p: Busi
 /** What the order's promotions take off: each line's share counts only while the line is still on the order, and never more than the line. */
 export function orderPromoCents(state: Pick<OrderState, "lines" | "promos">): Cents {
   if (!state.promos?.length) return 0;
-  const left = new Map(state.lines.filter((l) => l.qty > 0).map((l) => [l.lineId, l.unitCents * l.qty]));
+  const left = new Map(productLines(state.lines.filter((l) => l.qty > 0)).map((l) => [l.lineId, l.unitCents * l.qty]));
   let total = 0;
   for (const p of state.promos) for (const s of p.lines) {
     const take = Math.min(Math.max(0, s.cents), left.get(s.lineId) ?? 0);
@@ -584,7 +589,11 @@ function withPromoShares(state: Pick<OrderState, "lines" | "promos">): OrderLine
   if (!state.promos?.length) return state.lines;
   const share = new Map<string, number>();
   for (const p of state.promos) for (const s of p.lines) share.set(s.lineId, (share.get(s.lineId) ?? 0) + Math.max(0, s.cents));
-  return state.lines.map((l) => (l.qty > 0 && share.get(l.lineId) ? { ...l, promoCents: Math.min(share.get(l.lineId)!, l.unitCents * l.qty) } : l));
+  return state.lines.map((l) => {
+    if (!(l.qty > 0)) return l;
+    const s = promoShares((k) => share.get(k), l.lineId, l);
+    return { ...l, ...s, ...(s.promoCents ? { promoCents: Math.min(s.promoCents, l.unitCents * l.qty) } : {}) };
+  });
 }
 
 export function orderTotals(state: OrderState, config: BusinessConfig): PriceResult {
