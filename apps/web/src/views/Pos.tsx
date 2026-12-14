@@ -20,7 +20,7 @@ import { DrawerDialog } from "../till/DrawerDialog";
 import { DiscountSheet, type DiscountChoice } from "./DiscountSheet";
 import { NoteSheet } from "./NoteSheet";
 import "../till/till.css";
-import { effUnit, optionsOf, packOf, packsOf, type BagLine, type BillDiscount, type HeldOrder, type TaxOff, type TillFee } from "../till/types";
+import { effUnit, heldSince, optionsOf, packOf, packsOf, type BagLine, type BillDiscount, type HeldOrder, type TaxOff, type TillFee } from "../till/types";
 import { askManager } from "../managerOk";
 import { WeighDialog } from "../till/WeighDialog";
 import { TicketPanel } from "../till/TicketPanel";
@@ -90,6 +90,8 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   const [clearPin, setClearPin] = useState("");
   const [clearBusy, setClearBusy] = useState(false);
   const [cancelAsk, setCancelAsk] = useState(false);
+  /** The held order someone asked to discard: the reason is asked for first. */
+  const [dropAsk, setDropAsk] = useState<string | null>(null);
   const [refundOpen, setRefundOpen] = useState(false);
   const [noteFor, setNoteFor] = useState<null | { scope: "line"; key: string } | { scope: "order" }>(null);
   useEffect(() => { try { localStorage.setItem(isTraining() ? "pos.bag.practice" : "pos.bag", JSON.stringify({ bag, billDiscounts, orderNote, orderId, fees, taxOff })); } catch { /* storage full: the order simply is not kept */ } }, [bag, billDiscounts, orderNote, orderId, fees, taxOff]);
@@ -142,7 +144,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
 
   // Direct PayNow QR: the order goes to the server first, then the server issues a QR for what is owed and confirms it from the bank's alert.
   const [qrReady, setQrReady] = useState(false);
-  const [qrPay, setQrPay] = useState<null | { orderId: string; keep?: boolean; paymentId: string; img: string; expiresAt: number; amountCents: number; name: string; paid: boolean; /** The paired Soundbox this payment was sent to, and whether it is showing it. */ terminal?: { name: string; shown: boolean } | null; ended?: boolean }>(null);
+  const [qrPay, setQrPay] = useState<null | { orderId: string; keep?: boolean; paymentId: string; img: string; expiresAt: number; amountCents: number; name: string; paid: boolean; /** The paired Soundbox this payment was sent to, and whether it is showing it. */ terminal?: { name: string; shown: boolean } | null; ended?: boolean; /** Vouchers already recorded on the order before this QR: the order is kept if the QR is abandoned. */ held?: string[] }>(null);
   const [qrBusy, setQrBusy] = useState(false);
   const paySound = usePaySound();
   const [clock, setClock] = useState(Date.now());
@@ -165,31 +167,42 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     return () => { window.clearInterval(tick); window.clearInterval(poll); };
   }, [qrPay?.paymentId, qrPay?.paid]);
 
-  async function askQr(orderId: string, keep = false): Promise<boolean> {
+  async function askQr(orderId: string, keep = qrPay?.orderId === orderId ? !!qrPay.keep : false, held: string[] = qrPay?.orderId === orderId ? qrPay.held ?? [] : []): Promise<boolean> {
     let r = await staffFetch("/api/payments/paynow/qr", { method: "POST", body: { orderId } });
     // The order may still be on its way to the server: send it again and retry once.
     if ("res" in r && r.res.status === 404) { await syncNow(); r = await staffFetch("/api/payments/paynow/qr", { method: "POST", body: { orderId } }); }
     if (!("res" in r) || !r.res.ok) { notify("Could not get a PayNow QR. Check the connection and the PayNow settings."); return false; }
     const j = (await r.res.json()) as { paymentId: string; payload: string; expiresAt: number; amountCents: number; displayName: string; terminal?: { name: string; shown: boolean } | null };
-    setQrPay({ orderId, keep, paymentId: j.paymentId, img: await QRCode.toDataURL(j.payload, { margin: 4, width: 520 }), expiresAt: j.expiresAt, amountCents: j.amountCents, name: j.displayName, paid: false, terminal: j.terminal ?? null });
+    setQrPay({ orderId, keep, ...(held.length ? { held } : {}), paymentId: j.paymentId, img: await QRCode.toDataURL(j.payload, { margin: 4, width: 520 }), expiresAt: j.expiresAt, amountCents: j.amountCents, name: j.displayName, paid: false, terminal: j.terminal ?? null });
     return true;
   }
   /** oid: the order the points and coupon were already spent against (cancelling it gives them back). */
   async function payWithQr(oid = orderId ?? newId()) {
     if (!bag.length || qrBusy || payLock.current) return;
     payLock.current = true; setQrBusy(true);
-    const keep = !!orderId; // a table's bill stays open if the QR is abandoned
-    await place(null, oid, true);
+    // Vouchers taken first are recorded on the order before the QR is asked for, so the QR is for what is left.
+    const pre = preTenders;
+    // A table's bill stays open if the QR is abandoned; so does an order that already holds vouchers (they are payments on it).
+    const keep = !!orderId || pre.length > 0;
+    const placed = await place(null, oid, true);
+    if (placed) for (const v of pre) await record(oid, { type: "PaymentRecorded", paymentId: newId(), method: "other", tender: v.tender, tenderName: v.tenderName, amountCents: v.amountCents, confirmed: true });
     await syncNow();
-    await askQr(oid, keep);
+    if (placed) await askQr(oid, keep, pre.map((v) => v.tenderName));
     setPayView(false);
     payLock.current = false; setQrBusy(false);
   }
   /** The customer is not paying by QR after all: cancel the order, or take cash instead. */
-  async function closeQr(how: "cancel" | "cash" | "paynow" | "done") {
+  async function closeQr(how: "cancel" | "back" | "cash" | "paynow" | "done") {
     if (!qrPay) return;
     if (how === "paynow" && !(await askConfirm({ title: "PayNow received?", message: `Have you seen ${formatMoney(qrPay.amountCents)} arrive in the bank account?`, ok: "Yes, received", cancel: "Not yet" }))) return;
     if (how === "cancel" && !qrPay.keep) await record(qrPay.orderId, { type: "StageSet", stage: "cancelled" });
+    // Backing out of a payment returns to the ticket as it was (Kickoff C6.3): an order that stays open comes back on screen, vouchers and all.
+    // "Back to the order" does the same for a new order: it stays open and unpaid, to be paid another way or added to.
+    if (how === "back" || (how === "cancel" && qrPay.keep)) {
+      const o = orders.find((x) => x.orderId === qrPay.orderId);
+      if (o && o.orderId !== orderId) loadOrder(o);
+      notify(qrPay.held?.length ? `Back on the order. ${qrPay.held.join(", ")} ${qrPay.held.length === 1 ? "is" : "are"} already on it: take the rest another way, or void the order and hand the voucher${qrPay.held.length === 1 ? "" : "s"} back.` : "Back on the order. Nothing on it has changed.");
+    }
     if (how === "paynow") await record(qrPay.orderId, { type: "PaymentRecorded", paymentId: newId(), method: "paynow", amountCents: qrPay.amountCents, confirmed: true });
     if (how === "cash") await record(qrPay.orderId, { type: "PaymentRecorded", paymentId: newId(), method: "cash", amountCents: qrPay.amountCents, confirmed: true });
     setQrPay(null);
@@ -220,15 +233,23 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   // Switching channel (or a price change arriving) reprices the bag; items the channel doesn't sell are dropped.
   useEffect(() => {
     setBag((cur) => {
+      const soldOutOptions: string[] = [];
       const next = cur.flatMap((l) => {
         if (l.sent || l.extra) return [l];
         const e = (l.channelId ? menuFor(catalog, { outletId: config.outletName, channelId: l.channelId }) : menu).find((m) => m.id === l.item.id);
         if (l.build) { const b = e && hasBuilder(e.builder) ? priceBuild(e.builder, l.build, e.priceCents, { ruleVersion: catalog.version }) : null; return e && b?.ok ? [{ ...l, item: e, stored: b, options: builtLines(b), unitCents: b.unitCents }] : []; }
         const r = e ? resolveOptions(e.options, l.selection) : null;
+        // An option on this line was just marked sold out: say which, so the cashier can offer something else.
+        if (e && r && !r.ok && r.error === "option_sold_out") {
+          const gone = l.selection.flatMap((x) => { const c = e.options?.find((g) => g.id === x.groupId)?.choices.find((y) => y.id === x.choiceId); return c?.soldOut ? [c.name] : []; });
+          soldOutOptions.push(`${e.name}${gone.length ? ` (${gone.join(", ")} sold out)` : " (an option is sold out)"}`);
+        }
         if (e && l.weight) return e.byWeight ? [{ ...l, item: e, unitCents: weighedPrice(l.weight.grams, e.priceCents) }] : [];
         return e && r?.ok ? [{ ...l, item: e, options: r.options, unitCents: e.priceCents + r.extraCents }] : [];
       });
-      if (next.length < cur.length) notify(`${cur.length - next.length} item(s) removed: not sold in ${channel.name}.`);
+      const dropped = cur.length - next.length - soldOutOptions.length;
+      if (soldOutOptions.length) notify(`Taken off the ticket: ${soldOutOptions.join("; ")}. Add it again with another choice.`);
+      if (dropped > 0) notify(`${dropped} item(s) removed: not sold in ${channel.name}.`);
       return next.length === cur.length && next.every((l, i) => l.unitCents === cur[i]!.unitCents && l.item.pricebookId === cur[i]!.item.pricebookId && l.item.taxGroup === cur[i]!.item.taxGroup && JSON.stringify(l.item.pack ?? null) === JSON.stringify(cur[i]!.item.pack ?? null) && JSON.stringify(l.options.map((o) => o.pack ?? null)) === JSON.stringify(cur[i]!.options.map((o) => o.pack ?? null))) ? cur : next;
     });
   }, [menu]);
@@ -590,6 +611,18 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     setBag((cur) => [...cur, { key: `${item.id}#p${newId()}`, item, qty: 1, selection: [], options: [], ...unitOf(item, 0), override: { unitCents: cents, reason: "Open price", ...(a ? { approver: a } : {}) }, ...(note ? { note } : {}) }]);
     setPricing(null);
   };
+  /**
+   * An item that is not on the menu: a name and a price typed at the till (Kickoff C2.11). The price is set by hand, so whoever may not
+   * do that alone asks someone who may (never a dead button), and it is recorded with both names. Reported under its own heading.
+   */
+  const addOpenItem = async (name: string, cents: number, qty: number) => {
+    if (splitLocked()) return notify(SPLIT_LOCKED);
+    const a = hasPerm(staff, "discount.approve") ? undefined : await askManager("discount.approve", "price", `${name} at ${formatMoney(cents)}, not on the menu`);
+    if (a === null) return;
+    const id = `extra:${newId()}`;
+    const item = { id, name, category: "Extra", priceCents: cents, pricebookId: "" } as unknown as MenuEntry;
+    setBag((cur) => [...cur, { key: `${id}#`, item, qty, selection: [], options: [], unitCents: cents, extra: true, override: { unitCents: cents, reason: "Open item", ...(a ? { approver: a } : {}) } }]);
+  };
   const addAsItIs = (item: MenuEntry) => { setPickStart(undefined); return item.openPrice ? setPricing(item) : item.byWeight ? setWeighing(item) : item.options?.length || hasBuilder(item.builder) || waffle ? setPicking(item) : addWith(item, []); };
   /** The W-Template's dialog: the choices, how many, a discount on this item and a note, in one save. The price, the cashier's discount limit and the manager's approval are the till's own. */
   const waffleAdd = async (item: MenuEntry, selection: ChosenOptionInput[], x: { qty: number; note: string; discount: { name: string; percent: number } | null }) => {
@@ -780,8 +813,10 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     if (training) return notify("Member credit is not charged in training mode.");
     payLock.current = true;
     setPaying(true);
-    const owed = due;
-    const r = await spend(customerId, owed, `order:${oid}:${paidSoFar}`, oid, deviceId());
+    // Vouchers already taken on the payment screen come off first: credit pays what is left.
+    const before = preTenders.reduce((n, v) => n + v.amountCents, 0);
+    const owed = Math.max(0, due - before);
+    const r = await spend(customerId, owed, `order:${oid}:${paidSoFar + before}`, oid, deviceId());
     payLock.current = false;
     setPaying(false);
     if (r.ok) {
@@ -900,16 +935,39 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     if (bag.length) setCancelAsk(true);
   };
   /** "Cancel Order" in that dialog: a new order starts; on an order already sent, only its unsent items go. */
-  const doCancelOrder = (reason: string, note: string) => {
+  const doCancelOrder = async (reason: string, note: string) => {
     // What went, why and who: a ticket never sent leaves no order behind, so this record is its only trace (not in practice mode).
     const gone = orderId ? bag.filter((l) => !l.sent) : bag;
+    // A whole ticket goes only with someone who may cancel one (handover §5: manager PIN + reason); anyone else asks a manager, on this till.
+    // Taking the unsent items off an order already sent is not gated: each could be removed one by one anyway.
+    const alone = !!orderId || hasPerm(staff, "order.cancel") || hasPerm(staff, "order.refund");
+    const approver = alone ? null : await askManager("order.cancel", "cancel a ticket", `Cancelling this ticket (${gone.reduce((n, l) => n + l.qty, 0)} item${gone.reduce((n, l) => n + l.qty, 0) === 1 ? "" : "s"}, ${formatMoney(priced.total)})`);
+    if (!alone && !approver) return notify("The ticket was not cancelled.");
     if (gone.length && staff && !training) logCancelled({
-      reason, ...(note ? { note } : {}), byCode: staff.code, byName: staff.name, items: gone.reduce((n, l) => n + l.qty, 0),
+      reason, ...(note ? { note } : {}), byCode: staff.code, byName: staff.name, ...(approver ? { approvedBy: approver.id, approvedByName: approver.name } : {}), items: gone.reduce((n, l) => n + l.qty, 0),
       totalCents: orderId ? gone.reduce((n, l) => n + effUnit(l) * l.qty, 0) : priced.total, orderType: channel.name, ...(spot ? { table: spot } : {}),
       lines: gone.slice(0, 20).map((l) => `${l.qty}x ${l.item.name}`), ...(orderId ? { unsentOnly: true, orderId } : {}), at: Date.now(),
     });
     if (orderId) return setBag((cur) => cur.filter((l) => l.sent));
     resetOrder(); if (waffle) setSpot("");
+  };
+  /**
+   * Discard a held order (the standard look): the same as cancelling a ticket, so it takes a reason, the person and, for someone who
+   * may not cancel alone, a manager (Kickoff C8.2; handover §5). A held order is never dropped without a trace.
+   */
+  const dropHeld = async (id: string, reason: string, note: string) => {
+    const h = held.find((x) => x.id === id);
+    if (!h) return;
+    const gone = h.orderId ? h.bag.filter((l) => !l.sent) : h.bag, items = gone.reduce((n, l) => n + l.qty, 0);
+    const alone = !!h.orderId || hasPerm(staff, "order.cancel") || hasPerm(staff, "order.refund");
+    const approver = alone ? null : await askManager("order.cancel", "cancel a ticket", `Discarding a held order (${items} item${items === 1 ? "" : "s"}, ${formatMoney(heldTotal(h))})`);
+    if (!alone && !approver) return notify("The held order was kept.");
+    if (gone.length && staff && !training) logCancelled({
+      reason, ...(note ? { note } : {}), byCode: staff.code, byName: staff.name, ...(approver ? { approvedBy: approver.id, approvedByName: approver.name } : {}), items,
+      totalCents: h.orderId ? gone.reduce((n, l) => n + effUnit(l) * l.qty, 0) : heldTotal(h), orderType: channels.find((c) => c.id === h.channelId)?.name ?? "", ...(h.spot ? { table: h.spot } : {}),
+      lines: gone.slice(0, 20).map((l) => `${l.qty}x ${l.item.name}`), ...(h.orderId ? { unsentOnly: true, orderId: h.orderId } : {}), at: Date.now(),
+    });
+    setHeld((cur) => cur.filter((x) => x.id !== id));
   };
   /** Start a fresh order (the one on screen is parked if it has unsent items). */
   const newOrder = () => { parkCurrent(); resetOrder(); setView("order"); };
@@ -1037,7 +1095,11 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     const exact = checkDue.exactDueCents;
     const step = config.pricing.tenderRounding?.[t] ?? 0;
     const owed = step >= 2 ? roundTotal(exact, { stepCents: step, mode: "nearest" }) : exact;
-    const applied = t === "cash" ? Math.min(received, owed) : owed;
+    // A voucher worth less than what the check still owes is a part payment of its own value; the rest of the check is still to pay.
+    const slip = (till.customTenders ?? []).find((x) => x.id === t && x.voucher);
+    const worth = slip ? slip.valueCents ?? received : 0;
+    const part = !!slip && worth > 0 && worth < exact;
+    const applied = part ? worth : t === "cash" ? Math.min(received, owed) : owed;
     const settles = applied >= owed;
     try {
       const paymentId = newId();
@@ -1050,7 +1112,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
         await record(linked.orderId, { type: "PaymentRecorded", paymentId, method: "credit", amountCents: owed, confirmed: true, checkId: payCheckId });
       } else if (recordedAs(t)) {
         if (t === "giftcard") { const bad = await spendGiftCard(reference, owed, `${linked.orderId}:${payCheckId}`); if (bad) return notify(bad); }
-        await record(linked.orderId, { type: "PaymentRecorded", paymentId, ...recordedAs(t)!, ...(reference ? { reference } : {}), amountCents: owed, confirmed: true, checkId: payCheckId });
+        await record(linked.orderId, { type: "PaymentRecorded", paymentId, ...recordedAs(t)!, ...(reference ? { reference } : {}), amountCents: applied, confirmed: true, checkId: payCheckId });
       } else {
         const method: PaymentMethod = t === "cash" ? "cash" : "paynow";
         await record(linked.orderId, { type: "PaymentRecorded", paymentId, method, amountCents: applied, confirmed: t === "cash", checkId: payCheckId, ...(t === "cash" && received > applied ? { tenderedCents: received } : {}) });
@@ -1179,7 +1241,6 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     const voucher = (till.customTenders ?? []).find((x) => x.id === t && x.voucher);
     const worth = voucher ? voucher.valueCents ?? received : 0;
     if (!covering && worth > 0 && worth < dueLeft) return takeVoucher(t, worth);
-    if (preTenders.length && t !== "cash" && !recordedAs(t)) return notify("With a voucher on this bill, take the rest in cash or another recorded payment type.");
     // Rounding by tender (the outlet's choice, cash first): what is asked for is the rounded amount, and the difference is kept on the order.
     const step = config.pricing.tenderRounding?.[t] ?? 0;
     const owed = step >= 2 ? roundTotal(dueLeft, { stepCents: step, mode: "nearest" }) : dueLeft;
@@ -1187,7 +1248,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     // Member credit is checked before the coupon or points are used, so a short balance takes nothing. (A failed spend is retried
     // against the same order id; points and the coupon are never taken twice. An abandoned QR cancels the order, which gives them back.)
     if (t === "credit" && training) return notify("Member credit is not charged in training mode.");
-    if (t === "credit" && balance !== null && balance < due) return notify(`Not enough credit: ${formatMoney(balance)} available, ${formatMoney(due)} needed.`);
+    if (t === "credit" && balance !== null && balance < dueLeft) return notify(`Not enough credit: ${formatMoney(balance)} available, ${formatMoney(dueLeft)} needed.`);
     // A coupon is counted as used for this order first. If the code is no longer good, nothing is recorded.
     // (In training mode nothing real is used up: a code, a voucher and points are only checked, never taken.)
     if (coupon?.memberVoucher && !openedOrder?.coupon && priced.couponDiscount > 0 && !training) {
@@ -1254,7 +1315,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     ...(tableService ? [{ id: "tables", label: "Table Map", icon: "▦", onClick: goTables }] : []),
     ...(tableService && floor.courses && fire ? [{ id: "fire", label: `Fire Course (${fire.index} of ${fire.of})`, icon: "🔥", onClick: () => void fireNextCourse(linked!, staff?.name).then(() => notify(`${COURSE_NAMES[fire.course] ?? "Course"} fired.`)) }] : []),
     { id: "fee", label: "Service Fee", icon: "＋", onClick: () => setDialog("fee"), disabled: !staff || !bag.length || !!linked?.split, title: !staff ? "Sign in to add a fee" : undefined },
-    { id: "extra", label: "Add Extra Item", icon: "＋", onClick: () => setDialog("extra"), disabled: !staff || !mayApprove || !!linked?.split, title: !staff ? "Sign in first" : !mayApprove ? "A manager adds extra items" : undefined },
+    { id: "extra", label: "Add Extra Item", icon: "＋", onClick: () => setDialog("extra"), disabled: !staff || !!linked?.split, title: !staff ? "Sign in first" : undefined },
     { id: "discount", label: "Discount Order", icon: "%", onClick: () => setSheet({ scope: "bill" }), disabled: !staff || !bag.length || !!linked?.split, title: !staff ? "Sign in to give a discount" : undefined },
     // Add/Remove Tax shows only where the country's tax pack lets staff take the tax off, and the shop charges tax at all.
     ...(config.pricing.taxRemovable && config.pricing.gstOn ? [{ id: "tax", label: taxOff ? "Add Tax" : "Remove Tax", icon: "§", onClick: () => void removeTax(), disabled: !staff || !bag.length || !!linked?.split, title: !staff ? "Sign in first" : !hasPerm(staff, "tax.remove") ? "A manager allows it with their code and PIN" : undefined }] : []),
@@ -1348,7 +1409,8 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   const [waffleReasons, setWaffleReasons] = useState<string[]>(() => cachedPolicy().reasons ?? []);
   const [waffleFixed, setWaffleFixed] = useState<Record<string, number>>(() => cachedPolicy().fixed ?? {});
   const [waffleVariable, setWaffleVariable] = useState(false);
-  useEffect(() => { if (waffle) void loadDiscountPolicy().then((p) => { setWaffleReasons(p.reasons ?? []); setWaffleFixed(p.fixed ?? {}); }); }, [waffle]);
+  // Read in every look: the shop's limits and its reasons (for a discount, for cancelling a ticket) are kept on the till from here.
+  useEffect(() => { void loadDiscountPolicy().then((p) => { setWaffleReasons(p.reasons ?? []); setWaffleFixed(p.fixed ?? {}); }); }, [waffle]);
   // Waffle asks for the table on every order: a paid one leaves none behind for the next.
   useEffect(() => { if (waffle && done) setSpot(""); }, [waffle, done]);
   const wafflePercent = async (name: string, percent: number) => {
@@ -1424,7 +1486,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
           subtotal={priced.subtotal} off={waffleOff} added={waffleAdded} service={priced.service > 0 || (dineIn && channel.serviceCharge !== false && config.pricing.serviceOn !== false && config.pricing.serviceRate > 0) ? priced.service : null}
           total={priced.total} due={payView && !payCheckId ? dueLeft : due} taken={preTenders.map((v) => ({ label: v.tenderName, cents: v.amountCents }))} onVoucher={(t, c) => takeVoucher(t, c)}
           spot={spot} onSpot={setSpot} note={orderNote} onNote={setOrderNote}
-          held={held.length} onPark={() => { if (!bag.length) return notify("Order is empty"); holdCurrent(); if (!orderId) setSpot(""); }} onRetrieve={() => setDialog("held")}
+          held={held.length} heldOld={held.filter((h) => heldSince(h.savedAt)).length} onOpenItem={staff && !linked?.split ? () => setDialog("extra") : undefined} onManage={staff ? (m) => setManaging(m) : undefined} onRegister={staff ? () => setDialog("shift") : undefined} onPark={() => { if (!bag.length) return notify("Order is empty"); holdCurrent(); if (!orderId) setSpot(""); }} onRetrieve={() => setDialog("held")}
           onVoid={() => (bag.length ? cancelOrder() : notify("Order is empty"))}
           onSend={prepay ? undefined : () => (bag.some((l) => !l.sent) ? void sendOrder() : notify(bag.length ? "Already sent to the kitchen." : "Order is empty"))}
           onShift={mustOpenShift ? () => setDialog("shift") : undefined}
@@ -1468,21 +1530,16 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       </div>
       )}
 
-      {cancelAsk && <CancelOrderDialog items={(orderId ? bag.filter((l) => !l.sent) : bag).reduce((n, l) => n + l.qty, 0)} sent={!!orderId} onConfirm={doCancelOrder} onClose={() => setCancelAsk(false)} />}
+      {dropAsk && (() => { const h = held.find((x) => x.id === dropAsk); return h ? <CancelOrderDialog held items={(h.orderId ? h.bag.filter((l) => !l.sent) : h.bag).reduce((n, l) => n + l.qty, 0)} sent={!!h.orderId} onConfirm={(r, n) => void dropHeld(h.id, r, n)} onClose={() => setDropAsk(null)} /> : null; })()}
+      {cancelAsk && <CancelOrderDialog items={(orderId ? bag.filter((l) => !l.sent) : bag).reduce((n, l) => n + l.qty, 0)} sent={!!orderId} onConfirm={(r, n) => void doCancelOrder(r, n)} onClose={() => setCancelAsk(false)} />}
       {dialog === "dining" && <DiningDialog channels={channels.map((c) => ({ id: c.id, name: c.name }))} current={channelId} onPick={(id) => setChosenChannel(id)} onClose={() => setDialog(null)} />}
       {dialog === "guests" && <GuestsDialog current={pax} onSave={(n) => { setPax(n); if (linked && n !== linked.pax) void record(linked.orderId, { type: "GuestsChanged", pax: n, ...(staff ? { byName: staff.name } : {}) }); }} onClose={() => setDialog(null)} />}
       {dialog === "qty" && <QuantityDialog current={pendingQty} onSave={setPendingQty} onClose={() => setDialog(null)} />}
       {dialog === "held" && waffle && <WaffleRetrieve held={held} total={heldTotal} channelName={(id) => channels.find((c) => c.id === id)?.name ?? ""} onRetrieve={recall} onClose={() => setDialog(null)} />}
-      {dialog === "held" && !waffle && <HeldDialog held={held} onRecall={recall} onDrop={(id) => setHeld((h) => h.filter((x) => x.id !== id))} onClose={() => setDialog(null)} formatTotal={heldTotal} />}
+      {dialog === "held" && !waffle && <HeldDialog held={held} onRecall={recall} onDrop={(id) => { setDialog(null); setDropAsk(id); }} onClose={() => setDialog(null)} formatTotal={heldTotal} />}
       {dialog === "customer" && waffle && !customerId && !memberByName && <WaffleMember country={config.pricing.country} onFound={(id) => setCustomerId(id)} onOther={() => setMemberByName(true)} onClose={() => setDialog(null)} />}
       {dialog === "customer" && !(waffle && !customerId && !memberByName) && <CustomerDialog reward={coupon?.memberVoucher?.id ?? null} rewardBlocked={!bag.length ? "Add items first, then redeem a voucher." : linked?.coupon || (coupon && !coupon.memberVoucher) ? "This order already has a coupon." : linked?.split ? "A split bill cannot take a voucher." : null} onReward={(v) => setCoupon(v ? memberVoucherCoupon(v) : null)} current={customerId} info={memberInfo} usePoints={usePoints} pointsWorthCents={usePoints ? priced.pointsDiscount : priceOrder({ ...priceInput, points: memberInfo?.rewards.pointsEnabled ? { balance: memberInfo.member.points, requested: null } : null }).pointsDiscount} onUsePoints={setUsePoints} onSave={(id) => { setCustomerId(id); setUsePoints(false); }} onClose={() => setDialog(null)} />}
-      {dialog === "extra" && (
-        <ExtraItemDialog onClose={() => setDialog(null)} onAdd={(name, cents, qty) => {
-          const id = `extra:${newId()}`;
-          const item = { id, name, category: "Extra", priceCents: cents, pricebookId: "" } as unknown as MenuEntry;
-          setBag((cur) => [...cur, { key: `${id}#`, item, qty, selection: [], options: [], unitCents: cents, extra: true }]);
-        }} />
-      )}
+      {dialog === "extra" && <ExtraItemDialog onClose={() => setDialog(null)} onAdd={(name, cents, qty) => void addOpenItem(name, cents, qty)} />}
       {managing && <ManageItem readOnly={!hasPerm(staff, "catalog.manage")} item={managing} catalog={catalog} outletId={config.outletName} channels={channels.map((c) => ({ id: c.id, name: c.name }))} onClose={() => setManaging(null)} />}
       {dialog === "coupon" && <CouponDialog vouchers={vouchers} onVoucher={(v) => setVouchers((cur) => (cur.some((x) => x.code === v.code) ? cur : [...cur, v]))} current={coupon} subtotalCents={priced.subtotal - priced.promoDiscount} memberId={isMember ? memberInfo!.member.id : null} onSet={setCoupon} onClose={() => setDialog(null)} />}
       {dialog === "barcode" && <BarcodeDialog find={addByBarcode} onClose={() => setDialog(null)} />}
@@ -1507,7 +1564,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       {weighing && <WeighDialog item={weighing} perKgCents={unitOf(weighing, 0).unitCents} onWeighed={(g, manual) => { addWeighed(weighing, g, manual); setWeighing(null); }} onClose={() => setWeighing(null)} />}
       {dialog === "tax" && <TaxDialog name={config.pricing.taxName ?? "GST"} current={taxOff} onSet={(t) => setTaxOff(t && taxApprover ? { ...t, approver: taxApprover } : t)} onClose={() => setDialog(null)} />}
       {dialog === "fee" && <FeeDialog fees={fees} subtotalCents={unfeed.subtotal - unfeed.couponDiscount - unfeed.discountCents} onAdd={(kind, value, label) => setFees((cur) => [...cur, { id: newId(), kind, value, label }])} onRemove={(id) => setFees((cur) => cur.filter((f) => f.id !== id))} onClose={() => setDialog(null)} />}
-      {dialog === "shift" && <DrawerDialog onClose={() => setDialog(null)} />}
+      {dialog === "shift" && <DrawerDialog parked={held.map((h) => ({ id: h.id, savedAt: h.savedAt, totalCents: heldTotal(h), items: h.bag.reduce((n, l) => n + l.qty, 0), orderType: channels.find((c) => c.id === h.channelId)?.name ?? "", table: h.spot }))} onRetrieve={(id) => { setDialog(null); recall(id); }} onClose={() => setDialog(null)} />}
       {dialog === "reports" && <ReportsDialog orders={orders} config={config} categoryOf={(id) => catalog.products.find((x) => x.id === id)?.category ?? ""} manager={hasPerm(staff, "audit.read")} onShift={() => setDialog("shift")} onClose={() => setDialog(null)} />}
       {dialog === "table" && (
         <ProtoModal title="Table" onClose={() => setDialog(null)}>
@@ -1592,7 +1649,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
             {!line.sent && <button onClick={() => { setDialog(null); setNoteFor({ scope: "line", key: line.key }); }}>{line.note ? "Edit note" : "Add a note for the kitchen"}</button>}
             {staff && <button onClick={() => { setDialog(null); setSheet({ scope: "line", key: line.key }); }}>Discount or change the price</button>}
             {line.discounts?.map((d) => <button key={d.id} onClick={() => patch((x) => ({ ...x, discounts: (x.discounts ?? []).filter((y) => y.id !== d.id) }))}>Remove discount · {d.kind === "percent" ? `${d.value}%` : formatMoney(d.value)} ({d.reason})</button>)}
-            {line.override && !line.item.openPrice && <button onClick={() => patch((x) => ({ ...x, override: undefined }))}>Undo the price change</button>}
+            {line.override && !line.item.openPrice && !line.extra && <button onClick={() => patch((x) => ({ ...x, override: undefined }))}>Undo the price change</button>}
           </div>
           <div className="actions">
             {!line.sent && <button className="danger" onClick={() => { setBag((cur) => cur.filter((x) => x.key !== line.key)); setDialog(null); }}>Remove item</button>}
@@ -1748,7 +1805,8 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
                     {paySound.simulator && left > 0 && <button className="secondary sm" onClick={() => void simulatePayment({ paymentId: qrPay.paymentId }).then((e) => { if (e) notify(e); })}>Simulate UOB payment</button>}
                     {/* Demonstrations only (the same switch as the stand-in bank): the QR ends as a failed payment, to show the retry. */}
                     {paySound.simulator && left > 0 && <button className="secondary sm" onClick={() => setQrPay((q) => (q ? { ...q, ended: true, expiresAt: Date.now() } : q))}>Simulate a failed payment</button>}
-                    <button className="secondary sm" onClick={() => void closeQr("cancel")}>Cancel order</button>
+                    <button className="secondary sm" onClick={() => void closeQr("back")}>Back to the order</button>
+                    {!qrPay.keep && <button className="secondary sm" onClick={() => void closeQr("cancel")}>Cancel order</button>}
                   </div>
                 </>
               )}

@@ -78,3 +78,14 @@ export interface HeldOrder {
   /** A promo code or a member's voucher chosen for this order (nothing is used up until it is paid). */
   coupon?: { code: string; title: string; kind: "percent" | "amount"; value: number; minSpendCents: number; memberVoucher?: { id: string; productIds: string[]; categories: string[] } };
 }
+
+/**
+ * A held (parked) order left from an earlier day: how long it has waited, in words, or nothing for one parked today. Parked orders must
+ * not age unnoticed (Kickoff C2.10: expiry warning; the Waffle recording showed orders parked for weeks).
+ */
+export function heldSince(savedAt: number, now = Date.now()): string | null {
+  const day = (ms: number) => { const d = new Date(ms); return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(); };
+  const days = Math.round((day(now) - day(savedAt)) / 86_400_000);
+  if (days < 1) return null;
+  return `since ${new Date(savedAt).toLocaleDateString("en-GB", { day: "numeric", month: "short" })} · ${days === 1 ? "yesterday" : `${days} days`}`;
+}

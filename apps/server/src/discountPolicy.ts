@@ -16,6 +16,8 @@ export interface DiscountPolicy {
   reasons?: string[];
   /** Reasons that are a set discount: the reason's name and the percentage it always takes off the bill (1 to 100), e.g. "EV10" = 10. A reason not named here asks for the amount. */
   fixed?: Record<string, number>;
+  /** The shop's own reasons for cancelling a ticket (Kickoff C8: a merchant-editable list plus free text). Missing = the built-in list. "Other" (typed) is always offered after them. */
+  cancelReasons?: string[];
 }
 /** The set percentages, kept only for reasons on the list and only whole numbers from 1 to 100. */
 export function cleanFixed(v: unknown, reasons: readonly string[]): Record<string, number> {
@@ -41,7 +43,7 @@ export async function loadPolicy(db: Db | null, merchantId: string): Promise<Dis
   const r = db ? (await db.query("SELECT value FROM merchant_settings WHERE merchant_id=$1 AND key='discounts'", [merchantId])).rows[0] : undefined;
   const v = r?.value ?? {};
   const int = (x: unknown, d: number, max: number) => (Number.isInteger(x) && (x as number) >= 0 ? Math.min(x as number, max) : d);
-  return { cashierMaxPercent: int(v.cashierMaxPercent, DEFAULT_POLICY.cashierMaxPercent, 100), cashierMaxAmountCents: int(v.cashierMaxAmountCents, DEFAULT_POLICY.cashierMaxAmountCents, 1_000_000), overrideNeedsManager: v.overrideNeedsManager === undefined ? DEFAULT_POLICY.overrideNeedsManager : !!v.overrideNeedsManager, openPriceMaxCents: int(v.openPriceMaxCents, DEFAULT_POLICY.openPriceMaxCents, 10_000_000), ...(cleanReasons(v.reasons)?.length ? { reasons: cleanReasons(v.reasons)!, ...(Object.keys(cleanFixed(v.fixed, cleanReasons(v.reasons)!)).length ? { fixed: cleanFixed(v.fixed, cleanReasons(v.reasons)!) } : {}) } : {}) };
+  return { cashierMaxPercent: int(v.cashierMaxPercent, DEFAULT_POLICY.cashierMaxPercent, 100), cashierMaxAmountCents: int(v.cashierMaxAmountCents, DEFAULT_POLICY.cashierMaxAmountCents, 1_000_000), overrideNeedsManager: v.overrideNeedsManager === undefined ? DEFAULT_POLICY.overrideNeedsManager : !!v.overrideNeedsManager, openPriceMaxCents: int(v.openPriceMaxCents, DEFAULT_POLICY.openPriceMaxCents, 10_000_000), ...(cleanReasons(v.reasons)?.length ? { reasons: cleanReasons(v.reasons)!, ...(Object.keys(cleanFixed(v.fixed, cleanReasons(v.reasons)!)).length ? { fixed: cleanFixed(v.fixed, cleanReasons(v.reasons)!) } : {}) } : {}), ...(cleanReasons(v.cancelReasons)?.length ? { cancelReasons: cleanReasons(v.cancelReasons)! } : {}) };
 }
 
 /**
@@ -63,7 +65,10 @@ export function registerDiscountPolicy(app: FastifyInstance, d: { db: Db; mercha
     // The open-price limit: sent = set; not sent = left as it is.
     const open = b.openPriceMaxCents === undefined ? (await loadPolicy(db, merchantId)).openPriceMaxCents : Number(b.openPriceMaxCents);
     if (!Number.isInteger(open) || open < 0 || open > 10_000_000) return reply.code(400).send({ error: "limits_not_allowed" });
-    const policy: DiscountPolicy = { cashierMaxPercent: pct, cashierMaxAmountCents: amt, overrideNeedsManager: b.overrideNeedsManager !== false, openPriceMaxCents: open, ...(reasons.length ? { reasons } : {}), ...(Object.keys(fixed).length ? { fixed } : {}) };
+    // The reasons for cancelling a ticket: sent = replaced (an empty list goes back to the built-in one); not sent = left as it is.
+    const cancelReasons = b.cancelReasons === undefined ? (await loadPolicy(db, merchantId)).cancelReasons ?? [] : cleanReasons(b.cancelReasons);
+    if (!cancelReasons) return reply.code(400).send({ error: "cancelReasons is a list of short lines of text" });
+    const policy: DiscountPolicy = { cashierMaxPercent: pct, cashierMaxAmountCents: amt, overrideNeedsManager: b.overrideNeedsManager !== false, openPriceMaxCents: open, ...(reasons.length ? { reasons } : {}), ...(Object.keys(fixed).length ? { fixed } : {}), ...(cancelReasons.length ? { cancelReasons } : {}) };
     await db.query("INSERT INTO merchant_settings (merchant_id, key, value) VALUES ($1,'discounts',$2::jsonb) ON CONFLICT (merchant_id, key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()", [merchantId, JSON.stringify(policy)]);
     await audit(db, merchantId, req.staff!.id, "settings.discounts", policy);
     return policy;
@@ -71,7 +76,7 @@ export function registerDiscountPolicy(app: FastifyInstance, d: { db: Db; mercha
 
   // The approver must hold the permission the action needs (a discount by default; taking the tax off, cash in or out, voiding an item...).
   app.post<{ Body: { approverCode?: string; approverPin?: string; purpose?: string; permission?: string } }>("/api/approvals", { preHandler: needs("wallet.spend") }, async (req, reply) => {
-    const permission = (["discount.approve", "tax.remove", "drawer.cash", "order.refund", "item.void"] as const).find((p) => p === (req.body?.permission ?? "discount.approve"));
+    const permission = (["discount.approve", "tax.remove", "drawer.cash", "order.refund", "item.void", "order.cancel", "shift.approve"] as const).find((p) => p === (req.body?.permission ?? "discount.approve"));
     if (!permission) return reply.code(400).send({ error: "unknown_permission" });
     const code = String(req.body?.approverCode ?? "").trim(), pin = String(req.body?.approverPin ?? "");
     if (!code || !pin) return reply.code(428).send({ error: "manager_approval_needed" });
@@ -102,7 +107,7 @@ export function registerDiscountPolicy(app: FastifyInstance, d: { db: Db; mercha
   app.get("/api/approvers", { preHandler: needs("wallet.spend") }, async () => ({ approvers: (await approversOf(db, merchantId)).map((s) => ({ id: s.id, code: s.code, perms: s.perms })) }));
 }
 
-const APPROVALS = ["discount.approve", "tax.remove", "drawer.cash", "order.refund", "item.void"] as const;
+const APPROVALS = ["discount.approve", "tax.remove", "drawer.cash", "order.refund", "item.void", "order.cancel", "shift.approve"] as const;
 async function approversOf(db: Db, merchantId: string): Promise<Array<{ id: string; code: string; name: string; perms: string[] }>> {
   const rows = (await db.query("SELECT * FROM staff WHERE merchant_id=$1 AND active", [merchantId])).rows;
   return rows.map((r) => ({ id: r.id as string, code: r.code as string, name: r.name as string, perms: APPROVALS.filter((p) => canDo(r, p)) })).filter((s) => s.perms.length);

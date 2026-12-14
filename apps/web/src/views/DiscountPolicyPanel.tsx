@@ -11,12 +11,14 @@ export function DiscountPolicyPanel() {
   const [open, setOpen] = useState("50.00");
   /** The shop's reasons, one per line. Empty = the built-in list. */
   const [reasons, setReasons] = useState("");
+  /** The shop's reasons for cancelling a ticket, one per line. Empty = the built-in list. */
+  const [cancels, setCancels] = useState("");
   const [msg, setMsg] = useState("");
-  useEffect(() => { void loadDiscountPolicy().then((p) => { setPct(String(p.cashierMaxPercent)); setAmt((p.cashierMaxAmountCents / 100).toFixed(2)); setPrice(p.overrideNeedsManager); setOpen(((p.openPriceMaxCents ?? 5000) / 100).toFixed(2)); setReasons((p.reasons ?? []).map((x) => (p.fixed?.[x] ? `${x} = ${p.fixed[x]}%` : x)).join("\n")); }); }, []);
+  useEffect(() => { void loadDiscountPolicy().then((p) => { setPct(String(p.cashierMaxPercent)); setAmt((p.cashierMaxAmountCents / 100).toFixed(2)); setPrice(p.overrideNeedsManager); setOpen(((p.openPriceMaxCents ?? 5000) / 100).toFixed(2)); setReasons((p.reasons ?? []).map((x) => (p.fixed?.[x] ? `${x} = ${p.fixed[x]}%` : x)).join("\n")); setCancels((p.cancelReasons ?? []).join("\n")); }); }, []);
   async function save() {
     // A line ending in "= 10%" is a set discount of that percentage; any other line is a reason that asks for the amount.
     const lines = reasons.split("\n").map((x) => x.trim()).filter(Boolean).map((x) => { const m = /^(.*\S)\s*=\s*(\d{1,3})\s*%?$/.exec(x); const n = m ? Number(m[2]) : 0; return m && n >= 1 && n <= 100 ? { name: m[1]!.trim(), percent: n } : { name: x, percent: 0 }; });
-    const r = await staffFetch("/api/settings/discounts", { method: "PUT", body: { cashierMaxPercent: Math.round(Number(pct)), cashierMaxAmountCents: Math.round(Number(amt) * 100), overrideNeedsManager: price, openPriceMaxCents: Math.round(Number(open) * 100), reasons: lines.map((l) => l.name), fixed: Object.fromEntries(lines.filter((l) => l.percent).map((l) => [l.name, l.percent])) } });
+    const r = await staffFetch("/api/settings/discounts", { method: "PUT", body: { cashierMaxPercent: Math.round(Number(pct)), cashierMaxAmountCents: Math.round(Number(amt) * 100), overrideNeedsManager: price, openPriceMaxCents: Math.round(Number(open) * 100), reasons: lines.map((l) => l.name), fixed: Object.fromEntries(lines.filter((l) => l.percent).map((l) => [l.name, l.percent])), cancelReasons: cancels.split("\n").map((x) => x.trim()).filter(Boolean) } });
     setMsg("res" in r && r.res.ok ? "Saved." : "Only a manager can change these limits, and the percentage must be 0 to 100.");
   }
   return (
@@ -35,6 +37,10 @@ export function DiscountPolicyPanel() {
         <textarea aria-label="Discount reasons" rows={5} value={reasons} placeholder={"Staff meal\nRegular customer\nStaff 10 = 10%"} onChange={(e) => setReasons(e.target.value)} />
       </label>
       <p className="muted">Staff pick one of these at the till; "Other" (typed) is always offered last. Leave it empty to use the built-in list. To make a reason a set discount, end its line with the percentage, like <b>Staff 10 = 10%</b>: choosing it takes exactly that off the bill, and one above the cashier's limit still needs a manager.</p>
+      <label className="field" style={{ marginTop: 10 }}>Reasons a ticket can be cancelled for, one per line (up to 12)
+        <textarea aria-label="Cancel reasons" rows={4} value={cancels} placeholder={"Wrong order\nCustomer left\nDuplicate"} onChange={(e) => setCancels(e.target.value)} />
+      </label>
+      <p className="muted">Asked for whenever a ticket is cancelled (Void Order) or a held order is discarded, and recorded with who did it. "Other" (typed) is always offered last. Leave it empty to use the built-in list.</p>
       <div className="row"><button className="primary sm" onClick={() => void save()}>Save</button></div>
     </div>
   );

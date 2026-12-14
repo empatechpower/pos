@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { formatMoney, roundTotal, type MenuEntry } from "@pos/core";
 import { apiUrl } from "../base";
-import { effUnit, type BagLine, type HeldOrder } from "./types";
+import { effUnit, heldSince, type BagLine, type HeldOrder } from "./types";
 import { useOrders, useSyncStatus } from "../hooks";
 import { syncNow } from "../sync";
 import { chime } from "../announcer";
@@ -48,6 +48,14 @@ export interface WaffleTillProps {
   note: string;
   onNote: (s: string) => void;
   held: number;
+  /** How many of them were parked on an earlier day. */
+  heldOld?: number;
+  /** An item that is not on the menu: a name and a price. Left out where it cannot be added (a split bill). */
+  onOpenItem?: () => void;
+  /** Press and hold an item (or right-click it): its facts, its sold-out switch and its options' sold-out switches. */
+  onManage?: (m: MenuEntry) => void;
+  /** REGISTER in the main menu: this person's own cash drawer (float, cash in and out, expected cash, X report, counted close with variance). */
+  onRegister?: () => void;
   onPark: () => void;
   onRetrieve: () => void;
   onVoid: () => void;
@@ -91,7 +99,7 @@ export function WaffleTill(p: WaffleTillProps) {
   const [leave, setLeave] = useState(false);
   const centre = useRef<HTMLElement>(null);
   const sync = useSyncStatus();
-  // An order from the customer's own phone that nobody has accepted yet. It must not be missed (Kickoff K509): a pop-up, a tone that
+  // An order from the customer's own phone that nobody has accepted yet. It must not be missed (Kickoff C11): a notice at the bottom left that never covers the ticket (handover §3), a tone that
   // repeats until someone looks, and a mark on the top bar that stays for as long as the order waits.
   const waiting = useOrders().filter((o) => o.source === "online" && !o.acceptedAt && o.stage !== "cancelled").sort((a, b) => a.openedAt - b.openedAt);
   const [seen, setSeen] = useState<string[]>([]);
@@ -122,10 +130,14 @@ export function WaffleTill(p: WaffleTillProps) {
     return () => document.removeEventListener("click", close);
   }, [menuOpen]);
 
+  // Press and hold a card for 0.6 s: Manage item. The tap that ends the hold does not also add the item.
+  const hold = useRef<{ timer?: ReturnType<typeof setTimeout>; fired?: boolean }>({});
+  const holdStart = (m: MenuEntry) => { if (!p.onManage) return; hold.current.fired = false; clearTimeout(hold.current.timer); hold.current.timer = setTimeout(() => { hold.current.fired = true; p.onManage?.(m); }, 600); };
+  const holdEnd = () => clearTimeout(hold.current.timer);
   const card = (m: MenuEntry) => {
     const src = photo(m), gone = !!m.soldOut || !!m.off;
     return (
-      <button key={m.id} className={`wt-card${gone ? " so" : ""}`} aria-disabled={gone} onClick={() => p.onAdd(m)}>
+      <button key={m.id} className={`wt-card${gone ? " so" : ""}`} aria-disabled={gone} onPointerDown={() => holdStart(m)} onPointerUp={holdEnd} onPointerLeave={holdEnd} onPointerCancel={holdEnd} onContextMenu={(e) => { if (!p.onManage) return; e.preventDefault(); holdEnd(); hold.current.fired = false; p.onManage(m); }} onClick={() => { if (hold.current.fired) { hold.current.fired = false; return; } p.onAdd(m); }}>
         <span className="ph">{src ? <img loading="lazy" src={src} alt="" /> : <i>{m.name.replace(/[^\p{L}\p{N}]+/gu, " ").trim().slice(0, 2).toUpperCase()}</i>}</span>
         <span className="nm">{m.name}{m.soldOut ? <><br /><span className="sotag">(Sold out)</span></> : m.off ? <><br /><span className="sotag">(Off)</span></> : null}</span>
       </button>
@@ -158,7 +170,7 @@ export function WaffleTill(p: WaffleTillProps) {
     return (
       <div className="wt wt-pay">
         <aside className="wt-payleft">
-          <button className="wt-back" aria-label="Back to the order" onClick={() => (other ? setOther(null) : p.taken.length ? setLeave(true) : p.onPayBack())}>←</button>
+          <button className="wt-back" aria-label="Back to the order" onClick={() => (other ? setOther(null) : setLeave(true))}>←</button>
           <b className="wt-sumhead">ORDER SUMMARY</b>
           <div className="wt-summeta">{channel?.name}<br />Table No. {p.spot || "-"}{p.customer ? <><br />Member {p.customer}</> : null}</div>
           {p.bag.map((l) => <div className="wt-sumline" key={l.key}><span>{l.qty} × {nameOf(l)}</span><span>{formatMoney(effUnit(l) * l.qty)}</span></div>)}
@@ -222,7 +234,7 @@ export function WaffleTill(p: WaffleTillProps) {
             <div className="wt-panel wt-newp">
               <div className="body">
                 <div className="mtitle">Go back to the order?</div>
-                <p>This will remove existing payments made on this order ({p.taken.map((r) => r.label).join(", ")}). Hand the voucher{p.taken.length === 1 ? "" : "s"} back to the customer.</p>
+                <p>This will remove existing payments made on this order{p.taken.length ? <> ({p.taken.map((r) => r.label).join(", ")}). Hand the voucher{p.taken.length === 1 ? "" : "s"} back to the customer.</> : "."}</p>
                 <div className="wt-newbtns">
                   <button className="wt-pbtn" onClick={() => setLeave(false)}>Stay</button>
                   <button className="wt-pbtn go" onClick={() => { setLeave(false); p.onPayBack(); }}>Remove payments and go back</button>
@@ -249,8 +261,9 @@ export function WaffleTill(p: WaffleTillProps) {
             <div className="wt-tkmenu" role="menu">
               {p.onSend && <button role="menuitem" onClick={act(p.onSend)}>🍳&ensp;Send to Kitchen</button>}
               <button role="menuitem" onClick={act(() => { setTable(p.spot); setNote(p.note); setAsk("edit"); })}>✎&ensp;Edit Ticket / Note</button>
+              {p.onOpenItem && <button role="menuitem" onClick={act(p.onOpenItem)}>＋&ensp;Open Item (not on the menu)</button>}
               <button role="menuitem" onClick={act(p.onPark)}>🅿&ensp;Park Order</button>
-              <button role="menuitem" onClick={act(p.onRetrieve)}>⤓&ensp;Retrieve Orders ({p.held})</button>
+              <button role="menuitem" onClick={act(p.onRetrieve)}>⤓&ensp;Retrieve Orders ({p.held}){p.heldOld ? <span className="wt-oldmark"> · {p.heldOld} old</span> : null}</button>
               <button role="menuitem" className="void" onClick={act(p.onVoid)}>✕&ensp;Void Order</button>
             </div>
           )}
@@ -305,18 +318,15 @@ export function WaffleTill(p: WaffleTillProps) {
       )}
 
       {ring && (
-        <div className="wt-ovl" role="alertdialog" aria-modal="true" aria-label="You have a new order!">
-          <div className="wt-panel wt-newp">
-            <div className="body">
-              <div className="mtitle">You have a new order!</div>
-              {fresh.slice(0, 4).map((o) => <div className="wt-drow" key={o.orderId}><span>{o.spot ? `Table ${o.spot}` : "Online order"} · {new Date(o.openedAt).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}</span><span>{((n) => `${n} item${n === 1 ? "" : "s"}`)(o.lines.reduce((n, l) => n + l.qty, 0))}</span></div>)}
-              {fresh.length > 4 && <div className="wt-drow"><span>and {fresh.length - 4} more</span></div>}
-              <div className="wt-newbtns">
-                <button className="wt-pbtn" onClick={() => setSeen(waiting.map((o) => o.orderId))}>Later</button>
-                <a className="wt-pbtn go" href="/online">View Order</a>
-              </div>
-            </div>
+        // Bottom-left and never over the ticket (handover §3): the cashier carries on with the order in hand. It stays, and rings, until looked at.
+        <div className="wt-otoast" role="status" aria-label="You have a new order!">
+          <button className="x" aria-label="Close" onClick={() => setSeen(waiting.map((o) => o.orderId))}>✕</button>
+          <div className="t1">You have a new order!</div>
+          <div className="t2">
+            {fresh.slice(0, 3).map((o) => <div key={o.orderId}>{o.spot ? `Table ${o.spot}` : "Online order"} · {new Date(o.openedAt).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })} · {((n) => `${n} item${n === 1 ? "" : "s"}`)(o.lines.reduce((n, l) => n + l.qty, 0))}</div>)}
+            {fresh.length > 3 && <div>and {fresh.length - 3} more</div>}
           </div>
+          <a className="view" href="/online">View Order</a>
         </div>
       )}
 
@@ -329,7 +339,7 @@ export function WaffleTill(p: WaffleTillProps) {
               <button className="wt-syncbtn" disabled={sync.syncing || !p.online} onClick={() => void syncNow()}>{sync.syncing ? "Syncing…" : "Sync"}</button>
               <a className="wt-bell" href="/online" aria-label={waiting.length ? `${waiting.length} new online order${waiting.length === 1 ? "" : "s"}` : "Online orders"}>🔔{waiting.length > 0 && <b>{waiting.length}</b>}</a>
             </div>
-            {DRAWER.map(([label, href]) => (href ? <a key={label} href={href}>{label}</a> : <button key={label} className="on" onClick={() => setDrawer(false)}>{label}</button>))}
+            {DRAWER.map(([label, href]) => (label === "REGISTER" && p.onRegister ? <button key={label} onClick={() => { setDrawer(false); p.onRegister?.(); }}>{label}</button> : href ? <a key={label} href={href}>{label}</a> : <button key={label} className="on" onClick={() => setDrawer(false)}>{label}</button>))}
             <div className="wt-dfoot">{p.shop}<br /><b>{p.staff || "Not signed in"}</b><br /><a href="/login">Change user</a></div>
           </nav>
         </div>
@@ -375,6 +385,7 @@ export function WaffleRetrieve({ held, total, channelName, onRetrieve, onClose }
         <div className="body">
           <button className="x" aria-label="Close" onClick={onClose}>✕</button>
           <div className="mtitle">Retrieve Orders</div>
+          {held.some((h) => heldSince(h.savedAt)) && <p className="wt-oldnote">{held.filter((h) => heldSince(h.savedAt)).length} parked from an earlier day. Retrieve each one and take payment, or void it with a reason.</p>}
           {!held.length ? <p className="wt-none">No parked orders.</p> : (
             <div className="wt-held">
               {[...held].sort((a, b) => b.savedAt - a.savedAt).map((h) => (
@@ -382,6 +393,7 @@ export function WaffleRetrieve({ held, total, channelName, onRetrieve, onClose }
                   <b>{formatMoney(total(h))}</b>
                   <span className="meta">{channelName(h.channelId)}{h.spot ? ` · Table No. ${h.spot}` : ""}</span>
                   <span className="meta">{new Date(h.savedAt).toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}</span>
+                  {heldSince(h.savedAt) && <span className="old">Parked {heldSince(h.savedAt)}</span>}
                   {h.bag.slice(0, 5).map((l) => <span className="ln" key={l.key}>{l.qty} × {nameOf(l)}</span>)}
                   {h.bag.length > 5 && <span className="ln">+ {h.bag.length - 5} more</span>}
                   {h.orderNote ? <span className="ln note">{h.orderNote}</span> : null}

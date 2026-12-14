@@ -3,7 +3,7 @@ import { isTraining } from "./training";
 import { approveOffline, rememberApprover } from "./offlineApproval";
 
 /** What a cashier may do alone before a manager has to approve. Kept so the till still knows it offline. */
-export interface DiscountPolicy { cashierMaxPercent: number; cashierMaxAmountCents: number; overrideNeedsManager: boolean; /** An open-price item: the highest price a cashier may type alone. */ openPriceMaxCents: number; /** The shop's own reasons for a discount; missing = the built-in list. */ reasons?: string[]; /** Reasons that are a set discount: name and the percentage it always takes off (e.g. EV10 = 10). */ fixed?: Record<string, number> }
+export interface DiscountPolicy { cashierMaxPercent: number; cashierMaxAmountCents: number; overrideNeedsManager: boolean; /** An open-price item: the highest price a cashier may type alone. */ openPriceMaxCents: number; /** The shop's own reasons for a discount; missing = the built-in list. */ reasons?: string[]; /** Reasons that are a set discount: name and the percentage it always takes off (e.g. EV10 = 10). */ fixed?: Record<string, number>; /** The shop's own reasons for cancelling a ticket; missing = the built-in list. */ cancelReasons?: string[] }
 const LS = "pos.discountPolicy";
 const FALLBACK: DiscountPolicy = { cashierMaxPercent: 10, cashierMaxAmountCents: 500, overrideNeedsManager: true, openPriceMaxCents: 5000 };
 

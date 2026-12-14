@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { defaultSelection, formatMoney, resolveOptions, shownGroups, withPartDefaults, type ChosenOptionInput, type OptionGroup } from "@pos/core";
+import { defaultSelection, fixVariantPair, formatMoney, resolveOptions, shownGroups, variantDead, withPartDefaults, type ChosenOptionInput, type OptionGroup } from "@pos/core";
 
 /**
  * The W-Template's item dialog: every group on one page, the tall Save bar on the right. Only the item's own variation
@@ -27,7 +27,7 @@ export function WaffleOptions({ name, baseCents, groups, initial, start, discoun
 
   const tap = (g: OptionGroup, id: string) => setSel((cur) => {
     const mine = cur.find((x) => x.groupId === g.id && x.choiceId === id), rest = cur.filter((x) => !(x.groupId === g.id && x.choiceId === id));
-    if (g.kind === "single") return mine && !g.required ? rest : mine && !g.variant ? rest : [...cur.filter((x) => x.groupId !== g.id), { groupId: g.id, choiceId: id }];
+    if (g.kind === "single") { const next = mine && !g.required ? rest : mine && !g.variant ? rest : [...cur.filter((x) => x.groupId !== g.id), { groupId: g.id, choiceId: id }]; return g.variant ? fixVariantPair(groups, next, g.id) : next; }
     if (g.kind === "multi") return mine ? rest : units(g) >= most(g) ? cur : [...cur, { groupId: g.id, choiceId: id }];
     // Several of one choice: each tap is one more, and a tap past the most starts it again from none.
     const q = mine?.qty ?? (mine ? 1 : 0);
@@ -58,10 +58,12 @@ export function WaffleOptions({ name, baseCents, groups, initial, start, discoun
                 <div className="wt-pills">
                   {g.choices.map((c) => {
                     const mine = kept.find((x) => x.groupId === g.id && x.choiceId === c.id);
+                    // Sold out on its own, or a size that no combination can be sold with right now.
+                    const out = !!c.soldOut || variantDead(groups, g, c.id);
                     return (
-                      <button key={c.id} className={`wt-pill${mine ? " sel" : ""}`} aria-pressed={!!mine} disabled={!!c.soldOut} onClick={() => tap(g, c.id)}>
+                      <button key={c.id} className={`wt-pill${mine ? " sel" : ""}${out ? " so" : ""}`} aria-pressed={!!mine} disabled={out} onClick={() => tap(g, c.id)}>
                         <b>{c.name}{mine?.qty && mine.qty > 1 ? ` ×${mine.qty}` : ""}</b>
-                        {c.soldOut ? <small>Sold out</small> : c.priceCents ? <small>{formatMoney(c.priceCents)}</small> : null}
+                        {out ? <small>(Sold out)</small> : c.priceCents ? <small>{formatMoney(c.priceCents)}</small> : null}
                       </button>
                     );
                   })}
@@ -78,7 +80,7 @@ export function WaffleOptions({ name, baseCents, groups, initial, start, discoun
           <div className="wt-blabel"><span>Note</span></div>
           <input className="wt-notein" aria-label="Item note" placeholder="Add Note" maxLength={120} value={note} onChange={(e) => setNote(e.target.value)} />
           <p className="wt-bmsg" role="alert">
-            {tried && (missing.length || !r.ok) ? <><b>One or more Add-ons do not satisfy checks</b>{missing.length ? <><br />Still needed: {missing.map((g) => g.name).join(", ")}</> : null}</> : null}
+            {tried && (missing.length || !r.ok) ? <><b>One or more Add-ons do not satisfy checks</b>{missing.length ? <><br />Still needed: {missing.map((g) => (g.choices.every((c) => c.soldOut) ? `${g.name} (every choice is sold out: this item cannot be sold now)` : g.name)).join(", ")}</> : !r.ok && r.error === "option_sold_out" ? <><br />A choice on it is sold out. Pick another.</> : null}</> : null}
           </p>
         </div>
         <button className="savebar" onClick={save}>Save</button>

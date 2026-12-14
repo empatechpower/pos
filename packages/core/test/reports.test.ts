@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { PRESETS, hourly, mixProfit, orderTotals, productMix, summarize, type OrderState } from "../src/index.js";
+import { OPEN_ITEM_CATEGORY, PRESETS, hourly, mixProfit, orderTotals, productMix, summarize, type OrderState } from "../src/index.js";
 
 const config = PRESETS.fastServe("bp", "Bailey & Patch", "EV");
 let n = 0;
@@ -53,6 +53,12 @@ describe("product mix", () => {
     expect(m.map((x) => [x.name, x.category, x.qty])).toEqual([["Kopi", "Drinks", 5], ["Toast", "Food", 3]]);
     expect(m[0]).toMatchObject({ averageCents: 200 });
     expect(m[0]!.share + m[1]!.share).toBeCloseTo(1);
+  });
+  it("puts items typed at the till (not on the menu) under their own heading, apart from Other", () => {
+    const typed = order({ openedAt: at("11:00"), lines: [{ lineId: "9", productId: "extra:abc", name: "Birthday candle", unitCents: 150, qty: 2 }, { lineId: "10", productId: "gone", name: "Old item", unitCents: 100, qty: 1 }] });
+    const m = productMix([typed], () => "");
+    expect(m.map((x) => [x.name, x.category])).toEqual([["Birthday candle", OPEN_ITEM_CATEGORY], ["Old item", "Other"]]);
+    expect(productMix([typed], () => "", { category: OPEN_ITEM_CATEGORY }).map((x) => x.cents)).toEqual([300]);
   });
   it("filters by category, channel and weekday", () => {
     expect(productMix(all, cat, { category: "Food" }).map((x) => x.name)).toEqual(["Toast"]);

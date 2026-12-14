@@ -93,6 +93,10 @@ export function planImport(rows: readonly ImportItem[], catalog: Pick<Catalog, "
   // The other price lists, by the label a column may carry: the list's name or its id.
   const books = new Map(catalog.pricebooks.flatMap((b) => [[plain(b.name), b], [plain(b.id), b]] as const));
   const noBook = new Set<string>();
+  // Add-on sets the menu already has, by name (the first item that carries one gives its choices), and the ones the file names that it has not.
+  const sets = new Map<string, OptionGroup>();
+  for (const p of catalog.products) for (const g of p.options ?? []) if (!g.variant && !sets.has(plain(g.name))) sets.set(plain(g.name), g);
+  const noSet = new Map<string, number>();
   const seenCode = new Map<string, number>(); const seenName = new Map<string, number>(); const seenId = new Map<string, number>();
   // Keeping categories: where the items of each of the file's categories are today (the category most of them are in).
   const home = new Map<string, string>();
@@ -139,6 +143,20 @@ export function planImport(rows: readonly ImportItem[], catalog: Pick<Catalog, "
       if (z.options) { extra.options = z.options; if (existing) changes.push(z.text!); }
     }
     // The sizes as they will be on the item: the variation group that holds them, to find each size's id.
+    if (r.addOns?.length) {
+      // The file only names the sets. One the menu already has (on any item) is copied onto this item; one it has not is said once, below.
+      const now = extra.options ?? existing?.options ?? [];
+      const add: OptionGroup[] = [];
+      for (const n of r.addOns) {
+        if ([...now, ...add].some((g) => !g.variant && plain(g.name) === plain(n))) continue;
+        const src = sets.get(plain(n));
+        if (!src) { noSet.set(n, (noSet.get(n) ?? 0) + 1); continue; }
+        const ids = new Set([...now, ...add].map((g) => g.id));
+        let gid = src.id; for (let k = 2; ids.has(gid); k++) gid = `${src.id}-${k}`;
+        add.push({ ...src, id: gid, choices: src.choices.map(({ barcode: _b, ...c }) => ({ ...c })) });
+      }
+      if (add.length) { extra.options = [...now, ...add]; if (existing) changes.push(`add-on sets: ${add.map((g) => g.name).join(", ")}`); }
+    }
     const sizeGroup = r.sizes ? (extra.options ?? existing?.options ?? []).find((g) => g.variant && r.sizes!.every((z) => g.choices.some((c) => sameSize(c.name, z.name)))) : undefined;
     for (const [label, cents] of Object.entries(r.prices ?? {})) {
       const b = books.get(plain(label));
@@ -183,6 +201,10 @@ export function planImport(rows: readonly ImportItem[], catalog: Pick<Catalog, "
   }
   const lists = catalog.pricebooks.map((b) => b.name).join(", ");
   for (const label of noBook) problems.push({ row: 1, text: `The column of ${label} prices matches none of your price lists (${lists}), so those prices are not imported. Name the column "Price [the price list's name]".` });
+  if (noSet.size) {
+    const names = [...noSet].sort((a, b) => b[1] - a[1]).map(([n, k]) => `${n} (${k} item${k === 1 ? "" : "s"})`);
+    problems.push({ row: 1, text: `The file names ${noSet.size} add-on set${noSet.size === 1 ? "" : "s"} your menu does not have: ${names.slice(0, 12).join(", ")}${names.length > 12 ? ` and ${names.length - 12} more` : ""}. The file does not say what is in them, so they are not added. Make a set once on any item (Prices), then import this file again: every item the file names gets it.` });
+  }
   if (rows.length > IMPORT_MAX) problems.push({ row: IMPORT_MAX + 2, text: `Only the first ${IMPORT_MAX} rows are read. Import the rest as a second file.` });
   const n = (w: string) => items.filter((i) => i.what === w).length;
   return { items, problems, counts: { new: n("new"), change: n("change"), same: n("same"), problems: problems.length } };
@@ -240,8 +262,9 @@ export function registerImport(app: FastifyInstance, d: ImportDeps) {
         if (new Set(sizes.map((z) => z.name.toLowerCase())).size !== sizes.length) return null;
       }
       // An item with sizes costs what its cheapest size costs; stock is not counted per size, so it carries no stock figures.
+      const addOns = Array.isArray(x.addOns) ? [...new Set((x.addOns as unknown[]).filter((v): v is string => typeof v === "string").map((v) => v.replace(/\s+/g, " ").trim().slice(0, 60)).filter(Boolean))].slice(0, 20) : [];
       const sized = sizes ? { sizes, priceCents: Math.min(...sizes.map((z) => z.priceCents)) } : {};
-      out.push({ row: Number(x.row) || out.length + 2, name, category: String(x.category ?? "").replace(/\s+/g, " ").trim().slice(0, 60), priceCents: price, ...(typeof x.subcategory === "string" && x.subcategory.trim() ? { subcategory: x.subcategory.replace(/\s+/g, " ").trim().slice(0, 60) } : {}), ...(barcode && !sizes ? { barcode } : {}), ...(cost !== undefined ? { costCents: cost } : {}), ...(stock !== undefined && !sizes ? { stockQty: stock } : {}), ...(low !== undefined && !sizes ? { lowLevel: low } : {}), ...(x.unit ? { unit: String(x.unit).slice(0, 12) } : {}), ...(description ? { description } : {}), ...(prices ? { prices } : {}), ...(x.openPrice === true ? { openPrice: true } : {}), ...sized });
+      out.push({ row: Number(x.row) || out.length + 2, name, category: String(x.category ?? "").replace(/\s+/g, " ").trim().slice(0, 60), priceCents: price, ...(typeof x.subcategory === "string" && x.subcategory.trim() ? { subcategory: x.subcategory.replace(/\s+/g, " ").trim().slice(0, 60) } : {}), ...(barcode && !sizes ? { barcode } : {}), ...(cost !== undefined ? { costCents: cost } : {}), ...(stock !== undefined && !sizes ? { stockQty: stock } : {}), ...(low !== undefined && !sizes ? { lowLevel: low } : {}), ...(x.unit ? { unit: String(x.unit).slice(0, 12) } : {}), ...(description ? { description } : {}), ...(prices ? { prices } : {}), ...(x.openPrice === true ? { openPrice: true } : {}), ...(addOns.length ? { addOns } : {}), ...sized });
     }
     return out;
   };
@@ -251,10 +274,30 @@ export function registerImport(app: FastifyInstance, d: ImportDeps) {
   };
 
   /**
+   * Keep the rows an import left out (Kickoff C3.19): in full, with why. Importing the same file again replaces what it left out before
+   * and nobody has dealt with, so a corrected file clears its own list. Returns how many are kept from this import.
+   */
+  const keepExceptions = async (list: unknown, file: unknown, staffId: string): Promise<number> => {
+    if (!Array.isArray(list)) return 0;
+    const fileName = String(file ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
+    const rows = list.slice(0, IMPORT_MAX).flatMap((x) => {
+      const e = x as { row?: unknown; reason?: unknown; raw?: unknown } | null;
+      const row = Number(e?.row), reason = String(e?.reason ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
+      if (!Number.isSafeInteger(row) || row < 2 || !reason || !e?.raw || typeof e.raw !== "object" || Array.isArray(e.raw)) return [];
+      const raw = Object.fromEntries(Object.entries(e.raw as Record<string, unknown>).slice(0, 80).map(([k, v]) => [k.slice(0, 80), String(v ?? "").slice(0, 500)]));
+      return Object.keys(raw).length ? [{ row, reason, raw }] : [];
+    });
+    await db.query("DELETE FROM import_exceptions WHERE merchant_id=$1 AND file_name=$2 AND cleared_at IS NULL", [merchantId, fileName]);
+    for (const e of rows) await db.query("INSERT INTO import_exceptions (merchant_id, file_name, row_no, reason, raw, created_by) VALUES ($1,$2,$3,$4,$5::jsonb,$6)", [merchantId, fileName, e.row, e.reason, JSON.stringify(e.raw), staffId]);
+    if (rows.length) await audit(db, merchantId, staffId, "catalog.import_exceptions_kept", { fileName, rows: rows.length });
+    return rows.length;
+  };
+
+  /**
    * Show what an import would do (`apply` not set), or do it. Doing it re-works the plan from the menu as it is now, so what is
    * applied is what would be shown at that moment. Rows with problems are left out; the rest go in together or not at all.
    */
-  app.post<{ Body: { rows?: unknown; apply?: boolean; outletId?: string; /** Turn the deposit off for every item whose new name no longer says BCRS (one answer for all of them). Anything else leaves it on. */ depositOff?: boolean; /** Leave items already on the menu in their present category. */ keepCategory?: boolean } | undefined }>("/api/catalog/import", { ...manage, bodyLimit: 8 * 1024 * 1024 }, async (req, reply) => {
+  app.post<{ Body: { rows?: unknown; apply?: boolean; outletId?: string; /** Turn the deposit off for every item whose new name no longer says BCRS (one answer for all of them). Anything else leaves it on. */ depositOff?: boolean; /** Leave items already on the menu in their present category. */ keepCategory?: boolean; /** The rows left out, as the file had them, to be kept (C3.19), and the file's name. */ exceptions?: unknown; fileName?: unknown } | undefined }>("/api/catalog/import", { ...manage, bodyLimit: 8 * 1024 * 1024 }, async (req, reply) => {
     const rows = clean(req.body?.rows);
     if (!rows) return reply.code(400).send({ error: "rows must be a list of items with a name and a price in whole cents" });
     const outlet = await d.outletOf(req.body?.outletId);
@@ -265,7 +308,8 @@ export function registerImport(app: FastifyInstance, d: ImportDeps) {
     const depositOff = req.body?.depositOff === true;
     if (req.body?.apply !== true) return { applied: false, outletId: outlet, ...sample };
     const todo = p.items.filter((i) => i.what !== "same");
-    if (!todo.length) return { applied: true, outletId: outlet, ...sample };
+    const kept = await keepExceptions(req.body?.exceptions, req.body?.fileName, req.staff!.id);
+    if (!todo.length) return { applied: true, outletId: outlet, ...sample, kept };
     // Stock items first (a tracked product must point at one that exists), then the menu in one change, then costs and counts.
     // Stock is counted per unit sold. An item sold by weight is counted in grams (its figures in the file are kg, already turned into
     // grams by the reader), and a sale takes its weight off.
@@ -289,7 +333,20 @@ export function registerImport(app: FastifyInstance, d: ImportDeps) {
     }
     await d.stockChanged(outlet, tracked.map((i) => i.id)).catch(() => undefined);
     await audit(db, merchantId, req.staff!.id, "catalog.import", { rows: rows.length, added: p.counts.new, changed: p.counts.change, unchanged: p.counts.same, leftOut: p.counts.problems, outlet, ...(sample.depositOn.length ? { depositTurnedOn: sample.depositOn.map((x) => x.name).slice(0, 200) } : {}), ...(sample.depositReview.length ? { [depositOff ? "depositTurnedOff" : "depositLeftOn"]: sample.depositReview.map((x) => x.name).slice(0, 200) } : {}) });
-    return { applied: true, outletId: outlet, version: r.version, ...sample, depositOff };
+    return { applied: true, outletId: outlet, version: r.version, ...sample, depositOff, kept };
+  });
+
+  // What imports could not take and nobody has dealt with yet, oldest first; and marking one as dealt with (it is kept, never deleted).
+  app.get("/api/catalog/import/exceptions", manage, async () => ({
+    exceptions: (await db.query("SELECT id, file_name, row_no, reason, raw, extract(epoch from created_at)*1000 AS at FROM import_exceptions WHERE merchant_id=$1 AND cleared_at IS NULL ORDER BY created_at, row_no LIMIT 500", [merchantId])).rows
+      .map((r) => ({ id: r.id as string, fileName: r.file_name as string, row: r.row_no as number, reason: r.reason as string, raw: r.raw as Record<string, string>, at: Math.round(Number(r.at)) })),
+  }));
+  app.post<{ Params: { id: string } }>("/api/catalog/import/exceptions/:id/done", manage, async (req, reply) => {
+    if (!/^[0-9a-f-]{36}$/i.test(req.params.id)) return reply.code(404).send({ error: "not_found" });
+    const r = await db.query("UPDATE import_exceptions SET cleared_at=now(), cleared_by=$3 WHERE merchant_id=$1 AND id=$2 AND cleared_at IS NULL RETURNING file_name, row_no, reason", [merchantId, req.params.id, req.staff!.id]);
+    if (!r.rows[0]) return reply.code(404).send({ error: "not_found" });
+    await audit(db, merchantId, req.staff!.id, "catalog.import_exception_done", { fileName: r.rows[0].file_name, row: r.rows[0].row_no, reason: r.rows[0].reason });
+    return { ok: true };
   });
 
   // What each item cost the shop: for staff who manage the menu, never part of the menu customers' phones read.

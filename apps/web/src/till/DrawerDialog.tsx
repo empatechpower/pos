@@ -1,6 +1,8 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { formatMoney, paymentLabel } from "@pos/core";
-import { staffFetch, useStaff } from "../auth";
+import { hasPerm, staffFetch, useStaff } from "../auth";
+import { askManager } from "../managerOk";
+import { heldSince } from "./types";
 import { isTraining } from "../training";
 import { cashMove, closeShift, drawerCount, drawerHistory, loadShiftRequired, openOrders, openShift, shiftReport, shiftSettings, syncShift, useShift, type DrawerHistory, type OpenOrder, type ShiftReport } from "../shift";
 import { DENOMS, countCents, countDenoms, emptyCount, type CountValue } from "../views/CountEntry";
@@ -51,14 +53,16 @@ function ReportTable({ r }: { r: ShiftReport }) {
   );
 }
 
-type Step = "hub" | "in" | "out" | "count" | "counted" | "history" | "x" | "orders" | "z" | "approve";
+type Step = "hub" | "in" | "out" | "count" | "counted" | "history" | "x" | "parked" | "orders" | "z" | "approve";
+/** A held (parked) order on this till, as the close of a shift lists it. */
+export interface ParkedRow { id: string; savedAt: number; totalCents: number; items: number; orderType: string; table?: string }
 
 /**
  * The cashier's shift and cash drawer, in the prototype's own dialogs (proto-reference/index.html: showOpenShift, openShift, drawerDialog, cashMove,
  * drawerCount, showCount, drawerHistory, xReport, zFlow, zCount, zFinish): open the shift with a counted float; then Cash Drawer N with its figures
  * and its actions; closing answers for the open orders, counts the drawer and ends on the Z report.
  */
-export function DrawerDialog({ onClose }: { onClose: () => void }) {
+export function DrawerDialog({ onClose, parked = [], onRetrieve }: { onClose: () => void; /** Orders parked on this till: each is answered for before the shift closes (Kickoff C2: pay, void with a reason, or carry over with a manager, logged). */ parked?: ParkedRow[]; /** Bring one back onto the ticket, to pay or void it. */ onRetrieve?: (id: string) => void }) {
   const staff = useStaff();
   const shift = useShift();
   const [step, setStep] = useState<Step>("hub");
@@ -219,6 +223,28 @@ export function DrawerDialog({ onClose }: { onClose: () => void }) {
     else if (r.needs === "approval") setStep("approve");
     setMsg(r.error);
   };
+  // Parked orders first. Carrying them into the next shift takes someone who may close shifts (or a manager's code and PIN), and is logged.
+  const carryOver = async () => {
+    setMsg("");
+    const approver = hasPerm(staff, "shift.approve") ? { id: staff.code, name: staff.name } : await askManager("shift.approve", "carry parked orders over", `Carrying ${parked.length} parked order${parked.length === 1 ? "" : "s"} into the next shift`);
+    if (!approver) return;
+    const r = await staffFetch("/api/till/parked-carried", { body: { approvedBy: approver.id, approvedByName: approver.name, orders: parked.map((x) => ({ savedAt: x.savedAt, totalCents: x.totalCents, items: x.items, orderType: x.orderType, ...(x.table ? { table: x.table } : {}) })) } });
+    if (!("res" in r) || !r.res.ok) return setMsg("That could not be recorded. Check the connection and try again.");
+    setStep(open.length ? "orders" : "z");
+  };
+  if (step === "parked") return wrap("Close shift — parked orders first", (
+    <>
+      <p className="muted">{parked.length === 1 ? "An order is" : `${parked.length} orders are`} parked on this till. Bring each one back to take payment or void it. What is left can be carried into the next shift; that is recorded with who allowed it.</p>
+      {parked.map((x) => (
+        <div className="row" style={{ margin: "0.75em 0" }} key={x.id}>
+          <span><strong>{formatMoney(x.totalCents)}</strong> · {x.items} item{x.items === 1 ? "" : "s"} · {x.orderType}{x.table ? ` · Table ${x.table}` : ""}<br /><small className={heldSince(x.savedAt) ? "error" : ""}>Parked {heldSince(x.savedAt) ?? `today ${hm(x.savedAt)}`}</small></span>
+          {onRetrieve && <span><button onClick={() => onRetrieve(x.id)}>Retrieve</button></span>}
+        </div>
+      ))}
+      {error}
+      <div className="actions"><button onClick={() => go("hub")}>Cancel</button><button className="primary" onClick={() => void carryOver()}>Carry {parked.length === 1 ? "it" : `all ${parked.length}`} over and go on</button></div>
+    </>
+  ));
   if (step === "orders") return wrap("Close shift — open orders first", (
     <>
       <p className="muted">Your shift cannot close until every open order is answered for: settle it at the till, or leave it open.</p>
@@ -263,7 +289,7 @@ export function DrawerDialog({ onClose }: { onClose: () => void }) {
     setMsg(""); setLeft(new Set()); setMgrCode(""); setMgrPin("");
     const orders = await openOrders(shift.id);
     setOpen(orders);
-    setStep(orders.length ? "orders" : "z");
+    setStep(parked.length ? "parked" : orders.length ? "orders" : "z");
   };
   const cashSales = figures?.tenders.find((t) => t.method === "cash")?.netCents;
   const sum = (m: Array<{ amountCents: number }> | undefined) => (m ? formatMoney(m.reduce((n, x) => n + x.amountCents, 0)) : "—");

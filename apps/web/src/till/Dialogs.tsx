@@ -1,10 +1,11 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { CANCEL_REASONS } from "../cancelLog";
+import { cancelReasons } from "../cancelLog";
+import { cachedPolicy } from "../discountPolicy";
 import { judgeOffline } from "../offlineVouchers";
 import { VOUCHER_MESSAGES, formatMoney } from "@pos/core";
 import { ProtoDialog } from "../proto/ProtoDialog";
 import { staffFetch } from "../auth";
-import type { HeldOrder } from "./types";
+import { heldSince, type HeldOrder } from "./types";
 
 /** A dialog in the prototype's own markup, placed over whichever till screen is showing. */
 const Proto = ({ title, extra, onClose, children }: { title: string; extra?: string; onClose: () => void; children: ReactNode }) => <div className="proto protohead"><ProtoDialog title={title} extra={extra} onClose={onClose}>{children}</ProtoDialog></div>;
@@ -47,7 +48,7 @@ export function QuantityDialog({ current, onSave, onClose }: { current: number; 
   );
 }
 
-/** Held orders (prototype: showHeld): tap one to bring it back. Discard is ours: the prototype has no way to drop a held order. */
+/** Held orders (prototype: showHeld): tap one to bring it back. Discard is ours (the prototype has no way to drop a held order): it asks for a reason and is recorded like a cancelled ticket. */
 export function HeldDialog({ held, onRecall, onDrop, onClose, formatTotal }: { held: HeldOrder[]; onRecall: (id: string) => void; onDrop: (id: string) => void; onClose: () => void; formatTotal: (h: HeldOrder) => number }) {
   return (
     <Proto title="Held orders" onClose={onClose}>
@@ -56,6 +57,7 @@ export function HeldDialog({ held, onRecall, onDrop, onClose, formatTotal }: { h
           <button className="heldrow" onClick={() => { onRecall(h.id); onClose(); }}>
             <div className="row"><strong>{h.spot || "Order"}{h.pax > 1 ? ` · ${h.pax} guests` : ""}</strong><span>{formatMoney(formatTotal(h))}</span></div>
             <small>{h.bag.reduce((n, l) => n + l.qty, 0)} items · held {new Date(h.savedAt).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}</small>
+            {heldSince(h.savedAt) && <small className="error" style={{ display: "block" }}>Held {heldSince(h.savedAt)}: pay it or discard it</small>}
           </button>
           <button className="helddrop" aria-label="Discard this held order" onClick={() => onDrop(h.id)}>Discard</button>
         </div>
@@ -83,20 +85,20 @@ export function OpenPriceDialog({ item, onSave, onClose }: { item: { name: strin
 }
 
 /** Cancel current order? (prototype: newOrder). Also asks before taking unsent items off an order that was already sent. */
-export function CancelOrderDialog({ items, sent, onConfirm, onClose }: { items: number; /** The order was already sent: only its unsent items can go. */ sent: boolean; /** Why, and anything typed with it: recorded with who did it (Kickoff C8.2). */ onConfirm: (reason: string, note: string) => void; onClose: () => void }) {
+export function CancelOrderDialog({ items, sent, held, onConfirm, onClose }: { /** A held order is being discarded, not the ticket on screen. */ held?: boolean; items: number; /** The order was already sent: only its unsent items can go. */ sent: boolean; /** Why, and anything typed with it: recorded with who did it (Kickoff C8.2). */ onConfirm: (reason: string, note: string) => void; onClose: () => void }) {
   const [reason, setReason] = useState<string>("");
   const [note, setNote] = useState("");
   const ready = !!reason && (reason !== "Other" || note.trim().length >= 3);
   return (
-    <Proto title={sent ? "Remove unsent items?" : "Cancel current order?"} onClose={onClose}>
-      <p>{sent ? `${items} item${items === 1 ? " has" : "s have"} not been sent yet. Remove ${items === 1 ? "it" : "them"} from this order? What was already sent stays.` : `The current ticket has ${items} item${items === 1 ? "" : "s"}. Cancel it and start a new order?`}</p>
+    <Proto title={held ? "Discard this held order?" : sent ? "Remove unsent items?" : "Cancel current order?"} onClose={onClose}>
+      <p>{held ? `This held order has ${items} item${items === 1 ? "" : "s"}${sent ? " not sent yet. What was already sent stays on its order" : ""}. Discard it?` : sent ? `${items} item${items === 1 ? " has" : "s have"} not been sent yet. Remove ${items === 1 ? "it" : "them"} from this order? What was already sent stays.` : `The current ticket has ${items} item${items === 1 ? "" : "s"}. Cancel it and start a new order?`}</p>
       <h3>Reason</h3>
       <div className="row" role="radiogroup" aria-label="Reason" style={{ flexWrap: "wrap", justifyContent: "flex-start", gap: 8 }}>
-        {CANCEL_REASONS.map((r) => <button key={r} role="radio" aria-checked={reason === r} className={reason === r ? "selected" : ""} onClick={() => setReason(r)}>{r}</button>)}
+        {cancelReasons(cachedPolicy().cancelReasons).map((r) => <button key={r} role="radio" aria-checked={reason === r} className={reason === r ? "selected" : ""} onClick={() => setReason(r)}>{r}</button>)}
       </div>
       <label className="field" style={{ marginTop: 10 }}>{reason === "Other" ? "What happened (needed for Other)" : "Note (optional)"}<input value={note} maxLength={120} aria-label="Cancel note" onChange={(e) => setNote(e.target.value)} /></label>
       <p className="muted">The reason is recorded with your name.</p>
-      <div className="actions"><button onClick={onClose}>Keep order</button><button className="primary" disabled={!ready} onClick={() => { onConfirm(reason, note.trim()); onClose(); }}>{sent ? "Remove items" : "Cancel Order"}</button></div>
+      <div className="actions"><button onClick={onClose}>Keep order</button><button className="primary" disabled={!ready} onClick={() => { onConfirm(reason, note.trim()); onClose(); }}>{held ? "Discard" : sent ? "Remove items" : "Cancel Order"}</button></div>
     </Proto>
   );
 }

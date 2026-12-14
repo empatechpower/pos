@@ -14,6 +14,7 @@ const METHOD: Record<string, string> = { cash: "Cash", card: "Card", paynow: "Pa
 const methodName = (m: string) => METHOD[m] ?? paymentLabel(m);
 const pct = (n: number) => `${n.toFixed(1)}%`;
 
+interface CancelledRow { at: number; unsentOnly: boolean; reason: string; note?: string; byName: string; approvedByName?: string; items: number; totalCents: number; orderType: string; table?: string; lines: string[] }
 interface CreditRow { id: string; name: string | null; phone: string | null; openingCents: number; topupsCents: number; /** Bonus credit given with top-ups: part of what the member holds, not of what they paid. */ bonusCents?: number; spentCents: number; refundsCents: number; adjustmentsCents: number; balanceCents: number }
 interface Row { o: OrderState; total: number; subtotal: number; service: number; items: number; member: string }
 type Detail = { kind: "order"; id: string } | { kind: "product"; name: string } | { kind: "member"; id: string; name: string };
@@ -34,6 +35,12 @@ export function Reports({ config, catalog }: { config: BusinessConfig; catalog?:
     setPromoRep(null);
     void (async () => { const a = from <= to ? from : to, b = from <= to ? to : from; const r = await staffFetch(`/api/reports/promotions?from=${a}&to=${b}`); if ("res" in r && r.res.ok) setPromoRep((await r.res.json()) as PromoSettlement & { from: string; to: string }); })();
   }, [tab, from, to]);
+  /** Tickets cancelled before they were sent, and held orders discarded: read when the By person tab opens. */
+  const [cancelled, setCancelled] = useState<CancelledRow[] | null>(null);
+  useEffect(() => {
+    if (tab !== "staff") return;
+    void (async () => { const r = await staffFetch("/api/reports/cancelled"); setCancelled("res" in r && r.res.ok ? ((await r.res.json()) as { tickets: CancelledRow[] }).tickets : []); })();
+  }, [tab]);
   /** Who owned each shift, for payments taken before payments carried a name. */
   const [shiftNames, setShiftNames] = useState<Map<string, string>>(new Map());
   const [stack, setStack] = useState<Detail[]>([]);
@@ -396,6 +403,30 @@ export function Reports({ config, catalog }: { config: BusinessConfig; catalog?:
           )}
         </div>
       )}
+      {tab === "staff" && cancelled && (() => {
+        const list = cancelled.filter((c) => inChosen({ openedAt: c.at } as OrderState));
+        const group = (key: (c: CancelledRow) => string) => [...list.reduce((m, c) => { const k = key(c) || "Not recorded"; const g = m.get(k) ?? { n: 0, cents: 0 }; m.set(k, { n: g.n + 1, cents: g.cents + c.totalCents }); return m; }, new Map<string, { n: number; cents: number }>())].sort((a, b) => b[1].n - a[1].n);
+        return (
+          <div className="rp-card"><h3>Cancelled tickets</h3>
+            <p className="muted">Tickets cancelled before they were sent or paid, and held orders discarded. They never became orders, so they are in no sales figure. Each one records the reason, who did it and the manager who allowed it.</p>
+            {list.length === 0 ? <p className="muted">None in this period.</p> : (
+              <div style={{ overflowX: "auto" }}>
+                <table className="rp-table" aria-label="Cancelled tickets by person"><thead><tr><th>Person</th><th className="r">Tickets</th><th className="r">Value</th></tr></thead>
+                  <tbody>{group((c) => c.byName).map(([k, g]) => <tr key={k}><td>{k}</td><td className="r">{g.n}</td><td className="r">{formatMoney(g.cents)}</td></tr>)}
+                    <tr><td><b>Total</b></td><td className="r"><b>{list.length}</b></td><td className="r"><b>{formatMoney(list.reduce((n, c) => n + c.totalCents, 0))}</b></td></tr></tbody>
+                </table>
+                <table className="rp-table" aria-label="Cancelled tickets by reason" style={{ marginTop: 10 }}><thead><tr><th>Reason</th><th className="r">Tickets</th><th className="r">Value</th></tr></thead>
+                  <tbody>{group((c) => c.reason).map(([k, g]) => <tr key={k}><td>{k}</td><td className="r">{g.n}</td><td className="r">{formatMoney(g.cents)}</td></tr>)}</tbody>
+                </table>
+                <table className="rp-table" aria-label="Cancelled tickets" style={{ marginTop: 10 }}><thead><tr><th>When</th><th>Person</th><th>Allowed by</th><th>Reason</th><th>What</th><th className="r">Value</th></tr></thead>
+                  <tbody>{list.slice(0, 200).map((c, n) => <tr key={n}><td>{dayKey(c.at)} {timeOf(c.at)}</td><td>{c.byName || "Not recorded"}</td><td>{c.approvedByName ?? "—"}</td><td>{c.reason}{c.note ? `: ${c.note}` : ""}</td><td>{c.unsentOnly ? "Unsent items off an order: " : ""}{c.lines.slice(0, 4).join(", ")}{c.lines.length > 4 ? ` +${c.lines.length - 4} more` : ""}{c.table ? ` · Table ${c.table}` : ""} · {c.orderType}</td><td className="r">{formatMoney(c.totalCents)}</td></tr>)}</tbody>
+                </table>
+                {list.length > 200 && <p className="muted">Showing the latest 200 of {list.length}.</p>}
+              </div>
+            )}
+          </div>
+        );
+      })()}
       {tab === "promotions" && (
         promoRep === null ? <p className="muted">Loading promotions…</p> : (
           <>

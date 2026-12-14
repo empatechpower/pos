@@ -13,12 +13,14 @@ export type Permission = "print.manage" | "print.reprint" | "catalog.manage" | "
   /** A login tied to an outlet or franchise changing prices in the price lists only its own outlets use. Off unless the brand turns it on. */
   | "prices.outlet"
   /** Voiding one item the kitchen already has, without being able to refund or void whole orders. Anyone who may refund may also do this. */
-  | "item.void";
+  | "item.void"
+  /** Cancelling a whole ticket before it is sent or paid ("Void Order"): W-Template handover §5 (13 Dec 2026) asks for a manager and a reason. */
+  | "order.cancel";
 
 const DEFAULTS: Record<Role, Permission[]> = {
   cashier: ["wallet.read", "wallet.topup", "wallet.spend", "print.reprint"],
-  manager: ["wallet.read", "wallet.topup", "wallet.spend", "wallet.refund", "audit.read", "device.manage", "catalog.manage", "print.manage", "print.reprint", "order.refund", "discount.approve", "shift.approve", "tax.remove", "drawer.cash", "item.void"],
-  owner: ["wallet.read", "wallet.topup", "wallet.spend", "wallet.refund", "audit.read", "device.manage", "catalog.manage", "print.manage", "print.reprint", "staff.manage", "order.refund", "discount.approve", "shift.approve", "tax.remove", "drawer.cash", "session.stay", "item.void"],
+  manager: ["wallet.read", "wallet.topup", "wallet.spend", "wallet.refund", "audit.read", "device.manage", "catalog.manage", "print.manage", "print.reprint", "order.refund", "discount.approve", "shift.approve", "tax.remove", "drawer.cash", "item.void", "order.cancel"],
+  owner: ["wallet.read", "wallet.topup", "wallet.spend", "wallet.refund", "audit.read", "device.manage", "catalog.manage", "print.manage", "print.reprint", "staff.manage", "order.refund", "discount.approve", "shift.approve", "tax.remove", "drawer.cash", "session.stay", "item.void", "order.cancel"],
   // An AI helper or script: change the menu and prices, read reports and credit, reprint tickets. It can never move money,
   // freeze credit, manage devices or printers, or create staff.
   agent: ["wallet.read", "audit.read", "catalog.manage", "print.reprint"],
@@ -40,6 +42,7 @@ export const rolePermissions = (role: Role, merchantId?: string | null): Permiss
 export const PERMISSION_OPTIONS: Array<{ id: Permission; label: string; help: string; roles: Array<"cashier" | "manager">; family: "till" | "office" }> = [
   { id: "order.refund", label: "Refund and void orders, and void an item already sent", help: "Without it, a manager's code and PIN is asked for each time.", roles: ["cashier", "manager"], family: "till" },
   { id: "item.void", label: "Void an item already sent to the kitchen", help: "For someone who should void items but not refund or void whole orders. Anyone who can refund can already do this. Without it, a manager's code and PIN is asked for each time.", roles: ["cashier", "manager"], family: "till" },
+  { id: "order.cancel", label: "Cancel a whole ticket before it is sent or paid (Void Order)", help: "A reason is always asked for and recorded. Without it, a manager's code and PIN is asked for each time. Anyone who can refund can already do this.", roles: ["cashier", "manager"], family: "till" },
   { id: "discount.approve", label: "Give any discount or change a price", help: "Without it, discounts above the cashier's limit need a manager's code and PIN.", roles: ["cashier", "manager"], family: "till" },
   { id: "shift.approve", label: "Close a shift whose cash does not match, and close other people's shifts", help: "Without it, a manager approves the difference.", roles: ["cashier", "manager"], family: "till" },
   { id: "tax.remove", label: "Take the tax off an order", help: "Only where the country's tax rules allow it. Without it, a manager's code and PIN is asked for.", roles: ["cashier", "manager"], family: "till" },
@@ -100,7 +103,7 @@ export function permissionsOf(s: Who): Permission[] {
   const base = named ? [...ALWAYS, ...named.perms] : rolePermissions(s.role, m);
   if (s.role === "owner" || s.role === "agent") return base;
   // Voiding one item is the smaller part of refunding: whoever may refund may void an item, whatever else is set.
-  const implied = (list: Permission[]): Permission[] => (list.includes("order.refund") && !list.includes("item.void") ? [...list, "item.void"] : list);
+  const implied = (list: Permission[]): Permission[] => (list.includes("order.refund") ? [...new Set<Permission>([...list, "item.void", "order.cancel"])] : list);
   const allow = (s.permAllow ?? s.perm_allow ?? []).filter((p): p is Permission => GIVABLE().includes(p as Permission));
   const deny = new Set((s.permDeny ?? s.perm_deny ?? []).filter((p) => !ALWAYS.includes(p as Permission)));
   return implied([...new Set([...base, ...allow])].filter((p) => !deny.has(p)));

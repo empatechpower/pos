@@ -117,7 +117,7 @@ export async function parseXlsx(bytes: Uint8Array, maxRows = 20_000): Promise<st
 
 // ---- 2. the table as items ----------------------------------------------------------------------
 
-export type ItemField = "name" | "variant" | "description" | "category" | "subcategory" | "price" | "barcode" | "sku" | "cost" | "stock" | "low" | "unit" | "types" | "soldas";
+export type ItemField = "name" | "variant" | "description" | "category" | "subcategory" | "price" | "barcode" | "sku" | "cost" | "stock" | "low" | "unit" | "types" | "soldas" | "addons";
 /**
  * An item has ONE name, and it takes any language (TengSern, 3 Dec 2026): "Thai Wanton Mee 泰式云吞面" is one name. There is no
  * second-name column; a column such as "Chinese name" is not read.
@@ -140,8 +140,10 @@ const HEADINGS: Record<ItemField, RegExp> = {
   types: /^(variationordertypes)$/,
   // The order types the item is sold under at all (Waffle's "order_types"), beside the ones a row's price is for.
   soldas: /^(ordertypes)$/,
+  // The add-on sets (option groups) the item carries, by name only: the file does not say what is in them (Waffle's "add_on_sets").
+  addons: /^(addonsets|addonset|modifiersets|modifiergroups|optionsets)$/,
 };
-const ORDER: ItemField[] = ["name", "variant", "description", "subcategory", "category", "low", "stock", "cost", "price", "barcode", "sku", "unit", "types", "soldas"];
+const ORDER: ItemField[] = ["name", "variant", "description", "subcategory", "category", "low", "stock", "cost", "price", "barcode", "sku", "unit", "types", "soldas", "addons"];
 
 /** Which column holds what, from the heading row. A heading that could be two things goes to the more specific one. Unknown columns are left out. */
 export function mapItemColumns(header: readonly string[]): Partial<Record<ItemField, number>> {
@@ -203,6 +205,8 @@ export interface ImportItem {
   sizes?: ImportSize[];
   /** The file gives no price ("VARIABLE"): an open-price item, the cashier types the price at each sale. */
   openPrice?: boolean;
+  /** Add-on sets (option groups) the file names for the item. Only the names: an item gets a set the shop already has under that name. */
+  addOns?: string[];
 }
 
 /** "POS (Dine-in)" and "POS (Takeaway)" are both "POS": the name before the bracket. "ALL" stays "ALL". */
@@ -219,7 +223,26 @@ export function orderTypeGroups(table: readonly (readonly string[])[], cols: Par
   const bases = [...count].sort((a, b) => b[1] - a[1]).map(([b]) => b);
   return { bases, main: bases[0] ?? null };
 }
-export interface ImportProblem { row: number; text: string }
+/** `out` on a note: the item was left out of the import (a problem always is). `rows`: every row of the file that belongs to it. */
+export interface ImportProblem { row: number; text: string; out?: boolean; rows?: number[] }
+
+/**
+ * What an import could not take, kept in full so nothing is lost (Kickoff C3.19): each row left out, as the file had it (every column
+ * under its own heading, the source's own ids included), with why. They are stored beside the menu and are never sellable.
+ */
+export interface ImportException { row: number; reason: string; raw: Record<string, string> }
+export function importExceptions(table: readonly (readonly string[])[], left: readonly ImportProblem[]): ImportException[] {
+  const head = (table[0] ?? []).map((h, i) => String(h ?? "").trim() || `Column ${i + 1}`);
+  const out = new Map<number, ImportException>();
+  for (const p of left) for (const row of p.rows ?? [p.row]) {
+    const r = table[row - 1];
+    if (row < 2 || !r || out.has(row)) continue;
+    const raw: Record<string, string> = {};
+    r.forEach((v, i) => { const t = String(v ?? "").trim(); if (t) raw[head[i] ?? `Column ${i + 1}`] = t.slice(0, 500); });
+    out.set(row, { row, reason: p.text.slice(0, 300), raw });
+  }
+  return [...out.values()].sort((a, b) => a.row - b.row);
+}
 
 const num = (v: string | undefined): number | null => {
   const t = String(v ?? "").trim().replace(/^(S?\$|SGD|RM)\s*/i, "").replace(/,/g, "");
@@ -275,6 +298,7 @@ export function rowsToItems(table: readonly (readonly string[])[], cols: Partial
     const item: Raw = { row, name: base.slice(0, 80), variant: PLAIN_VARIANT.test(variant) ? "" : variant.slice(0, 40), category: get(r, "category").replace(/\s+/g, " ").slice(0, 60), priceCents };
     if (open) item.openPrice = true;
     if (cols.types !== undefined) item.types = typeBases(r[cols.types]);
+    if (cols.addons !== undefined) { const a = [...new Set(String(r[cols.addons] ?? "").split("|").map((x) => x.replace(/\s+/g, " ").trim().slice(0, 60)).filter(Boolean))].slice(0, 20); if (a.length) item.addOns = a; }
     if (cols.soldas !== undefined) { const b = typeBases(r[cols.soldas]); if (b.length && !b.some((t) => t.toUpperCase() === "ALL")) item.soldAs = b; }
     const sub = get(r, "subcategory").replace(/\s+/g, " ").slice(0, 60);
     if (sub) item.subcategory = sub;
@@ -307,6 +331,12 @@ export function rowsToItems(table: readonly (readonly string[])[], cols: Partial
       (item.prices ??= {})[c.label] = cents;
     }
     if (!wrong) raws.push(item);
+  }
+  // Add-on sets belong to the item: every row of it carries the ones named on any of its rows.
+  if (cols.addons !== undefined) {
+    const all = new Map<string, string[]>();
+    for (const r of raws) { const k = r.name.toLowerCase(); const a = all.get(k) ?? []; for (const x of r.addOns ?? []) if (!a.some((y) => y.toLowerCase() === x.toLowerCase())) a.push(x); all.set(k, a); }
+    for (const r of raws) { const a = all.get(r.name.toLowerCase())!; if (a.length) r.addOns = a.slice(0, 20); }
   }
   // Priced by order type: the rows of one item and size are folded into one. The main order type's row gives the price; the row of
   // another order type gives the price in the price list of that name ("EV & Tenant"). An item listed once is that price wherever it is sold.
@@ -343,7 +373,10 @@ export function rowsToItems(table: readonly (readonly string[])[], cols: Partial
         const mainName = o.mainType ?? orderTypeGroups(table, cols).main;
         const only = [...new Set(g.flatMap((x) => (sold(x, main) ? x.types ?? [] : x.soldAs ?? [])))].join(", ");
         const text = `${g[0]!.name}: ${g.some((x) => sold(x, main)) ? `the file has a price for it only under ${only}` : `it is sold only under ${only}`}, not under ${mainName}, so it was not imported.`;
-        if (!notes.some((n) => n.text === text)) notes.push({ row: g[0]!.row, text });
+        // One note for the item, however many sizes it has; every one of its rows is remembered, so all of them are kept.
+        const said = notes.find((n) => n.text === text);
+        if (said) said.rows = [...(said.rows ?? []), ...g.map((x) => x.row)].sort((p, q) => p - q);
+        else notes.push({ row: g[0]!.row, text, out: true, rows: g.map((x) => x.row) });
         continue;
       }
       for (const x of g) if (x !== m) for (const t of x.types ?? []) if (lists.has(t) && !x.openPrice) (m.prices ??= {})[t] = x.priceCents;

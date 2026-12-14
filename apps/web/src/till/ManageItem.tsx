@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { formatMoney, menuFor, type Catalog, type MenuEntry } from "@pos/core";
+import { formatMoney, menuFor, type Catalog, type MenuEntry, type OptionChoice, type OptionGroup } from "@pos/core";
 import { authHeader, staffFetch } from "../auth";
 import { refreshReference } from "../sync";
 import { ProtoModal } from "../proto/ProtoDialog";
@@ -38,14 +38,58 @@ export function ManageItem({ item, catalog, outletId, channels, onClose, readOnl
     if (!r.ok) return setMsg("That was not saved.");
     setMsg(`${label} saved.`);
     await refreshReference();
+    // The till on this device shows the change at once (it otherwise looks every half minute).
+    window.dispatchEvent(new Event("pos:catalog-refresh"));
   }
   const save = (body: object) => run("Item", async () => { const r = await staffFetch("/api/catalog/products", { method: "POST", body: { id: item.id, name: product.name, category: product.category, pointsExempt: product.pointsExempt, ...body } }); return "res" in r ? r.res : r; });
+
+  // One option sold out inside a group ("86" one milk, one protein) without leaving the till. An option that stands for a menu item
+  // (a set's part) follows that item, so it is not switched here. An add-on can be switched on every item that offers it at once.
+  const groups: OptionGroup[] = product.options ?? [];
+  const [everywhere, setEverywhere] = useState(true);
+  const same = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+  const others = (g: OptionGroup, c: OptionChoice) => (g.variant ? [] : catalog.products.filter((x) => x.id !== product.id && (x.options ?? []).some((h) => !h.variant && same(h.name, g.name) && h.choices.some((d) => !d.productId && same(d.name, c.name)))));
+  const setChoice = (g: OptionGroup, c: OptionChoice, out: boolean) => run(out ? `${c.name} sold out:` : `${c.name} back on sale:`, async () => {
+    const flip = (list: OptionGroup[], own: boolean) => list.map((h) => ((own ? h.id === g.id : !h.variant && same(h.name, g.name)) ? { ...h, choices: h.choices.map((d) => ((own ? d.id === c.id : !d.productId && same(d.name, c.name)) ? { ...d, soldOut: out || undefined } : d)) } : h));
+    const todo = [{ x: product, own: true }, ...(everywhere ? others(g, c).map((x) => ({ x, own: false })) : [])];
+    let last: Response | { problem: string } | null = null;
+    for (const [i, { x, own }] of todo.entries()) {
+      const r = await staffFetch("/api/catalog/products", { method: "POST", body: { id: x.id, name: x.name, category: x.category, pointsExempt: x.pointsExempt, options: flip(x.options ?? [], own) } });
+      last = "res" in r ? r.res : r;
+      if (!last || "problem" in last || !last.ok) return i > 0 ? { problem: `Saved on ${i} of ${todo.length} items. It stopped at ${x.name}: tap again to finish.` } : last;
+    }
+    return last;
+  });
+  const optionRows = groups.filter((g) => g.choices.length).map((g) => (
+    <div key={g.id}>
+      <div className="row"><span><strong>{g.name}</strong></span></div>
+      {g.choices.map((c) => {
+        const n = everywhere ? others(g, c).length : 0;
+        return (
+          <div className="row" key={c.id}>
+            <span>{c.name}{c.soldOut && !c.productId ? <small className="error"> · sold out</small> : null}</span>
+            {c.productId ? <small className="muted">Follows the item it stands for</small>
+              : readOnly ? <strong>{c.soldOut ? "Sold out" : "On sale"}</strong>
+              : <button className={c.soldOut ? "selected" : ""} disabled={busy} aria-label={`${g.name}: ${c.name}`} onClick={() => void setChoice(g, c, !c.soldOut)}>{c.soldOut ? "Sold out (tap to put back)" : "On sale (tap to mark sold out)"}{n ? ` · and ${n} other item${n === 1 ? "" : "s"}` : ""}</button>}
+          </div>
+        );
+      })}
+    </div>
+  ));
+  const optionPart = groups.some((g) => g.choices.length) ? (
+    <>
+      <h3>Options</h3>
+      {!readOnly && groups.some((g) => !g.variant) && <label className="row"><span>Switch an add-on on every item that offers it<br /><small className="muted">Same group name and option name. Sizes and variations change on this item only.</small></span><input type="checkbox" aria-label="Switch an add-on on every item that offers it" checked={everywhere} onChange={(e) => setEverywhere(e.target.checked)} /></label>}
+      {optionRows}
+    </>
+  ) : null;
 
   if (readOnly) return (
     <ProtoModal title={`Manage · ${item.name}`} wide onClose={onClose}>
       <p className="muted">{product.description || "No description for this item."}</p>
       {product.barcode && <div className="row"><span>Barcode or SKU</span><span>{product.barcode}</span></div>}
       <div className="row"><span>Availability</span><strong>{product.soldOut ? "Sold out" : "On sale"}</strong></div>
+      {optionPart}
       <h3>Price</h3>
       {[...lists.values()].map((l) => <div className="row" key={l.id}><span>{l.channels.join(", ")}<small className="muted"> · {l.name}</small></span><strong>{formatMoney(l.cents)}</strong></div>)}
       {lists.size === 0 && <p className="muted">This item is not priced in any dining option here.</p>}
@@ -67,6 +111,7 @@ export function ManageItem({ item, catalog, outletId, channels, onClose, readOnl
           <input type="file" accept="image/png,image/jpeg,image/webp" hidden aria-label="Photo" onChange={(e) => { const f = e.target.files?.[0]; if (!f) return; if (f.size > 300_000) return setMsg("Photos are at most 300 KB."); void run("Photo", () => fetch(`/api/catalog/products/${item.id}/image`, { method: "PUT", headers: { "content-type": f.type, ...authHeader() }, body: f }).catch(() => null)); }} />
         </label>
       </div>
+      {optionPart}
       <h3>Price</h3>
       {[...lists.values()].map((l) => (
         <div className="row" key={l.id}>

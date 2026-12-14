@@ -12,6 +12,9 @@ export interface CancelledTicket {
   /** Who was signed in. */
   byCode: string;
   byName: string;
+  /** The manager who allowed it, when the person at the till may not cancel a ticket alone. */
+  approvedBy?: string;
+  approvedByName?: string;
   items: number;
   totalCents: number;
   orderType: string;
@@ -25,6 +28,8 @@ export interface CancelledTicket {
 }
 /** The reasons offered. "Other" asks for a few words. */
 export const CANCEL_REASONS = ["Wrong order", "Customer left", "Duplicate", "Other"] as const;
+/** The reasons this shop offers: its own list when it has one (Settings, Discounts and price changes), else the built-in one; "Other" always last. */
+export const cancelReasons = (own?: readonly string[]): string[] => (own?.length ? [...own.filter((r) => r.toLowerCase() !== "other"), "Other"] : [...CANCEL_REASONS]);
 
 const LS = "pos.cancelLog";
 const queued = (): CancelledTicket[] => { try { return JSON.parse(localStorage.getItem(LS) ?? "[]") as CancelledTicket[]; } catch { return []; } };

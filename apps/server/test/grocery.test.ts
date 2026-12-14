@@ -222,6 +222,21 @@ Fried Wanton,,Crispy,Fave Side Dishes,10 pcs,7.90,8.80,,FW10`;
     expect((await importRows(rows)).json.counts).toMatchObject({ change: 0, same: 1 });
   });
 
+  it("add-on sets named in the file: an item gets a set the menu already has, and a set it does not have is said once", async () => {
+    const sugar = { id: "sugar", name: "Sugar Level", kind: "single", required: false, choices: [{ id: "less", name: "Less Sugar", priceCents: 0 }, { id: "none", name: "No Sugar", priceCents: 0 }] };
+    expect((await call("/api/catalog/products", { body: { name: "Bandung", category: "Hot drinks", priceCents: 250, options: [sugar] }, ...as(mgr) })).status).toBe(200);
+    const rows = [{ row: 2, name: "Teh Tarik", priceCents: 350, sizes: [{ name: "Hot", priceCents: 350 }, { name: "Cold", priceCents: 390 }], addOns: ["Sugar Level", "No Ice"] }, { row: 4, name: "Rose Syrup", category: "Hot drinks", priceCents: 200, addOns: ["sugar level"] }];
+    const p = (await importRows(rows)).json;
+    expect(p.items.map((i: any) => `${i.name}:${i.what}:${i.changes.join()}`)).toEqual(["Teh Tarik:change:add-on sets: Sugar Level", "Rose Syrup:new:"]);
+    expect(p.problems.map((x: any) => `${x.row}:${x.text}`)).toEqual([expect.stringMatching(/^1:The file names 1 add-on set your menu does not have: No Ice \(1 item\)\. /)]);
+    await importRows(rows, true);
+    const m = await menu(); const of = (n: string) => m.products.find((x: any) => x.name === n).options.map((g: any) => `${g.id}:${g.name}:${g.choices.length}`);
+    // The sizes stay as they were; the set is a copy with the same choices.
+    expect(of("Teh Tarik")).toEqual(["variant:Variant:3", "sugar:Sugar Level:2"]);
+    expect(of("Rose Syrup")).toEqual(["sugar:Sugar Level:2"]);
+    expect((await importRows(rows)).json.counts).toMatchObject({ new: 0, change: 0, same: 2 });
+  });
+
   it("keeping categories: an item already here stays where it is, and a new one joins the file's other items of its category", async () => {
     const rows = [{ row: 2, name: "Teh Tarik", category: "Drinks (hot)", priceCents: 350 }, { row: 3, name: "Kopi Tarik", category: "Drinks (hot)", priceCents: 300 }];
     expect((await importRows(rows)).json.items.find((i: any) => i.name === "Teh Tarik").changes).toEqual(["category: Hot drinks to Drinks (hot)"]);
@@ -229,6 +244,27 @@ Fried Wanton,,Crispy,Fave Side Dishes,10 pcs,7.90,8.80,,FW10`;
     expect(kept.json.items.map((i: any) => `${i.name}:${i.what}`)).toEqual(["Kopi Tarik:new"]);
     await call("/api/catalog/import", { body: { rows, keepCategory: true, apply: true }, ...as(mgr) });
     expect((await menu()).products.filter((x: any) => /Tarik/.test(x.name)).map((x: any) => x.category)).toEqual(["Hot drinks", "Hot drinks"]);
+  });
+  it("rows an import cannot take are kept in full, never on the menu, until someone marks them done", async () => {
+    const rows = [{ row: 2, name: "Milo Dinosaur", category: "Hot drinks", priceCents: 420 }];
+    const left = [{ row: 3, reason: "Bath: it is sold only under Grooming Services, not under POS, so it was not imported.", raw: { ID: "wf-881", Name: "Bath", Price: "3000", "Sold as": "Grooming Services" } }, { row: 1, reason: "a heading is not a row", raw: { a: "b" } }, { row: 4, reason: "", raw: { a: "b" } }];
+    // Checking keeps nothing; importing does.
+    await call("/api/catalog/import", { body: { rows, exceptions: left, fileName: "items.xlsx" }, ...as(mgr) });
+    const list = async () => (await call("/api/catalog/import/exceptions", as(mgr))).json.exceptions as any[];
+    expect(await list()).toEqual([]);
+    expect((await call("/api/catalog/import", { body: { rows, apply: true, exceptions: left, fileName: "items.xlsx" }, ...as(mgr) })).json).toMatchObject({ applied: true, kept: 1 });
+    let got = await list();
+    expect(got).toHaveLength(1);
+    expect(got[0]).toMatchObject({ fileName: "items.xlsx", row: 3, raw: { ID: "wf-881", Name: "Bath", Price: "3000", "Sold as": "Grooming Services" } });
+    expect((await menu()).products.some((x: any) => x.name === "Bath")).toBe(false);
+    // The same file again does not pile them up; a cashier cannot see or clear them.
+    await call("/api/catalog/import", { body: { rows, apply: true, exceptions: left, fileName: "items.xlsx" }, ...as(mgr) });
+    got = await list();
+    expect(got).toHaveLength(1);
+    expect((await call("/api/catalog/import/exceptions", as(cashier))).status).toBe(403);
+    expect((await call(`/api/catalog/import/exceptions/${got[0].id}/done`, { body: {}, ...as(mgr) })).json).toEqual({ ok: true });
+    expect(await list()).toEqual([]);
+    expect((await call(`/api/catalog/import/exceptions/${got[0].id}/done`, { body: {}, ...as(mgr) })).status).toBe(404);
   });
 });
 

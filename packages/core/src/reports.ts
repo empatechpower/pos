@@ -103,6 +103,11 @@ export interface MixRow {
 }
 export interface MixFilter { category?: string; channel?: string; weekday?: number }
 
+/** An item typed at the till, not on the menu (Kickoff C2.11: reported separately). Its id is made up at the till and starts with this. */
+export const isOpenItem = (productId: string) => productId.startsWith("extra:");
+/** The heading those sales are reported under, apart from every menu category. */
+export const OPEN_ITEM_CATEGORY = "Open items (not on the menu)";
+
 /**
  * Product Mix: what sold, what didn't. Revenue is the item price before discounts; share is of all item sales in the selection. Given each
  * item's cost (`costOf`), it also says what the items cost and the profit on them. The cost is the item's cost as it is now (costs are not
@@ -117,7 +122,7 @@ export function productMix(all: readonly OrderState[], categoryOf: (productId: s
     if (filter.weekday !== undefined && reportWeekday(o.openedAt) !== filter.weekday) continue;
     for (const l of o.lines) {
       if (l.qty <= 0) continue;
-      const category = categoryOf(l.productId) || "Other";
+      const category = categoryOf(l.productId) || (isOpenItem(l.productId) ? OPEN_ITEM_CATEGORY : "Other");
       if (filter.category && category !== filter.category) continue;
       const x = m.get(l.name) ?? { name: l.name, category, qty: 0, cents: 0, costedQty: 0, costedCents: 0, costCents: 0, grams: 0 };
       // A weighed line keeps its own weight; its quantity is how many packs of that weight (TengSern, 9 Dec 2026).
@@ -183,7 +188,7 @@ export function comboPartsMix(all: readonly OrderState[], categoryOf: (productId
     for (const l of o.lines) {
       if (l.qty <= 0) continue;
       for (const part of comboAllocation(l, aloneOf)) {
-        const x = m.get(part.productId) ?? { productId: part.productId, name: part.name, category: categoryOf(part.productId) || "Other", qty: 0, cents: 0 };
+        const x = m.get(part.productId) ?? { productId: part.productId, name: part.name, category: categoryOf(part.productId) || (isOpenItem(part.productId) ? OPEN_ITEM_CATEGORY : "Other"), qty: 0, cents: 0 };
         x.qty += part.qty; x.cents += part.cents;
         m.set(part.productId, x);
       }

@@ -1073,6 +1073,16 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     return { from, to, ...promoSettlement(orders, (id) => outletOf.get(id) ?? config.outletName) };
   });
 
+  /**
+   * Tickets cancelled before they were sent or paid, and held orders discarded (Kickoff C8.6: by person, approver, reason and time, as a
+   * report of its own and not a search of the log). They never became orders, so the audit log is where they live; this reads them back.
+   */
+  app.get("/api/reports/cancelled", { preHandler: needs("audit.read") }, async () => {
+    if (!db) return { tickets: [] };
+    const r = await db.query("SELECT action, detail, extract(epoch from created_at)*1000 AS made FROM audit_log WHERE merchant_id=$1 AND action IN ('order.cancelled_unsent','order.unsent_items_removed') AND created_at > now() - interval '400 days' ORDER BY id DESC LIMIT 3000", [merchantId]);
+    return { tickets: r.rows.map((x) => { const d = (x.detail ?? {}) as Record<string, unknown>; return { at: Number(d.at) || Math.round(Number(x.made)), unsentOnly: x.action === "order.unsent_items_removed", reason: String(d.reason ?? ""), note: d.note ? String(d.note) : undefined, byName: String(d.byName ?? ""), approvedByName: d.approvedByName ? String(d.approvedByName) : undefined, items: Number(d.items) || 0, totalCents: Number(d.totalCents) || 0, orderType: String(d.orderType ?? ""), table: d.table ? String(d.table) : undefined, lines: Array.isArray(d.lines) ? (d.lines as unknown[]).map(String) : [], device: d.device ? String(d.device) : undefined }; }) };
+  });
+
   /** What each item costs the shop, for the profit in the reports: anyone who may read the reports (the menu screens have their own). */
   app.get("/api/reports/costs", { preHandler: needs("audit.read") }, async () => ({ costs: db ? await costsOf(db, merchantId) : {} }));
 
@@ -1359,6 +1369,18 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   app.delete<{ Params: { id: string } }>("/api/agents/:id", { preHandler: needs("staff.manage") }, async (req, reply) =>
     (await revokeAgent(db, merchantId, req.params.id, req.staff!.id)) ? { ok: true } : reply.code(404).send({ error: "agent_not_found" }));
 
+  /**
+   * Parked orders carried from one shift into the next (Kickoff C2: parked orders get an end-of-day review; carrying one over takes a
+   * manager and is logged). They live on the till, so the till reports what it carried, and who allowed it.
+   */
+  app.post<{ Body: { approvedBy?: unknown; approvedByName?: unknown; orders?: unknown } }>("/api/till/parked-carried", { preHandler: needs("wallet.spend") }, async (req, reply) => {
+    const list = Array.isArray(req.body?.orders) ? (req.body!.orders as Array<Record<string, unknown>>).slice(0, 100) : null;
+    if (!list?.length) return reply.code(400).send({ error: "orders is a list" });
+    const text = (v: unknown, max: number) => String(v ?? "").replace(/\s+/g, " ").trim().slice(0, max);
+    const n = (v: unknown) => (Number.isSafeInteger(Number(v)) && Number(v) >= 0 ? Number(v) : 0);
+    await audit(db, merchantId, req.staff!.id, "order.parked_carried", { approvedBy: text(req.body?.approvedBy, 80), approvedByName: text(req.body?.approvedByName, 60), device: req.device?.name ?? null, orders: list.map((o) => ({ parkedAt: n(o?.savedAt), totalCents: n(o?.totalCents), items: n(o?.items), orderType: text(o?.orderType, 60), ...(text(o?.table, 30) ? { table: text(o?.table, 30) } : {}) })) });
+    return { ok: true, recorded: list.length };
+  });
   app.get("/api/audit", { preHandler: needs("audit.read") }, async () => ({ entries: await recentAudit(db, merchantId) }));
   /**
    * Tickets cancelled at a till before they were sent or paid (Kickoff C8.2: the reason and who did it are recorded). Such a ticket never
@@ -1374,7 +1396,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       if (!reason) continue;
       const cents = Number(t?.totalCents), items = Number(t?.items), at = Number(t?.at);
       await audit(db, merchantId, req.staff!.id, t?.unsentOnly ? "order.unsent_items_removed" : "order.cancelled_unsent", {
-        reason, ...(text(t?.note, 120) ? { note: text(t?.note, 120) } : {}), byCode: text(t?.byCode, 20), byName: text(t?.byName, 60),
+        reason, ...(text(t?.note, 120) ? { note: text(t?.note, 120) } : {}), byCode: text(t?.byCode, 20), byName: text(t?.byName, 60), ...(text(t?.approvedBy, 80) ? { approvedBy: text(t?.approvedBy, 80), approvedByName: text(t?.approvedByName, 60) } : {}),
         items: Number.isSafeInteger(items) && items >= 0 ? items : 0, totalCents: Number.isSafeInteger(cents) && cents >= 0 ? cents : 0,
         orderType: text(t?.orderType, 60), ...(text(t?.table, 30) ? { table: text(t?.table, 30) } : {}), ...(text(t?.orderId, 64) ? { orderId: text(t?.orderId, 64) } : {}),
         lines: (Array.isArray(t?.lines) ? (t!.lines as unknown[]) : []).slice(0, 20).map((l) => text(l, 80)), at: Number.isFinite(at) ? at : null, device: req.device?.name ?? null,

@@ -250,3 +250,5 @@
 .proto .partspicker .partsside button { justify-self: start; min-width: calc(6 * var(--u)); }
 .proto .partspicker .partsside p { margin: 0; font-size: calc(0.8125 * var(--u)); color: #4d6d80; }
 .proto .partdot { display: inline-block; width: calc(0.75 * var(--u)); height: calc(0.75 * var(--u)); border-radius: 50%; margin-right: calc(0.375 * var(--u)); vertical-align: baseline; border: 1px solid #ffffffaa; }
+/* A question that needs an answer now (confirm, a manager's code and PIN) always sits above whatever box asked it, in every look. */
+.proto .overlay:has(> .confirmdialog) { z-index: 90; }

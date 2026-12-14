@@ -1,6 +1,6 @@
 import { deflateRawSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { isKgUnit, findPriceColumns, mapItemColumns, orderTypeGroups, parseCsv, parseXlsx, pricesLookLikeCents, rowsToItems } from "../src/index.js";
+import { importExceptions, isKgUnit, findPriceColumns, mapItemColumns, orderTypeGroups, parseCsv, parseXlsx, pricesLookLikeCents, rowsToItems } from "../src/index.js";
 
 /** A small real .xlsx, built here: a zip of the workbook's XML files, packed the way Excel packs them. */
 function xlsx(sheet: string, shared: string[] = []): Uint8Array {
@@ -136,6 +136,21 @@ describe("a spreadsheet's stock figures for items sold by weight", () => {
     expect([isKgUnit("KG"), isKgUnit("/kg"), isKgUnit("g"), isKgUnit(undefined)]).toEqual([true, true, false, false]);
   });
 
+  it("add-on sets named on any row of an item belong to the item", () => {
+    const table = [
+      ["name", "categories", "add_on_sets", "variation_name", "variation_price", "variation_order_types"],
+      ["Teh", "Drinks", "Sugar Level|No Ice", "Hot", "220", "POS (Dine-in)"],
+      ["Teh", "Drinks", "sugar level | Serve Later", "Cold", "280", "POS (Dine-in)"],
+      ["Rice", "Mains", "", "Default", "100", "ALL"],
+    ];
+    const cols = mapItemColumns(table[0]!);
+    expect(cols.addons).toBe(2);
+    expect(rowsToItems(table, cols, { cents: true }).items).toEqual([
+      { row: 2, name: "Teh", category: "Drinks", priceCents: 220, addOns: ["Sugar Level", "No Ice", "Serve Later"], sizes: [{ name: "Hot", priceCents: 220 }, { name: "Cold", priceCents: 280 }] },
+      { row: 4, name: "Rice", category: "Mains", priceCents: 100 },
+    ]);
+  });
+
   it("a file priced by order type (Waffle's export): one item, the other order type's prices as a price list, and VARIABLE as an open price", () => {
     const table = [
       ["name", "categories", "order_types", "variation_name", "variation_price", "variation_order_types"],
@@ -175,6 +190,12 @@ describe("a spreadsheet's stock figures for items sold by weight", () => {
       { row: 17, name: "Claypot", category: "Mains", priceCents: 2580, prices: { "EV & Tenant": 2322 } },
     ]);
     expect(notes.map((n) => n.text)).toEqual(["Bath: it is sold only under Grooming Services, not under POS, so it was not imported."]);
+    // What was left out is kept in full (Kickoff C3.19): both rows of the item, every column under its own heading, with why.
+    const keptRows = importExceptions(table, notes.filter((n) => n.out));
+    expect(keptRows.map((k) => k.row)).toEqual(notes[0]!.rows);
+    expect(keptRows).toHaveLength(2);
+    expect(Object.values(keptRows[1]!.raw)).toEqual(["Bath", "Grooming", "Grooming Services", "Large", "5000", "ALL"]);
+    expect(keptRows[0]!.reason).toContain("sold only under Grooming Services");
     // The other order type as the main one: its prices are the main prices.
     const ev = rowsToItems(table, cols, { cents: true, mainType: "EV & Tenant" }).items;
     expect(ev.find((i) => i.name === "Wing")).toMatchObject({ priceCents: 972, prices: { POS: 1080, QR: 1080 } });

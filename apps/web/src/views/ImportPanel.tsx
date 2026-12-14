@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
-import { findPriceColumns, formatMoney, mapItemColumns, orderTypeGroups, parseCsv, parseXlsx, pricesLookLikeCents, rowsToItems, type Catalog, type ImportItem, type ImportProblem, type ItemField } from "@pos/core";
+import { findPriceColumns, formatMoney, mapItemColumns, orderTypeGroups, importExceptions, parseCsv, parseXlsx, pricesLookLikeCents, rowsToItems, type Catalog, type ImportItem, type ImportProblem, type ItemField } from "@pos/core";
 import { staffFetch } from "../auth";
 import { ItemGroups } from "./ItemGroups";
 
 interface Preview { applied: boolean; counts: { new: number; change: number; same: number; problems: number }; items: Array<{ row: number; name: string; what: "new" | "change"; changes: string[] }>; problems: ImportProblem[]; /** Items whose container deposit the import turns on (the new name says BCRS), and those whose name lost BCRS while the deposit is on. */ depositOn?: Array<{ row: number; name: string }>; depositReview?: Array<{ row: number; name: string }>; depositOff?: boolean }
-const FIELD: Record<ItemField, string> = { name: "Name", variant: "Size or variation", description: "Description", category: "Category", subcategory: "Subcategory", price: "Price", barcode: "Barcode", sku: "SKU", cost: "Cost", stock: "In stock", low: "Low-stock level", unit: "Unit", types: "Order type of the price", soldas: "Order types it is sold under" };
+const FIELD: Record<ItemField, string> = { name: "Name", variant: "Size or variation", description: "Description", category: "Category", subcategory: "Subcategory", price: "Price", barcode: "Barcode", sku: "SKU", cost: "Cost", stock: "In stock", low: "Low-stock level", unit: "Unit", types: "Order type of the price", soldas: "Order types it is sold under", addons: "Add-on sets" };
 
 /**
  * Bring a merchant's item list in from a spreadsheet (Excel or CSV), and keep what each item costs beside what it sells for.
@@ -21,6 +21,8 @@ export function ImportPanel({ catalog, outletId, onChanged }: { catalog: Catalog
   // One answer for every item whose name lost "BCRS": off only when ticked (kickoff specification C5.2).
   const [depositOff, setDepositOff] = useState(false);
   const [keepCat, setKeepCat] = useState(false);
+  /** Set after each import, so the list of kept rows is read again. */
+  const [keptAt, setKeptAt] = useState(0);
 
   const cols = useMemo(() => (table ? mapItemColumns(table[0] ?? []) : {}), [table]);
   // Price columns that name a price list ("Price [Take away]"), apart from the one read as the price.
@@ -48,16 +50,25 @@ export function ImportPanel({ catalog, outletId, onChanged }: { catalog: Catalog
   }
   async function send(apply: boolean, keep = keepCat) {
     setBusy(true); setMsg("");
-    const r = await staffFetch("/api/catalog/import", { body: { rows: read.items, apply, outletId, ...(keep ? { keepCategory: true } : {}), ...(apply && depositOff ? { depositOff: true } : {}) } });
+    // What cannot go in is kept in full with the import (Kickoff C3.19): the rows with a problem, and the items the file sells only elsewhere.
+    // An item the menu refused is kept with every one of its rows (each size is a row of its own in the file).
+    const allRows = (row: number): number[] => {
+      const name = read.items.find((i) => i.row === row)?.name;
+      if (!table || !name || cols.name === undefined) return [row];
+      const found = table.flatMap((r, i) => (i > 0 && String(r[cols.name!] ?? "").replace(/\s+/g, " ").trim().slice(0, 80) === name ? [i + 1] : []));
+      return found.includes(row) ? found : [row, ...found];
+    };
+    const left = apply && table ? importExceptions(table, [...read.problems, ...read.notes.filter((n) => n.out), ...(preview?.problems ?? []).filter((x) => x.row !== 1).map((x) => ({ ...x, rows: allRows(x.row) }))]) : [];
+    const r = await staffFetch("/api/catalog/import", { body: { rows: read.items, apply, outletId, ...(keep ? { keepCategory: true } : {}), ...(apply && depositOff ? { depositOff: true } : {}), ...(apply ? { exceptions: left, fileName } : {}) } });
     setBusy(false);
     if (!("res" in r)) return setMsg(r.problem);
-    const j = (await r.res.json().catch(() => ({}))) as Preview & { error?: string; problems?: unknown };
+    const j = (await r.res.json().catch(() => ({}))) as Preview & { error?: string; problems?: unknown; kept?: number };
     if (!r.res.ok) return setMsg(r.res.status === 403 ? "Only someone who manages the menu can import items." : `Not imported: ${Array.isArray(j.problems) ? (j.problems as unknown as Array<string | ImportProblem>).slice(0, 3).map((x) => (typeof x === "string" ? x : x.text)).join("; ") : j.error ?? "check the file"}.`);
     setPreview(j);
     if (apply) {
       const on = j.depositOn?.length ?? 0, rev = j.depositReview?.length ?? 0;
       const deposit = `${on ? ` Container deposit turned ON for ${on} item${on === 1 ? "" : "s"} now named BCRS.` : ""}${rev ? ` Container deposit ${j.depositOff ? "turned OFF" : "left ON"} for ${rev} item${rev === 1 ? "" : "s"} no longer named BCRS${j.depositOff ? "" : ": check them under Prices"}.` : ""}`;
-      setMsg(`Done: ${j.counts.new} item${j.counts.new === 1 ? "" : "s"} added, ${j.counts.change} changed.${deposit}`); setTable(null); setFileName(""); setDepositOff(false); setKeepCat(false); onChanged?.();
+      setMsg(`Done: ${j.counts.new} item${j.counts.new === 1 ? "" : "s"} added, ${j.counts.change} changed.${deposit}${j.kept ? ` ${j.kept} row${j.kept === 1 ? " was" : "s were"} not imported and ${j.kept === 1 ? "is" : "are"} kept below, under "Not imported yet".` : ""}`); setKeptAt(Date.now()); setTable(null); setFileName(""); setDepositOff(false); setKeepCat(false); onChanged?.();
     }
   }
   // Row 1 is the heading row: a problem there is about a whole column (a price list that does not exist), not about an item.
@@ -128,8 +139,41 @@ export function ImportPanel({ catalog, outletId, onChanged }: { catalog: Catalog
         </details>
       )}
       {msg && <div className="flash" role="status">{msg}</div>}
+      <KeptRows at={keptAt} />
       <CostsTable catalog={catalog} />
     </div>
+  );
+}
+
+/**
+ * Rows an import could not take, kept exactly as the file had them (Kickoff C3.19). They are not on the menu and cannot be sold.
+ * Each stays here until someone adds the item by hand, or fixes the file and imports it again, and marks the row done.
+ */
+function KeptRows({ at }: { at: number }) {
+  const [rows, setRows] = useState<Array<{ id: string; fileName: string; row: number; reason: string; raw: Record<string, string>; at: number }>>([]);
+  const [msg, setMsg] = useState("");
+  const load = async () => { const r = await staffFetch("/api/catalog/import/exceptions"); if ("res" in r && r.res.ok) setRows(((await r.res.json()) as { exceptions: typeof rows }).exceptions); };
+  useEffect(() => { void load(); }, [at]);
+  if (!rows.length) return null;
+  const done = async (id: string) => {
+    setMsg("");
+    const r = await staffFetch(`/api/catalog/import/exceptions/${id}/done`, { method: "POST", body: {} });
+    if (!("res" in r) || !r.res.ok) return setMsg("Not saved. Try again.");
+    setRows((cur) => cur.filter((x) => x.id !== id));
+  };
+  return (
+    <details style={{ marginTop: 16 }}>
+      <summary><b>Not imported yet: {rows.length} row{rows.length === 1 ? "" : "s"}</b> <span className="muted">kept from your files, not on the menu</span></summary>
+      <p className="muted" style={{ fontSize: 13 }}>These rows could not be imported. Everything the file said about them is kept here, so nothing is lost. Add the item by hand, or fix the file and import it again; then press Done.</p>
+      {rows.map((x) => (
+        <details key={x.id} className="editor" style={{ marginTop: 6 }}>
+          <summary style={{ fontSize: 13 }}>{x.fileName || "File"}, row {x.row}: {x.reason}</summary>
+          <table style={{ fontSize: 13, margin: "6px 0" }}><tbody>{Object.entries(x.raw).map(([k, v]) => <tr key={k}><td className="muted" style={{ paddingRight: 12, verticalAlign: "top" }}>{k}</td><td>{v}</td></tr>)}</tbody></table>
+          <button className="secondary sm" onClick={() => void done(x.id)}>Done</button>
+        </details>
+      ))}
+      {msg && <p className="error" role="alert">{msg}</p>}
+    </details>
   );
 }
 

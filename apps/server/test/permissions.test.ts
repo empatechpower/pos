@@ -246,5 +246,12 @@ describe("one person different from their role", () => {
     // on the till: a manager's PIN allows it; another cashier's does not
     expect((await call("/api/approvals", { staff: cashier, body: { approverCode: "MGR", approverPin: "222222", purpose: "void an item", permission: "item.void" } })).json).toMatchObject({ ok: true, approver: { name: "Max" } });
     expect((await call("/api/approvals", { staff: cashier, body: { approverCode: "CAT", approverPin: "3333", permission: "item.void" } })).json.error).toBe("approver_cannot_approve");
+    // Cancelling a whole ticket (Void Order) is its own permission: a cashier asks a manager by default, and whoever may refund may do it.
+    resetRolePermissions("bp");
+    expect(canDo(cat, "order.cancel")).toBe(false);
+    expect(canDo({ role: "manager", merchantId: "bp" }, "order.cancel")).toBe(true);
+    expect(canDo({ ...cat, permAllow: ["order.refund"] }, "order.cancel")).toBe(true);
+    expect((await call("/api/approvals", { staff: cashier, body: { approverCode: "MGR", approverPin: "222222", purpose: "cancel a ticket", permission: "order.cancel" } })).json).toMatchObject({ ok: true });
+    expect((await call("/api/approvals", { staff: cashier, body: { approverCode: "CAT", approverPin: "3333", permission: "order.cancel" } })).json.error).toBe("approver_cannot_approve");
   });
 });

@@ -69,15 +69,35 @@ describe("discount rules and approvals", () => {
     expect((await put({ reasons: ["EV10", "Discount"] })).json.fixed).toEqual({ EV10: 10 }); // a reason taken off the list takes its percentage with it
     expect((await put({ reasons: [] })).json.fixed).toBeUndefined();
   });
+  it("the shop keeps its own reasons for cancelling a ticket; saving other rules leaves them alone", async () => {
+    const put = (body: object) => call("/api/settings/discounts", { bearer: tok.M1, method: "PUT", body: { cashierMaxPercent: 10, cashierMaxAmountCents: 500, ...body } });
+    expect((await put({ cancelReasons: [" Walked  out ", "walked out", "Other", "Kitchen closed"] })).json.cancelReasons).toEqual(["Walked out", "Kitchen closed"]);
+    expect((await put({})).json.cancelReasons).toEqual(["Walked out", "Kitchen closed"]);
+    expect((await call("/api/settings/discounts", { bearer: tok.C1 })).json.cancelReasons).toEqual(["Walked out", "Kitchen closed"]);
+    expect((await put({ cancelReasons: "no" })).status).toBe(400);
+    expect((await put({ cancelReasons: [] })).json.cancelReasons).toBeUndefined();
+  });
   it("a ticket cancelled before it was sent is recorded with its reason and who did it", async () => {
     const send = (tickets: unknown, bearer = tok.C1) => call("/api/till/cancelled", { bearer, method: "POST", body: { tickets } });
     expect((await send("no")).status).toBe(400);
-    const r = await send([{ reason: "Customer left", byCode: "C1", byName: "Cat Cashier", items: 2, totalCents: 1544, orderType: "Dine in", table: "Q", lines: ["1x Wing", "1x Lemon Tea"], at: 1 }, { reason: "", items: 1 }, { reason: "Other", note: "rang up twice", unsentOnly: true, orderId: "o-1", items: 1, totalCents: 350, orderType: "Dine in", lines: ["1x Tea"], at: 2 }]);
+    const r = await send([{ reason: "Customer left", byCode: "C1", byName: "Cat Cashier", items: 2, totalCents: 1544, orderType: "Dine in", table: "Q", lines: ["1x Wing", "1x Lemon Tea"], at: 1, approvedBy: "m-1", approvedByName: "Mia Manager" }, { reason: "", items: 1 }, { reason: "Other", note: "rang up twice", unsentOnly: true, orderId: "o-1", items: 1, totalCents: 350, orderType: "Dine in", lines: ["1x Tea"], at: 2 }]);
     expect(r.json).toEqual({ ok: true, recorded: 2 }); // one with no reason is not a record
     const rows = (await db.query("SELECT action, detail FROM audit_log WHERE merchant_id='bp' AND action IN ('order.cancelled_unsent','order.unsent_items_removed') ORDER BY id")).rows;
     expect(rows.map((x) => x.action)).toEqual(["order.cancelled_unsent", "order.unsent_items_removed"]);
-    expect(rows[0].detail).toMatchObject({ reason: "Customer left", byName: "Cat Cashier", items: 2, totalCents: 1544, table: "Q", lines: ["1x Wing", "1x Lemon Tea"] });
+    expect(rows[0].detail).toMatchObject({ reason: "Customer left", byName: "Cat Cashier", items: 2, totalCents: 1544, table: "Q", lines: ["1x Wing", "1x Lemon Tea"], approvedBy: "m-1", approvedByName: "Mia Manager" });
     expect(rows[1].detail).toMatchObject({ reason: "Other", note: "rang up twice", orderId: "o-1" });
+    // The manager's report reads them back, newest first; a cashier cannot.
+    const rep = await call("/api/reports/cancelled", { bearer: tok.M1 });
+    expect(rep.json.tickets.map((t: any) => `${t.reason}|${t.unsentOnly}|${t.totalCents}`)).toEqual(["Other|true|350", "Customer left|false|1544"]);
+    expect(rep.json.tickets[1]).toMatchObject({ byName: "Cat Cashier", approvedByName: "Mia Manager", table: "Q", lines: ["1x Wing", "1x Lemon Tea"], at: 1 });
+    expect((await call("/api/reports/cancelled", { bearer: tok.C1 })).status).toBe(403);
+  });
+
+  it("parked orders carried into the next shift are recorded with who allowed it", async () => {
+    expect((await call("/api/till/parked-carried", { bearer: tok.C1, method: "POST", body: { orders: [] } })).status).toBe(400);
+    expect((await call("/api/till/parked-carried", { bearer: tok.C1, method: "POST", body: { approvedBy: "m-1", approvedByName: "Mia Manager", orders: [{ savedAt: 5, totalCents: 378, items: 1, orderType: "Dine in", table: "32" }] } })).json).toEqual({ ok: true, recorded: 1 });
+    const row = (await db.query("SELECT detail FROM audit_log WHERE merchant_id='bp' AND action='order.parked_carried'")).rows[0];
+    expect(row.detail).toMatchObject({ approvedByName: "Mia Manager", orders: [{ parkedAt: 5, totalCents: 378, items: 1, orderType: "Dine in", table: "32" }] });
   });
 
   it("starts with sensible limits a cashier may use alone, and only a manager changes them", async () => {

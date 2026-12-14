@@ -7,7 +7,8 @@ export function lineDetails(l: BagLine): Array<{ text: string; amount?: string; 
   const out: Array<{ text: string; amount?: string; strong?: boolean }> = [];
   if (l.weight) out.push({ text: `${l.qty > 1 ? `${l.qty} x ` : ""}${kg(l.weight.grams)} kg x ${formatMoney(l.item.priceCents)}/kg${l.weight.manual ? " (typed)" : ""}` });
   for (const o of l.options) out.push({ text: optionLines([o])[0]!, amount: o.priceCents * ((o.qty || 1) - (o.freeQty ?? 0)) > 0 ? `+${formatMoney(o.priceCents * ((o.qty || 1) - (o.freeQty ?? 0)))}` : undefined }); // units inside the free allowance cost nothing
-  if (l.override) out.push({ text: `Price ${formatMoney(l.unitCents)} → ${formatMoney(l.override.unitCents)} · ${l.override.reason}` });
+  if (l.extra) out.push({ text: `Not on the menu${l.override?.approver ? ` · allowed by ${l.override.approver.name}` : ""}` });
+  else if (l.override) out.push({ text: `Price ${formatMoney(l.unitCents)} → ${formatMoney(l.override.unitCents)} · ${l.override.reason}` });
   for (const d of l.discounts ?? []) out.push({ text: `${d.kind === "percent" ? `${d.value}% off` : `${formatMoney(d.value)} off`} · ${d.reason}` });
   if (l.memberPriced && !l.override) out.push({ text: `Member price (usual ${formatMoney(l.unitCents + (l.item.priceCents - (l.item.memberPriceCents ?? l.item.priceCents)))})` });
   // Take-away packaging: the container the system added (never keyed), and the units the customer brings their own for.
