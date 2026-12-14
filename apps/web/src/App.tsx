@@ -22,6 +22,8 @@ import { Dashboard } from "./views/Dashboard";
 import { Settings } from "./views/Settings";
 import { TillHeader } from "./views/TillHeader";
 import { TEXT_SCALE, usePrefs } from "./prefs";
+import { lookOf } from "./looks";
+import { WaffleBar } from "./till/WaffleBar";
 import { Tabs } from "./views/Tabs";
 import { Printers } from "./views/Printers";
 import { Prices } from "./views/Prices";
@@ -172,6 +174,11 @@ export function App() {
   const hasTables = !!config && config.paymentTiming === "postpay" && config.serviceMode !== "retail" && !!catalog?.channels.some((c) => c.active && c.kind === "dine_in"); // a retail outlet has no tables
   // The staff screens outside the till. The customer-facing ones (shop, kiosk, queue, display) keep the shop's own look.
   const backOffice = route === "manager" || route === "prices" || route === "pricebook" || route === "printers" || route === "devices" || route === "online" || route === "credit" || route === "tabs";
+  // The W-Template look follows its person onto every staff page: the look is written on the page body (windows drawn outside the
+  // page frame read it there), and the pages get the prototype's white bar with a back arrow in place of the standard headers.
+  const waffleLook = !!staff && staffScreen && (route as string) !== "kitchen" && lookOf(prefs.look) === "orange-waffle";
+  useEffect(() => { if (!waffleLook) return; document.body.dataset.look = "orange-waffle"; return () => { delete document.body.dataset.look; }; }, [waffleLook]);
+  const waffleBar = waffleLook && route !== "pos" && route !== "login";
   const shellStyle = { ...(staff ? theme.style : {}), ...(tillStyle ? { "--t-scale": TEXT_SCALE[prefs.textSize] } : {}) } as React.CSSProperties;
   return (
     <div className={`shell ${route === "pos" ? "till-route" : ""} ${tillStyle ? "tillshell" : ""} ${backOffice ? "backoffice" : ""}`} style={shellStyle}>
@@ -181,8 +188,9 @@ export function App() {
       {staff && route !== "kitchen" && route !== "login" && <PrintWatch />}
       {staff && route !== "kitchen" && route !== "login" && <MailboxWatch />}
       <HealthWait />
-      {tillStyle && route !== "pos" && !(route === "login" && !staff) && <TillHeader route={route} config={config ?? null} connected={connected} pending={pending} newOnline={newOnline} hasTables={hasTables} onSync={() => void syncNow()} syncError={status.error} />}
-      {!tillStyle && <header className="top">
+      {waffleBar && <WaffleBar route={route} staff={staff?.name ?? ""} connected={connected} />}
+      {!waffleBar && tillStyle && route !== "pos" && !(route === "login" && !staff) && <TillHeader route={route} config={config ?? null} connected={connected} pending={pending} newOnline={newOnline} hasTables={hasTables} onSync={() => void syncNow()} syncError={status.error} />}
+      {!waffleBar && !tillStyle && <header className="top">
         <div className="brand">
           <b>{config?.name ?? "POS"}</b>
           <span>{config ? `${config.outletName} · ${modeLabel(config.paymentTiming)}` : "waiting for first sync"}</span>

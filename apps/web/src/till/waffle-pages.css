@@ -1,0 +1,103 @@
+/*
+ * The back-office and till pages in the W-Template look (handover §3, "sub-screens"): the same pages, without the standard look's blue.
+ * Generated once from the standard stylesheets: every rule there that paints something blue has a twin here in the W-Template's
+ * charcoal (chosen things), green (the main button) or ink (text). It applies only while the signed-in person's look is the
+ * W-Template (the look is written on the page body) and never on the till itself, which has its own stylesheet (waffle.css).
+ * When a blue rule is added to proto.css, extra.css, till.css or styles.css, add its twin here.
+ */
+body[data-look="orange-waffle"] .shell:not(.till-route) { --page: #f8f8f6; --header: #fff; --beige: #f1f1ef; --line: #e6e6e2; --selected: #f1f1ef; --orange: #0a5c36 !important; --accent: #0a5c36 !important; --accent-ink: #fff !important; --red: #0a5c36; --blue: #2f2f2f; background: #f8f8f6; font-family: -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto { --blue: #2f2f2f; --line: #e6e6e2; font-family: -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
+body[data-look="orange-waffle"] .shell:not(.till-route) main { background: #f8f8f6; }
+
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto { background: #f8f8f6 !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .primary { background: #0a5c36 !important; border-color: #0a5c36 !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .selected { background: #2f2f2f !important; border-color: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .billtitle { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .tile.inorder { border-color: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .qtybadge { background: #0a5c36 !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .editnote { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .mobilebar { background: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .setrail button.selected { background: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .setrail .setback { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .setmain h3 { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .dashstat strong { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .dashtile { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .dashicon { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .ftable.mine { outline-color: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .ftools button { background: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .ordtabs button.selected { background: #2f2f2f !important; border-color: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .tabcard strong { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .tabcard .tabtotal { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .tmseg button.selected { background: #2f2f2f !important; border-color: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .radiorow.selected .radiodot { background: #2f2f2f !important; border-color: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .checkstub { border-color: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .stubno { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .checks-top h2 { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .telegrammini { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .pickbanner { background: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .pickbanner button { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .ftable.picksrc { outline-color: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .frow.picksrc { outline-color: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .totals .unlink { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .setours .perm-table th { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .order-details .od-title { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .order-details .od-total b { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .order-details .od-items th { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .order-details .od-grand { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .t-titlerow h2 { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .t-round { background: #0a5c36 !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .t-flash { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .t-pill.on { background: #2f2f2f !important; border-color: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .t-tenders button.on { background: #2f2f2f !important; border-color: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .t-primary { border-color: #0a5c36 !important; background: #0a5c36 !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .t-seg button.on { background: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .t-mobilebar { background: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .t-closesheet { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .t-tag { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .t-tablemap { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .t-seg button { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .dot.s-seated { background: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .t-table { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .t-trow { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .t-menulist button { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .t-checks { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .t-check.addtile { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .t-edfoot .t-primary { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .t-picklist button { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .dash-stats > div { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .dash-open { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .dash-tile { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .t-chiprow button { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .t-chiprow button.on { background: #2f2f2f !important; border-color: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .t-pay-panel .t-keypad button.quick { border-color: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .t-choices button.on { background: #2f2f2f !important; border-color: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .orders-screen .orders-search { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .orders-screen .orders-tabs button.on { background: #2f2f2f !important; border-color: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .orders-screen .orders-chips button.on { background: #2f2f2f !important; border-color: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .settings-rail button.on { background: #2f2f2f !important; border-color: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .settings-body button.primary { background: #0a5c36 !important; border-color: #0a5c36 !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .settings .settings-rail button.on { background: #2f2f2f !important; border-color: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .orders-screen button.primary.sm { background: #0a5c36 !important; border-color: #0a5c36 !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .t-ftools button { background: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .opt-till .opt-pills button.on { background: #2f2f2f !important; border-color: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .opt-till .opt-cta { background: #0a5c36 !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .t-dialog button.primary { background: #0a5c36 !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .orders-tabs button.on { background: #2f2f2f !important; border-color: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .orders-chips button.on { background: #2f2f2f !important; border-color: #2f2f2f !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .ord-badge.refunded { color: #2b2b2b !important; }
+
+/* The bar on top of every page: white, a back arrow to the checkout, the page's name (the prototype's screen header). */
+.wt-bar { height: 56px; display: flex; align-items: center; gap: 12px; padding: 0 16px; background: #fff; border-bottom: 1px solid #eee; flex-shrink: 0; position: sticky; top: 0; z-index: 30; color: #2b2b2b; font-family: -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
+.wt-bar .back { width: 42px; height: 42px; font-size: 21px; background: none; border: 0; cursor: pointer; color: #2b2b2b; border-radius: 8px; }
+.wt-bar .back:hover { background: #f1f1ef; }
+.wt-bar .t { font-size: 17px; font-weight: 800; letter-spacing: .3px; }
+.wt-bar .sp { flex: 1; }
+.wt-bar .who { font-size: 13.5px; color: #555; white-space: nowrap; }
+.wt-bar .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #d21f26; margin-right: 7px; }
+.wt-bar .dot.ok { background: #2ecc71; }
+.wt-bar a.chk { font-size: 13px; font-weight: 700; color: #0a5c36; text-decoration: none; padding: 8px 10px; border-radius: 8px; }
+.wt-bar a.chk:hover { background: #f1f1ef; }
+
+/* Text that was light because it sat on the blue page: ink on the pale one. */
+body[data-look="orange-waffle"] .shell:not(.till-route) .proto .emptysearch, body[data-look="orange-waffle"] .shell:not(.till-route) .proto .boardtitle strong, body[data-look="orange-waffle"] .shell:not(.till-route) .proto .tables small, body[data-look="orange-waffle"] .shell:not(.till-route) .proto .category .categorymark { color: #2b2b2b !important; }
+body[data-look="orange-waffle"] .shell:not(.till-route) .t-edfoot .t-primary { background: #fff !important; }

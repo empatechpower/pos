@@ -71,6 +71,8 @@ export interface WaffleTillProps {
   cashStep: number;
   busy: boolean;
   onCash: (receivedCents: number) => void;
+  /** PayNow QR goes straight to the QR for the exact amount, as in the prototype: there is nothing to type or choose first. */
+  onQr?: () => void;
   onPayBack: () => void;
   /** Vouchers already taken on this payment screen (the amount due is what is left after them), and taking another. */
   taken: WaffleRow[];
@@ -204,7 +206,7 @@ export function WaffleTill(p: WaffleTillProps) {
                   <div key={g}>
                     <div className="wt-psec">{title}</div>
                     <div className="wt-pgrid">
-                      {list.map((t) => <button key={t.id} className="wt-pbtn" disabled={!!t.disabled || p.busy} title={t.why} onClick={() => (g !== "voucher" ? setOther(t.id) : t.valueCents ? p.onVoucher(t.id, t.valueCents) : setVAsk({ id: t.id, label: t.label, value: "" }))}>{t.label}{t.disabled && t.why ? <small>{t.why}</small> : null}</button>)}
+                      {list.map((t) => <button key={t.id} className="wt-pbtn" disabled={!!t.disabled || p.busy} title={t.why} onClick={() => (t.id === "qr" && p.onQr ? p.onQr() : g !== "voucher" ? setOther(t.id) : t.valueCents ? p.onVoucher(t.id, t.valueCents) : setVAsk({ id: t.id, label: t.label, value: "" }))}>{t.label}{t.disabled && t.why ? <small>{t.why}</small> : null}</button>)}
                     </div>
                   </div>
                 ) : null;

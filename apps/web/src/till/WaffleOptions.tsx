@@ -8,12 +8,16 @@ import { defaultSelection, fixVariantPair, formatMoney, resolveOptions, shownGro
  */
 /** What the dialog adds to the choices: how many, a set discount on this item (or a typed percentage), and a note for the kitchen. */
 export interface WaffleExtras { qty: number; note: string; discount: { name: string; percent: number } | null }
-export function WaffleOptions({ name, baseCents, groups, initial, start, discounts, onAdd, onClose }: { name: string; baseCents: number; groups: OptionGroup[]; initial?: ChosenOptionInput[]; start?: ChosenOptionInput[]; /** The shop's set discounts (name and percentage) offered on one item. */ discounts: Array<{ name: string; percent: number }>; onAdd: (sel: ChosenOptionInput[], extras: WaffleExtras) => void; onClose: () => void }) {
-  const [qty, setQty] = useState(1);
-  const [note, setNote] = useState("");
-  const [disc, setDisc] = useState<{ name: string; percent: number } | null>(null);
-  const [typing, setTyping] = useState(false);
-  const [typed, setTyped] = useState("");
+/** Changing a line already on the ticket: what it holds now, taking it off, and the till's fuller line window (seat, course, order type). */
+export interface WaffleEdit { qty: number; note: string; discount: { name: string; percent: number } | null; onRemove: () => void; onMore: () => void }
+export function WaffleOptions({ name, baseCents, groups, initial, start, discounts, onAdd, onClose, edit }: { edit?: WaffleEdit; name: string; baseCents: number; groups: OptionGroup[]; initial?: ChosenOptionInput[]; start?: ChosenOptionInput[]; /** The shop's set discounts (name and percentage) offered on one item. */ discounts: Array<{ name: string; percent: number }>; onAdd: (sel: ChosenOptionInput[], extras: WaffleExtras) => void; onClose: () => void }) {
+  // A line being changed opens as it stands: its discount is one of the shop's set ones, or a typed percentage.
+  const listed = edit?.discount ? discounts.find((d) => d.name === edit.discount!.name && d.percent === edit.discount!.percent) ?? null : null;
+  const [qty, setQty] = useState(edit?.qty ?? 1);
+  const [note, setNote] = useState(edit?.note ?? "");
+  const [disc, setDisc] = useState<{ name: string; percent: number } | null>(listed);
+  const [typing, setTyping] = useState(!!edit?.discount && !listed);
+  const [typed, setTyped] = useState(edit?.discount && !listed ? String(edit.discount.percent) : "");
   const [sel, setSelRaw] = useState<ChosenOptionInput[]>(() => initial ?? start ?? defaultSelection(groups.filter((g) => g.variant)));
   const [tried, setTried] = useState(false);
   const setSel = (f: (cur: ChosenOptionInput[]) => ChosenOptionInput[]) => setSelRaw((cur) => withPartDefaults(groups, f(cur)));
@@ -79,6 +83,7 @@ export function WaffleOptions({ name, baseCents, groups, initial, start, discoun
           {typing && <label className="wt-field">Percent off this item (1 to 100)<input className="wt-notein" inputMode="numeric" aria-label="Item discount percent" value={typed} onChange={(e) => setTyped(e.target.value.replace(/\D/g, "").slice(0, 3))} /></label>}
           <div className="wt-blabel"><span>Note</span></div>
           <input className="wt-notein" aria-label="Item note" placeholder="Add Note" maxLength={120} value={note} onChange={(e) => setNote(e.target.value)} />
+          {edit && <div className="wt-editrow"><button type="button" className="wt-remove" onClick={edit.onRemove}>Remove item</button><button type="button" className="wt-link" onClick={edit.onMore}>More options…</button></div>}
           <p className="wt-bmsg" role="alert">
             {tried && (missing.length || !r.ok) ? <><b>One or more Add-ons do not satisfy checks</b>{missing.length ? <><br />Still needed: {missing.map((g) => (g.choices.every((c) => c.soldOut) ? `${g.name} (every choice is sold out: this item cannot be sold now)` : g.name)).join(", ")}</> : !r.ok && r.error === "option_sold_out" ? <><br />A choice on it is sold out. Pick another.</> : null}</> : null}
           </p>

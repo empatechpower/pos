@@ -51,7 +51,8 @@
 .wt-tline .sub { font-size: 12px; color: #888; padding-left: 22px; line-height: 1.35; }
 .wt-tline .note { font-size: 12px; color: #b07d2b; padding-left: 22px; font-style: italic; }
 .wt-totals { flex-shrink: 0; padding: 10px 12px 12px; border-top: 1px solid #eee; background: #fff; }
-.wt-flash { background: #2a2a2a; color: #fff; border-radius: 8px; padding: 8px 10px; font-size: 13px; margin-bottom: 8px; }
+/* Messages are the prototype's toast: a dark box at the bottom left, over everything, never inside the ticket. */
+.wt-flash { position: fixed; left: 16px; bottom: 16px; z-index: 200; background: #191919; color: #fff; padding: 12px 16px; border-radius: 9px; font-size: 14px; line-height: 1.4; box-shadow: 0 8px 24px #0004; max-width: min(480px, 90vw); }
 .wt-trow { display: flex; justify-content: space-between; gap: 10px; font-size: 13.5px; padding: 2.5px 0; color: #444; }
 .wt-trow.disc { color: var(--green); }
 .wt-trow.grand { font-size: 16px; font-weight: 800; color: var(--ink); }
@@ -109,8 +110,16 @@
 .wt-paydue b { display: block; font-size: 30px; color: var(--ink); }
 .wt-paybody { background: none !important; }
 .wt-paybody .paypanel, .wt-paybody > * { background: #fff !important; color: #2b2b2b; border-radius: 12px; }
+/* The usual payment panel inside the W-Template screen (card, member credit) takes this look's colours: charcoal and green, no blue. */
+.wt-paybody .paypanel-head, .wt-paybody .paypanel-head *, .wt-paybody .tender-card, .wt-paybody .connectionnote, .wt-paybody .payfigures * { color: #2b2b2b !important; }
+.wt-paybody .tender-card { font-size: 22px; font-weight: 700; }
+.wt-paybody .choices button { background: #fff !important; color: #2b2b2b !important; border: 1px solid var(--wline) !important; border-radius: 10px !important; box-shadow: none !important; font-weight: 700; }
+.wt-paybody .choices button.selected, .wt-paybody .choices button[aria-pressed="true"] { background: var(--char) !important; color: #fff !important; border-color: var(--char) !important; }
+.wt-paybody .donepay { background: #0b5d3b !important; color: #fff !important; border-radius: 10px !important; box-shadow: none !important; }
+.wt-paybody .actions button { background: #fff !important; color: #2b2b2b !important; border: 1px solid var(--wline) !important; border-radius: 10px !important; box-shadow: none !important; }
 .wt-psec { font-size: 12.5px; font-weight: 700; letter-spacing: 1px; color: #8a8a86; margin: 20px 0 10px; }
-.wt-pgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+.wt-pgrid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 9px; }
+@media (max-width: 900px) { .wt-pgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .wt .wt-pbtn { background: #fff; border: 1px solid var(--wline); border-radius: 10px; padding: 16px 10px; font-size: 15.5px; font-weight: 700; text-align: center; }
 .wt .wt-pbtn:disabled { opacity: .5; cursor: default; }
 .wt-pbtn small { display: block; font-weight: 400; font-size: 12px; color: #888; margin-top: 3px; }
@@ -130,13 +139,13 @@
 }
 
 /* The till's own dialogs (member, held orders, cancel, shift, line edit) while this look is on: the same charcoal and green, no blue. */
-.till[data-look="orange-waffle"] .proto .dialog { background: #fff; border-radius: 12px; font-family: -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; color: #2b2b2b; }
-.till[data-look="orange-waffle"] .proto .dialog .heading { background: #2f2f2f; }
-.till[data-look="orange-waffle"] .proto .dialog .heading button { border-color: #666; }
-.till[data-look="orange-waffle"] .proto .dialog button.primary, .till[data-look="orange-waffle"] .proto .dialog button.selected { background: #0a5c36 !important; border-color: #0a5c36 !important; color: #fff !important; }
-.till[data-look="orange-waffle"] .proto .dialog button:not(.primary):not(.selected) { color: #2b2b2b; border-color: #d9d9d4; }
-.till[data-look="orange-waffle"] .proto .dialog .heading button:not(.primary) { color: #fff; }
-.till[data-look="orange-waffle"] .proto .dialog button.secondary { color: #2b2b2b; border-color: #d9d9d4; }
+:is(.till, body)[data-look="orange-waffle"] .proto .dialog { background: #fff; border-radius: 12px; font-family: -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; color: #2b2b2b; }
+:is(.till, body)[data-look="orange-waffle"] .proto .dialog .heading { background: #2f2f2f; }
+:is(.till, body)[data-look="orange-waffle"] .proto .dialog .heading button { border-color: #666; }
+:is(.till, body)[data-look="orange-waffle"] .proto .dialog button.primary, :is(.till, body)[data-look="orange-waffle"] .proto .dialog button.selected { background: #0a5c36 !important; border-color: #0a5c36 !important; color: #fff !important; }
+:is(.till, body)[data-look="orange-waffle"] .proto .dialog button:not(.primary):not(.selected) { color: #2b2b2b; border-color: #d9d9d4; }
+:is(.till, body)[data-look="orange-waffle"] .proto .dialog .heading button:not(.primary) { color: #fff; }
+:is(.till, body)[data-look="orange-waffle"] .proto .dialog button.secondary { color: #2b2b2b; border-color: #d9d9d4; }
 
 /* The item dialog's quantity, item discount and note (as on Waffle: every item opens this dialog). */
 .wt-qtyrow { display: flex; align-items: center; gap: 14px; margin: 10px 0; font-size: 14px; color: #888; }
@@ -194,3 +203,50 @@
 /* A parked order left from an earlier day: it must be seen (Kickoff C2.10). */
 .wt-ovl .wt-heldcard .old, .wt-oldmark { color: #c0392b; font-weight: 700; font-size: 12.5px; }
 .wt-oldnote { background: #fdecea; color: #8e2a1f; border-radius: 8px; padding: 9px 12px; font-size: 13.5px; margin: 0 0 12px; }
+
+/* Windows drawn outside the till's own frame (a manager's code, a yes/no question, the PayNow QR) follow the look too: the look is
+   also written on the page body while the till is open. */
+body[data-look="orange-waffle"] .qr-actions > button { border-radius: 10px; font-family: -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
+body[data-look="orange-waffle"] .qr-actions > button.primary { background: #0a5c36 !important; border-color: #0a5c36 !important; color: #fff !important; }
+body[data-look="orange-waffle"] .qr-actions > button.secondary:not(.danger) { background: #fff !important; color: #2b2b2b !important; border: 1px solid #d9d9d4 !important; }
+
+/* Member card (handover §3): who they are in one card, rewards as rows with a Redeem pill. */
+.wt-panel.wt-member { width: min(640px, 94vw); }
+.wt-mcard { border: 1px solid #e6e6e2; border-radius: 10px; padding: 14px; margin-bottom: 12px; background: #fbfbfa; }
+.wt-mcard .cols { display: flex; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+.wt-mcard small { display: block; color: #888; font-size: 12px; margin-bottom: 2px; }
+.wt-mcard b { font-size: 14.5px; }
+.wt-mcard .warn { color: #c0392b; font-size: 12.5px; margin: 10px 0 0; }
+.wt-mcard .fine { color: #888; font-size: 12.5px; margin: 10px 0 0; }
+.wt-mhead { font-size: 15px; font-weight: 600; color: #333; margin: 16px 0 8px; }
+.wt-rwcard { border: 1px solid #e6e6e2; border-radius: 10px; padding: 12px 14px; margin-bottom: 9px; display: flex; justify-content: space-between; align-items: center; gap: 12px; background: #fff; }
+.wt-rwcard .a { font-weight: 700; font-size: 14.5px; }
+.wt-rwcard .e { font-size: 12px; color: #999; margin-top: 2px; }
+.wt-ovl .wt-redeem { border: 0; cursor: pointer; font: inherit; background: #191919; color: #fff; border-radius: 16px; padding: 8px 18px; font-weight: 700; font-size: 13px; white-space: nowrap; }
+.wt-ovl .wt-redeem.done { background: #bcd6c6; color: #0a5c36; }
+.wt-ovl .wt-redeem:disabled { opacity: .4; cursor: default; }
+.wt-ovl .wt-remove { display: block; background: none; border: 0; cursor: pointer; font: inherit; color: #c0392b; font-weight: 700; font-size: 14px; margin-top: 18px; padding: 4px 0; }
+.wt-say { line-height: 1.55; font-size: 15px; margin: 0 0 6px; }
+.wt-fine { color: #999; font-size: 12.5px; line-height: 1.5; margin: 6px 0 0; }
+/* Void Order: reason and the manager's PIN pad in one window. */
+.wt-pindots { text-align: center; font-size: 26px; letter-spacing: 10px; min-height: 34px; color: #2b2b2b; }
+.wt-keys.wt-pinpad { max-width: 280px; margin: 8px auto 0; }
+/* Payment complete: a full screen with the tick, the receipt and New Order. */
+.wt-succ { position: fixed; inset: 0; z-index: 90; background: #fff; overflow-y: auto; padding: 26px; color: #2b2b2b; font-family: -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
+.wt-succ .in { max-width: 560px; margin: 0 auto; }
+.wt-succ h2 { text-align: center; margin: 4px 0; font-size: 24px; }
+.wt-succ .sum { text-align: center; color: #666; margin: 6px 0 16px; }
+.wt-bigcheck { width: 74px; height: 74px; border-radius: 50%; background: #0a5c36; color: #fff; font-size: 38px; display: flex; align-items: center; justify-content: center; margin: 8px auto 12px; }
+.wt-receipt { max-width: 380px; margin: 0 auto; border: 1px dashed #bbb; border-radius: 8px; padding: 18px; font-family: ui-monospace, Menlo, monospace; font-size: 13px; line-height: 1.55; background: #fff; }
+.wt-receipt pre { margin: 0; font: inherit; white-space: pre-wrap; }
+.wt-receipt .q { text-align: center; margin-bottom: 8px; }
+.wt-receipt .q b { display: block; font-size: 26px; }
+.wt-receipt .r { display: flex; justify-content: space-between; }
+.wt-splitrow { display: flex; gap: 8px; margin: 14px 0 0; flex-wrap: wrap; }
+.wt-succ .wt-ghost { flex: 1; min-width: 150px; border: 1px solid #e6e6e2; padding: 13px 8px; border-radius: 8px; font: inherit; font-weight: 600; background: #fff; color: #2b2b2b; cursor: pointer; }
+.wt-succ .wt-ghost:disabled { opacity: .45; cursor: default; }
+.wt-succ .wt-blackbar { display: block; width: 100%; border: 0; cursor: pointer; background: #191919; color: #fff; font: inherit; font-weight: 700; font-size: 15px; padding: 14px 0; border-radius: 8px; margin-top: 14px; }
+/* Changing a line on the ticket: Remove item and the fuller window, under the note. */
+.wt-editrow { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 6px; }
+.wt-editrow .wt-remove { margin-top: 12px; }
+.wt-ovl .wt-editrow .wt-link { margin: 12px 0 0; }

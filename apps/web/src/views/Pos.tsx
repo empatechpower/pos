@@ -5,6 +5,7 @@ import { askConfirm, askText } from "../proto/confirm";
 import { ProtoDialog, ProtoModal } from "../proto/ProtoDialog";
 import { lookOf } from "../looks";
 import { WaffleTill, WaffleDiscounts, type WaffleRow, WaffleRetrieve, WaffleMember } from "../till/WaffleTill";
+import { WaffleMemberCard, WaffleVoid } from "../till/WaffleDialogs";
 import { cachedPolicy, loadDiscountPolicy, needsApproval } from "../discountPolicy";
 import { WaffleOptions } from "../till/WaffleOptions";
 import QRCode from "qrcode";
@@ -90,6 +91,8 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   const [clearPin, setClearPin] = useState("");
   const [clearBusy, setClearBusy] = useState(false);
   const [cancelAsk, setCancelAsk] = useState(false);
+  /** The W-Template look: the ticket line being changed in the item window (its key). */
+  const [waffleLine, setWaffleLine] = useState<string | null>(null);
   /** The held order someone asked to discard: the reason is asked for first. */
   const [dropAsk, setDropAsk] = useState<string | null>(null);
   const [refundOpen, setRefundOpen] = useState(false);
@@ -670,6 +673,33 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     });
     setPicking(null);
   };
+  /** The W-Template look: a line on the ticket changed in the item window (quantity, choices, one discount, note). */
+  const waffleChange = async (old: BagLine, selection: ChosenOptionInput[], x: { qty: number; note: string; discount: { name: string; percent: number } | null }) => {
+    if (splitLocked()) return notify(SPLIT_LOCKED);
+    const r = resolveOptions(old.item.options, selection);
+    if (!r.ok) return;
+    const was = old.discounts?.[0];
+    const same = (!x.discount && !was) || (!!x.discount && !!was && was.kind === "percent" && was.value === x.discount.percent && was.reason === x.discount.name);
+    let discounts = old.discounts;
+    if (!same) {
+      let approver: { id: string; name: string } | undefined;
+      if (x.discount) {
+        const a = needsApproval(hasPerm(staff, "discount.approve"), cachedPolicy(), { kind: "percent", value: x.discount.percent }) ? await askManager("discount.approve", "discount", `${x.discount.name}: ${x.discount.percent}% off ${old.item.name}`) : undefined;
+        if (a === null) return;
+        approver = a;
+      }
+      discounts = x.discount ? [{ id: newId(), kind: "percent" as const, value: x.discount.percent, reason: x.discount.name, ...(approver ? { approver } : {}) }] : undefined;
+    }
+    const key = `${old.item.id}#${r.key}`;
+    const choicesChanged = key !== old.key;
+    setBag((cur) => {
+      const twin = choicesChanged ? cur.find((l) => l.key === key) : undefined;
+      // The same item with the same choices is already on the ticket: the two become one line.
+      if (twin) return cur.filter((l) => l.key !== old.key).map((l) => (l.key === key ? { ...l, qty: l.qty + x.qty } : l));
+      return cur.map((l) => (l.key === old.key ? { ...l, qty: x.qty, note: x.note || undefined, discounts, ...(choicesChanged ? { key, selection, options: r.options, ...unitOf(l.item, r.extraCents), override: undefined } : {}) } : l));
+    });
+    setWaffleLine(null);
+  };
   // An item that a combo offers itself for is first asked about ("Make it a meal?"); saying no adds the item as usual.
   const add = (item: MenuEntry) => { if (splitLocked()) return notify(SPLIT_LOCKED); const offers = upsellOffers(menu, item); return offers.length ? setMeal({ item, offers }) : addAsItIs(item); };
   /** A weighed item: its own line (weighings are never grouped, even at the same weight), quantity 1, at the weight times the price per kg. */
@@ -958,13 +988,13 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     if (bag.length) setCancelAsk(true);
   };
   /** "Cancel Order" in that dialog: a new order starts; on an order already sent, only its unsent items go. */
-  const doCancelOrder = async (reason: string, note: string) => {
+  const doCancelOrder = async (reason: string, note: string, /** A manager who already allowed it in the same window (the W-Template's Void Order). */ given?: { id: string; name: string } | null) => {
     // What went, why and who: a ticket never sent leaves no order behind, so this record is its only trace (not in practice mode).
     const gone = orderId ? bag.filter((l) => !l.sent) : bag;
     // A whole ticket goes only with someone who may cancel one (handover §5: manager PIN + reason); anyone else asks a manager, on this till.
     // Taking the unsent items off an order already sent is not gated: each could be removed one by one anyway.
     const alone = !!orderId || hasPerm(staff, "order.cancel") || hasPerm(staff, "order.refund");
-    const approver = alone ? null : await askManager("order.cancel", "cancel a ticket", `Cancelling this ticket (${gone.reduce((n, l) => n + l.qty, 0)} item${gone.reduce((n, l) => n + l.qty, 0) === 1 ? "" : "s"}, ${formatMoney(priced.total)})`);
+    const approver = alone ? null : given ?? await askManager("order.cancel", "cancel a ticket", `Cancelling this ticket (${gone.reduce((n, l) => n + l.qty, 0)} item${gone.reduce((n, l) => n + l.qty, 0) === 1 ? "" : "s"}, ${formatMoney(priced.total)})`);
     if (!alone && !approver) return notify("The ticket was not cancelled.");
     if (gone.length && staff && !training) logCancelled({
       reason, ...(note ? { note } : {}), byCode: staff.code, byName: staff.name, ...(approver ? { approvedBy: approver.id, approvedByName: approver.name } : {}), items: gone.reduce((n, l) => n + l.qty, 0),
@@ -1436,6 +1466,12 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   useEffect(() => { void loadDiscountPolicy().then((p) => { setWaffleReasons(p.reasons ?? []); setWaffleFixed(p.fixed ?? {}); }); }, [waffle]);
   // Waffle asks for the table on every order: a paid one leaves none behind for the next.
   useEffect(() => { if (waffle && done) setSpot(""); }, [waffle, done]);
+  // A PayNow QR the bank has confirmed ends like any other payment: the same completion window, with the receipt and Print receipt.
+  useEffect(() => {
+    if (!qrPay?.paid) return;
+    setDone({ orderId: qrPay.orderId, queue: orders.find((o) => o.orderId === qrPay.orderId)?.queueNumber ?? undefined, change: 0, total: qrPay.amountCents });
+    setQrPay(null);
+  }, [qrPay?.paid]);
   const wafflePercent = async (name: string, percent: number) => {
     // One bill discount at a time, as in Waffle. Past the cashier's limit a manager allows it, exactly as on the usual screen.
     const approver = needsApproval(hasPerm(staff, "discount.approve"), cachedPolicy(), { kind: "percent", value: percent }) ? await askManager("discount.approve", "discount", `${name}: ${percent}% off the bill`) : undefined;
@@ -1502,7 +1538,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
           channels={channels.map((c) => ({ id: c.id, name: c.name }))} channelId={channelId}
           onChannel={(id) => (id === channelId ? undefined : orderId ? notify("This order was already sent. The order type can no longer change.") : changeOrderChannel(id))}
           onAdd={(m) => (m.off ? notify(`${m.name} is switched off here.`) : m.soldOut ? notify("Sold out") : add(m))}
-          onLine={(k) => { if (splitLocked()) return notify(SPLIT_LOCKED); setLineKey(k); setDialog("line"); }}
+          onLine={(k) => { if (splitLocked()) return notify(SPLIT_LOCKED); const l = bag.find((b) => b.key === k); if (l && waffleEditable(l)) return setWaffleLine(k); setLineKey(k); setDialog("line"); }}
           onDiscount={() => (staff && bag.length ? setSheet({ scope: "bill" }) : notify(staff ? "Add an item first." : "Sign in to give a discount."))}
           onCustomer={() => setDialog("customer")}
           customer={customerId ? (memberInfo ? memberInfo.member.name?.split(" ")[0] || `···· ${(memberInfo.member.phone ?? "").slice(-4)}` : `···· ${customerId.slice(-4)}`) : null}
@@ -1514,7 +1550,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
           onSend={prepay ? undefined : () => (bag.some((l) => !l.sent) ? void sendOrder() : notify(bag.length ? "Already sent to the kitchen." : "Order is empty"))}
           onShift={mustOpenShift ? () => setDialog("shift") : undefined}
           onCharge={() => { if (linked?.split) setView("checks"); else setPayView(true); }}
-          pay={payPanel ? (t) => payPanelFor(t) : null} tenders={tenders} busy={paying || qrBusy} cashStep={config.pricing.tenderRounding?.cash ?? 0} onCash={(c) => void payDone("cash", c)} onPayBack={() => { setPayView(false); if (payCheckId) { setPayCheckId(null); setView("checks"); } }}
+          pay={payPanel ? (t) => payPanelFor(t) : null} tenders={tenders} busy={paying || qrBusy} cashStep={config.pricing.tenderRounding?.cash ?? 0} onCash={(c) => void payDone("cash", c)} onQr={payCheckId ? undefined : () => void payDone("qr", dueLeft)} onPayBack={() => { setPayView(false); if (payCheckId) { setPayCheckId(null); setView("checks"); } }}
         />
       )}
       {view === "order" && !waffle && (
@@ -1554,14 +1590,16 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       )}
 
       {dropAsk && (() => { const h = held.find((x) => x.id === dropAsk); return h ? <CancelOrderDialog held items={(h.orderId ? h.bag.filter((l) => !l.sent) : h.bag).reduce((n, l) => n + l.qty, 0)} sent={!!h.orderId} onConfirm={(r, n) => void dropHeld(h.id, r, n)} onClose={() => setDropAsk(null)} /> : null; })()}
-      {cancelAsk && <CancelOrderDialog items={(orderId ? bag.filter((l) => !l.sent) : bag).reduce((n, l) => n + l.qty, 0)} sent={!!orderId} onConfirm={(r, n) => void doCancelOrder(r, n)} onClose={() => setCancelAsk(false)} />}
+      {cancelAsk && waffle && <WaffleVoid items={(orderId ? bag.filter((l) => !l.sent) : bag).reduce((n, l) => n + l.qty, 0)} totalCents={priced.total} sent={!!orderId} needManager={!orderId && !hasPerm(staff, "order.cancel") && !hasPerm(staff, "order.refund")} onConfirm={(r, n, a) => void doCancelOrder(r, n, a)} onClose={() => setCancelAsk(false)} />}
+      {cancelAsk && !waffle && <CancelOrderDialog items={(orderId ? bag.filter((l) => !l.sent) : bag).reduce((n, l) => n + l.qty, 0)} sent={!!orderId} onConfirm={(r, n) => void doCancelOrder(r, n)} onClose={() => setCancelAsk(false)} />}
       {dialog === "dining" && <DiningDialog channels={channels.map((c) => ({ id: c.id, name: c.name }))} current={channelId} onPick={(id) => changeOrderChannel(id)} onClose={() => setDialog(null)} />}
       {dialog === "guests" && <GuestsDialog current={pax} onSave={(n) => { setPax(n); if (linked && n !== linked.pax) void record(linked.orderId, { type: "GuestsChanged", pax: n, ...(staff ? { byName: staff.name } : {}) }); }} onClose={() => setDialog(null)} />}
       {dialog === "qty" && <QuantityDialog current={pendingQty} onSave={setPendingQty} onClose={() => setDialog(null)} />}
       {dialog === "held" && waffle && <WaffleRetrieve held={held} total={heldTotal} channelName={(id) => channels.find((c) => c.id === id)?.name ?? ""} onRetrieve={recall} onClose={() => setDialog(null)} />}
       {dialog === "held" && !waffle && <HeldDialog held={held} onRecall={recall} onDrop={(id) => { setDialog(null); setDropAsk(id); }} onClose={() => setDialog(null)} formatTotal={heldTotal} />}
       {dialog === "customer" && waffle && !customerId && !memberByName && <WaffleMember country={config.pricing.country} onFound={(id) => setCustomerId(id)} onOther={() => setMemberByName(true)} onClose={() => setDialog(null)} />}
-      {dialog === "customer" && !(waffle && !customerId && !memberByName) && <CustomerDialog reward={coupon?.memberVoucher?.id ?? null} rewardBlocked={!bag.length ? "Add items first, then redeem a voucher." : linked?.coupon || (coupon && !coupon.memberVoucher) ? "This order already has a coupon." : linked?.split ? "A split bill cannot take a voucher." : null} onReward={(v) => setCoupon(v ? memberVoucherCoupon(v) : null)} current={customerId} info={memberInfo} usePoints={usePoints} pointsWorthCents={usePoints ? priced.pointsDiscount : priceOrder({ ...priceInput, points: memberInfo?.rewards.pointsEnabled ? { balance: memberInfo.member.points, requested: null } : null }).pointsDiscount} onUsePoints={setUsePoints} onSave={(id) => { setCustomerId(id); setUsePoints(false); }} onClose={() => setDialog(null)} />}
+      {dialog === "customer" && waffle && !!customerId && !!memberInfo && <WaffleMemberCard info={memberInfo} reward={coupon?.memberVoucher?.id ?? null} rewardBlocked={!bag.length ? "Add items first, then redeem a voucher." : linked?.coupon || (coupon && !coupon.memberVoucher) ? "This order already has a coupon." : linked?.split ? "A split bill cannot take a voucher." : null} onReward={(v) => setCoupon(v ? memberVoucherCoupon(v) : null)} usePoints={usePoints} pointsWorthCents={usePoints ? priced.pointsDiscount : priceOrder({ ...priceInput, points: memberInfo?.rewards.pointsEnabled ? { balance: memberInfo.member.points, requested: null } : null }).pointsDiscount} onUsePoints={setUsePoints} onRemove={() => { setCustomerId(""); setUsePoints(false); }} onClose={() => setDialog(null)} />}
+      {dialog === "customer" && !(waffle && !customerId && !memberByName) && !(waffle && !!customerId && !!memberInfo) && <CustomerDialog reward={coupon?.memberVoucher?.id ?? null} rewardBlocked={!bag.length ? "Add items first, then redeem a voucher." : linked?.coupon || (coupon && !coupon.memberVoucher) ? "This order already has a coupon." : linked?.split ? "A split bill cannot take a voucher." : null} onReward={(v) => setCoupon(v ? memberVoucherCoupon(v) : null)} current={customerId} info={memberInfo} usePoints={usePoints} pointsWorthCents={usePoints ? priced.pointsDiscount : priceOrder({ ...priceInput, points: memberInfo?.rewards.pointsEnabled ? { balance: memberInfo.member.points, requested: null } : null }).pointsDiscount} onUsePoints={setUsePoints} onSave={(id) => { setCustomerId(id); setUsePoints(false); }} onClose={() => setDialog(null)} />}
       {dialog === "extra" && <ExtraItemDialog onClose={() => setDialog(null)} onAdd={(name, cents, qty) => void addOpenItem(name, cents, qty)} />}
       {managing && <ManageItem readOnly={!hasPerm(staff, "catalog.manage")} item={managing} catalog={catalog} outletId={config.outletName} channels={channels.map((c) => ({ id: c.id, name: c.name }))} onClose={() => setManaging(null)} />}
       {dialog === "coupon" && <CouponDialog vouchers={vouchers} onVoucher={(v) => setVouchers((cur) => (cur.some((x) => x.code === v.code) ? cur : [...cur, v]))} current={coupon} subtotalCents={priced.subtotal - priced.promoDiscount} memberId={isMember ? memberInfo!.member.id : null} onSet={setCoupon} onClose={() => setDialog(null)} />}
@@ -1787,7 +1825,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
         </div>
       )}
       {refundOpen && linked && <ProtoModal title="Return or Void" wide onClose={() => setRefundOpen(false)}><p className="muted">A return voids the whole bill and rings the kept items up again, so the customer settles only the difference. A full refund is a void.</p><div className="setours refundbody"><RefundPanel order={linked} config={config} onDone={() => setRefundOpen(false)} startOpen /></div><div className="actions"><button onClick={() => setRefundOpen(false)}>Done</button></div></ProtoModal>}
-      {done && <DoneDialog orderId={done.orderId} queue={done.queue} changeCents={done.change} totalCents={done.total} onClose={() => setDone(null)} />}
+      {done && <DoneDialog waffle={waffle} orderId={done.orderId} queue={done.queue} changeCents={done.change} totalCents={done.total} onClose={() => setDone(null)} />}
       {noteFor && (() => {
         const line = noteFor.scope === "line" ? bag.find((b) => b.key === noteFor.key) : undefined;
         if (noteFor.scope === "line" && !line) return null;
@@ -1870,6 +1908,24 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
             onClose={() => setPicking(null)} onAdd={(build, note) => { addBuilt(picking, build, note); setPicking(null); }} />
         </div>
       )}
+      {waffle && waffleLine && (() => {
+        const l = bag.find((b) => b.key === waffleLine);
+        if (!l) return null;
+        const d = l.discounts?.[0];
+        return (
+          <WaffleOptions
+            key={l.key}
+            name={l.item.name}
+            baseCents={l.item.priceCents}
+            groups={l.item.options ?? []}
+            initial={l.selection}
+            discounts={Object.entries(waffleFixed).filter(([, p]) => p < 100).map(([name, percent]) => ({ name, percent }))}
+            edit={{ qty: l.qty, note: l.note ?? "", discount: d ? { name: d.reason, percent: d.value } : null, onRemove: () => { change(l.key, -l.qty); setWaffleLine(null); }, onMore: () => { setWaffleLine(null); setLineKey(l.key); setDialog("line"); } }}
+            onClose={() => setWaffleLine(null)}
+            onAdd={(sel, extras) => void waffleChange(l, sel, extras)}
+          />
+        );
+      })()}
       {picking && !hasBuilder(picking.builder) && waffle && (
         <WaffleOptions
           name={picking.name}
@@ -1918,3 +1974,6 @@ function isSettled(o: OrderState, config: BusinessConfig) {
   const total = orderTotals(o, config).total;
   return o.lines.length > 0 && confirmedPaid(o) >= total;
 }
+
+/** A line the W-Template's item window can change as it is: not sent, not weighed, not built, no hand-set price, at most one percentage discount. */
+const waffleEditable = (l: BagLine): boolean => !l.sent && !l.weight && !l.build && !l.promoGift && !l.extra && !l.override && (l.discounts?.length ?? 0) <= 1 && (l.discounts ?? []).every((d) => d.kind === "percent" && !d.existing);

@@ -257,7 +257,7 @@ export async function emailReceipt(orderId: string, mail: ReceiptMail, modifiers
   return why[j.error ?? ""] ?? (r.res.status === 403 ? "This account is not allowed to send receipts." : "Could not send the email.");
 }
 
-export function DoneDialog({ orderId, queue, changeCents, totalCents, onClose }: { orderId?: string; queue?: string; changeCents: number; totalCents: number; onClose: () => void }) {
+export function DoneDialog({ orderId, queue, changeCents, totalCents, onClose, waffle }: { /** The W-Template look: a full screen with a tick, the receipt and New Order (handover §5), not a window. */ waffle?: boolean; orderId?: string; queue?: string; changeCents: number; totalCents: number; onClose: () => void }) {
   const [mods, setMods] = useState(false);
   const [text, setText] = useState<string | null>(null);
   const [msg, setMsg] = useState("");
@@ -291,6 +291,25 @@ export function DoneDialog({ orderId, queue, changeCents, totalCents, onClose }:
     const code = ((await r.res.json().catch(() => ({}))) as { error?: string }).error;
     setMsg(code === "order_not_found" ? "The server doesn't have this order yet. Wait a moment, then try again." : code === "no_printer_for_this" ? "No printer is set up for receipts. Ask a manager." : r.res.status === 403 ? "This account is not allowed to print receipts again." : "Could not print.");
   };
+  if (waffle) {
+    return (
+      <div className="wt-succ" role="dialog" aria-modal="true" aria-label="Payment complete">
+        <div className="in">
+          <div className="wt-bigcheck" aria-hidden="true">✓</div>
+          <h2>Payment complete</h2>
+          <p className="sum">{queue ? `Order ${queue} · ` : ""}Paid {formatMoney(totalCents)}{changeCents > 0 ? <> · Change <b>{formatMoney(changeCents)}</b></> : null}</p>
+          <div className="wt-receipt">{text ? <pre>{text}</pre> : <>{queue && <div className="q">QUEUE NUMBER<b>{queue}</b></div>}<div className="r"><span>Paid</span><span>{formatMoney(totalCents)}</span></div>{changeCents > 0 && <div className="r"><span>Change</span><span>{formatMoney(changeCents)}</span></div>}</>}</div>
+          {msg && <p className="wt-bmsg" role="status">{msg}</p>}
+          <div className="wt-splitrow">
+            <button className="wt-ghost" disabled={!orderId} onClick={() => void print()}>🖨 Print receipt</button>
+            <button className="wt-ghost" disabled={!orderId} aria-pressed={mods} onClick={() => setMods((m) => !m)}>Print modifiers: {mods ? "On" : "Off"}</button>
+            {orderId && mail?.ready && <button className="wt-ghost" onClick={() => void emailReceipt(orderId, mail, mods).then((m) => m && setMsg(m))}>✉ Email receipt</button>}
+          </div>
+          <button className="wt-blackbar" autoFocus onClick={onClose}>New Order</button>
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="proto protohead">
       <ProtoDialog title="Payment complete" onClose={onClose}>
