@@ -24,7 +24,10 @@
 .wt-centre { flex: 1; min-width: 0; overflow-y: auto; padding: 2px 14px 30px 6px; scroll-behavior: smooth; }
 .wt-sechead { font-size: 20px; font-weight: 700; margin: 16px 0 10px; scroll-margin-top: 6px; }
 .wt-none { color: #999; }
-.wt-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 8px; }
+/* Four large cards across, as in the W-Template prototype (three on a narrow screen); more only on a very wide one. */
+.wt-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; align-items: start; }
+@media (max-width: 900px) { .wt-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (min-width: 1700px) { .wt-grid { grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); } }
 .wt-card { padding: 0; text-align: left; -webkit-touch-callout: none; user-select: none; -webkit-user-select: none; }
 .wt-card .ph { display: grid; place-items: center; aspect-ratio: 4 / 3; background: #e9e9e4; border-radius: 4px; overflow: hidden; }
 .wt-card .ph img { width: 100%; height: 100%; object-fit: cover; display: block; }
