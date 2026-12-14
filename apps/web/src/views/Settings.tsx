@@ -758,6 +758,7 @@ function MerchantSettings({ till, save }: { till: TillSettings; save: (patch: Pa
           </select>
         </label>
         <label className="row"><span>Blind count{note("A cashier counts the drawer without being shown what it should hold. Managers still see it, and the shift report shows everything once the drawer is counted.")}</span><input type="checkbox" aria-label="Blind count" checked={shifts.blindCount} onChange={(e) => void shift({ blindCount: e.target.checked })} /></label>
+        <label className="row"><span>Manager approves every shift close{note("A cashier closing a shift always needs a manager's code and PIN, even when the drawer balances. Off: a manager is asked only when the drawer does not balance.")}</span><input type="checkbox" aria-label="Manager approves every shift close" checked={shifts.closeNeedsManager} onChange={(e) => void shift({ closeNeedsManager: e.target.checked })} /></label>
         <label className="field">Parked orders at shift close
           <select aria-label="Parked orders at shift close" value={shifts.parkedCarry} onChange={(e) => void shift({ parkedCarry: e.target.value as ShiftSettings["parkedCarry"] })}>
             <option value="manager">A manager approves carrying them over</option>

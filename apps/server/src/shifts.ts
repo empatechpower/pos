@@ -98,11 +98,13 @@ export interface ShiftSettings {
   blindCount: boolean;
   /** Who may carry parked orders past a shift close: a manager (Kickoff C2, the default) or the cashier alone (decision Q3). Logged either way. */
   parkedCarry: "manager" | "cashier";
+  /** Every shift close by someone who may not approve one takes a manager's code and PIN, balanced or not (W-Template handover §5). Off unless switched on. */
+  closeNeedsManager: boolean;
   /** A promotion with a total limit on a till that is offline and so cannot count: still give it (the default) or hold it until the till is back online. */
   offlineLimitedPromos: "give" | "hold";
 }
 // Decision Q13: a cashier opens their own shift before selling. It stays a shop setting (standing rule 2), but that is where it starts.
-export const DEFAULT_SHIFT_SETTINGS: ShiftSettings = { required: true, variancePolicy: "managerpin", dayEnd: false, lockMinutes: 3, blindCount: false, parkedCarry: "manager", offlineLimitedPromos: "give" };
+export const DEFAULT_SHIFT_SETTINGS: ShiftSettings = { required: true, variancePolicy: "managerpin", dayEnd: false, lockMinutes: 3, blindCount: false, parkedCarry: "manager", closeNeedsManager: false, offlineLimitedPromos: "give" };
 
 export async function loadShiftSettings(db: Db | null, merchantId: string): Promise<ShiftSettings> {
   const r = db ? (await db.query("SELECT value FROM merchant_settings WHERE merchant_id=$1 AND key='shifts'", [merchantId])).rows[0] : undefined;
@@ -114,6 +116,7 @@ export async function loadShiftSettings(db: Db | null, merchantId: string): Prom
     lockMinutes: Number.isInteger(v.lockMinutes) && v.lockMinutes >= 0 && v.lockMinutes <= 240 ? v.lockMinutes : DEFAULT_SHIFT_SETTINGS.lockMinutes,
     blindCount: !!v.blindCount,
     parkedCarry: v.parkedCarry === "cashier" ? "cashier" : "manager",
+    closeNeedsManager: !!v.closeNeedsManager,
     offlineLimitedPromos: v.offlineLimitedPromos === "hold" ? "hold" : "give",
   };
 }
@@ -138,6 +141,7 @@ export function registerShifts(app: FastifyInstance, d: { db: Db; merchantId: st
       lockMinutes: b.lockMinutes === undefined ? cur.lockMinutes : Number(b.lockMinutes),
       blindCount: b.blindCount === undefined ? cur.blindCount : !!b.blindCount,
       parkedCarry: b.parkedCarry === "cashier" || b.parkedCarry === "manager" ? b.parkedCarry : cur.parkedCarry,
+      closeNeedsManager: b.closeNeedsManager === undefined ? cur.closeNeedsManager : !!b.closeNeedsManager,
       offlineLimitedPromos: b.offlineLimitedPromos === "hold" || b.offlineLimitedPromos === "give" ? b.offlineLimitedPromos : cur.offlineLimitedPromos,
     };
     if (!Number.isInteger(next.lockMinutes) || next.lockMinutes < 0 || next.lockMinutes > 240) return reply.code(400).send({ error: "lock_minutes_not_allowed" });
@@ -294,13 +298,16 @@ export function registerShifts(app: FastifyInstance, d: { db: Db; merchantId: st
 
     const rep = await shiftReport(db, merchantId, s);
     const variance = counted - rep.expectedCashCents;
-    const policy = (await loadShiftSettings(db, merchantId)).variancePolicy;
+    const closeRules = await loadShiftSettings(db, merchantId);
+    const policy = closeRules.variancePolicy;
+    // Where the shop asks for it, every close by someone who may not approve one takes a manager, balanced or not.
+    const everyClose = closeRules.closeNeedsManager && !manager;
     let approvedBy: string | null = null;
-    if (variance !== 0) {
+    if (variance !== 0 || everyClose) {
       if (manager) approvedBy = me.name;
-      else if (policy === "blocked") return reply.code(409).send({ error: "variance_blocked", varianceCents: variance });
-      else if (policy === "managerpin") {
-        if (!b.approverCode || !b.approverPin) return reply.code(428).send({ error: "manager_approval_needed", varianceCents: variance });
+      else if (variance !== 0 && policy === "blocked") return reply.code(409).send({ error: "variance_blocked", varianceCents: variance });
+      else if (everyClose || policy === "managerpin") {
+        if (!b.approverCode || !b.approverPin) return reply.code(428).send({ error: "manager_approval_needed", varianceCents: variance, ...(variance === 0 ? { everyClose: true } : {}) });
         const v = await checkStaffPin(db, merchantId, String(b.approverCode).trim(), String(b.approverPin));
         if (!v.ok) return reply.code(v.reason === "locked" ? 423 : 422).send({ error: v.reason === "locked" ? "approver_locked" : "approval_refused" });
         if (!canDo(v.row, "shift.approve")) return reply.code(422).send({ error: "approver_cannot_approve" });

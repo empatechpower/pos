@@ -250,3 +250,6 @@ body[data-look="orange-waffle"] .qr-actions > button.secondary:not(.danger) { ba
 .wt-editrow { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 6px; }
 .wt-editrow .wt-remove { margin-top: 12px; }
 .wt-ovl .wt-editrow .wt-link { margin: 12px 0 0; }
+/* Split payment on the payment screen: the prototype's wide outline button. */
+.wt .wt-ghostbtn { display: block; width: 100%; border: 1px solid var(--wline); padding: 13px 0; border-radius: 8px; margin-top: 22px; font-weight: 600; font-size: 15px; background: #fff; text-align: center; }
+.wt .wt-ghostbtn:disabled { opacity: .5; cursor: default; }

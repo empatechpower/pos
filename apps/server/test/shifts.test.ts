@@ -149,7 +149,7 @@ describe("shifts, floats and drawers", () => {
   });
 
   it("whether a shift is required before selling is the shop's setting", async () => {
-    expect((await call("/api/settings/shifts", { bearer: tok.C1 })).json).toEqual({ required: true, variancePolicy: "managerpin", dayEnd: false, lockMinutes: 3, blindCount: false, parkedCarry: "manager", offlineLimitedPromos: "give" }); // decision Q13: the gate is on until the shop switches it off
+    expect((await call("/api/settings/shifts", { bearer: tok.C1 })).json).toEqual({ required: true, variancePolicy: "managerpin", dayEnd: false, lockMinutes: 3, blindCount: false, parkedCarry: "manager", closeNeedsManager: false, offlineLimitedPromos: "give" }); // decision Q13: the gate is on until the shop switches it off
     expect((await call("/api/settings/shifts", { bearer: tok.C1, method: "PUT", body: { required: false } })).status).toBe(403);
     expect((await call("/api/settings/shifts", { bearer: tok.M1, method: "PUT", body: { required: true } })).json).toMatchObject({ required: true, variancePolicy: "managerpin" });
     expect((await call("/api/settings/shifts", { bearer: tok.M1, method: "PUT", body: { lockMinutes: 999 } })).status).toBe(400);
@@ -180,6 +180,22 @@ describe("shifts, floats and drawers", () => {
     expect(byManager.status).toBe(200);
     expect(byManager.json.report.shift).toMatchObject({ approvedByName: "Max Manager", varianceCents: -300 });
     await putSettings({ variancePolicy: "managerpin" });
+  });
+
+  it("where the shop asks for it, every shift close by a cashier takes a manager, balanced or not", async () => {
+    await putSettings({ closeNeedsManager: true });
+    const a = await open("C1");
+    expect((await call(`/api/shifts/${a.id}/close`, { bearer: tok.C1, body: { countedCents: 1000 } })).json).toMatchObject({ error: "manager_approval_needed", varianceCents: 0, everyClose: true });
+    expect((await call(`/api/shifts/${a.id}/close`, { bearer: tok.C1, body: { countedCents: 1000, approverCode: "C2", approverPin: "4444" } })).json.error).toBe("approver_cannot_approve");
+    const ok = await call(`/api/shifts/${a.id}/close`, { bearer: tok.C1, body: { countedCents: 1000, approverCode: "M1", approverPin: "222222" } });
+    expect(ok.status).toBe(200);
+    expect(ok.json.report.shift).toMatchObject({ varianceCents: 0, approvedByName: "Max Manager" });
+    // A manager closing their own shift is not asked for another manager.
+    const b = await open("M1");
+    expect((await call(`/api/shifts/${b.id}/close`, { bearer: tok.M1, body: { countedCents: 1000 } })).status).toBe(200);
+    await putSettings({ closeNeedsManager: false });
+    const c = await open("C1");
+    expect((await call(`/api/shifts/${c.id}/close`, { bearer: tok.C1, body: { countedCents: 1000 } })).status).toBe(200);
   });
 
   it("the count by note and coin is kept with the shift, at opening and at closing", async () => {

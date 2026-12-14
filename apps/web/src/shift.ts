@@ -95,11 +95,11 @@ export async function closeShift(id: string, countedCents: number, note: string,
   const body = { countedCents, note, ...(extra.denominations && Object.keys(extra.denominations).length ? { denominations: extra.denominations } : {}), dispositions: (extra.dispositions ?? []).map((o) => ({ orderId: o.orderId, decision: "left_open" })), ...(extra.leaveAllOpen ? { leaveAllOpen: true } : {}), ...(extra.approverCode ? { approverCode: extra.approverCode, approverPin: extra.approverPin } : {}) };
   const r = await staffFetch(`/api/shifts/${id}/close`, { method: "POST", body });
   if (!("res" in r)) return { ok: false, error: r.problem };
-  const j = (await r.res.json().catch(() => ({}))) as { report?: ShiftReport; error?: string; orders?: OpenOrder[]; varianceCents?: number };
+  const j = (await r.res.json().catch(() => ({}))) as { report?: ShiftReport; error?: string; orders?: OpenOrder[]; varianceCents?: number; everyClose?: boolean };
   if (r.res.ok && j.report) { if (clearMine) set(null); return { ok: true, report: j.report }; }
   if (j.error === "already_closed") { if (clearMine) set(null); return { ok: false, error: "That shift was already closed." }; }
   if (j.error === "open_orders_unanswered") return { ok: false, error: "Some orders are still open.", needs: "orders", orders: j.orders ?? [] };
-  if (j.error === "manager_approval_needed") return { ok: false, error: "The drawer is not balanced. A manager has to approve closing it.", needs: "approval", varianceCents: j.varianceCents };
+  if (j.error === "manager_approval_needed") return { ok: false, error: j.everyClose ? "This shop asks a manager to approve every shift close." : "The drawer is not balanced. A manager has to approve closing it.", needs: "approval", varianceCents: j.varianceCents };
   const text: Record<string, string> = {
     approval_refused: "That manager code or PIN is not right.",
     approver_locked: "That manager is locked out for a few minutes after too many wrong PINs.",
@@ -111,9 +111,9 @@ export async function closeShift(id: string, countedCents: number, note: string,
 }
 
 /** The shop's shift rules. Kept on the device so a till that starts offline still knows them. */
-export interface ShiftSettings { required: boolean; variancePolicy: "proceed" | "managerpin" | "blocked"; dayEnd: boolean; lockMinutes: number; /** A cashier counts the drawer without seeing what it should hold. */ blindCount: boolean; /** Who may carry parked orders past a shift close. */ parkedCarry: "manager" | "cashier"; /** A promotion with a total limit while the till is offline. */ offlineLimitedPromos: "give" | "hold" }
+export interface ShiftSettings { required: boolean; variancePolicy: "proceed" | "managerpin" | "blocked"; dayEnd: boolean; lockMinutes: number; /** A cashier counts the drawer without seeing what it should hold. */ blindCount: boolean; /** Who may carry parked orders past a shift close. */ parkedCarry: "manager" | "cashier"; /** Every close by a cashier takes a manager's code and PIN. */ closeNeedsManager: boolean; /** A promotion with a total limit while the till is offline. */ offlineLimitedPromos: "give" | "hold" }
 const LS_SET = "pos.shiftSettings";
-const DEFAULT: ShiftSettings = { required: true, variancePolicy: "managerpin", dayEnd: false, lockMinutes: 3, blindCount: false, parkedCarry: "manager", offlineLimitedPromos: "give" };
+const DEFAULT: ShiftSettings = { required: true, variancePolicy: "managerpin", dayEnd: false, lockMinutes: 3, blindCount: false, parkedCarry: "manager", closeNeedsManager: false, offlineLimitedPromos: "give" };
 let settings: ShiftSettings = (() => { try { return { ...DEFAULT, ...(JSON.parse(localStorage.getItem(LS_SET) ?? "null") ?? {}) }; } catch { return DEFAULT; } })();
 export async function loadShiftRequired(): Promise<void> {
   if (isTraining()) return;

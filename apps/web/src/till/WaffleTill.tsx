@@ -77,6 +77,8 @@ export interface WaffleTillProps {
   /** Vouchers already taken on this payment screen (the amount due is what is left after them), and taking another. */
   taken: WaffleRow[];
   onVoucher: (tender: Tender, cents: number) => void;
+  /** Split payment: take part of what is due in cash or by a recorded method; the rest is paid another way. */
+  onPart?: (tender: Tender, cents: number) => void;
   online: boolean;
   staff: string;
   flash: string | null;
@@ -98,6 +100,8 @@ export function WaffleTill(p: WaffleTillProps) {
   const [custom, setCustom] = useState<string | null>(null);
   /** A voucher with no face value: the cashier types what this one is worth. */
   const [vAsk, setVAsk] = useState<{ id: Tender; label: string; value: string } | null>(null);
+  /** Split payment: the part being taken (what was typed, and how it is paid). */
+  const [part, setPart] = useState<{ value: string; method: Tender } | null>(null);
   const [leave, setLeave] = useState(false);
   const centre = useRef<HTMLElement>(null);
   const sync = useSyncStatus();
@@ -169,6 +173,8 @@ export function WaffleTill(p: WaffleTillProps) {
     const typed = Math.round(Number(custom || 0) * 100);
     const others = p.tenders.filter((t) => t.id !== "cash");
     const hasCash = p.tenders.some((t) => t.id === "cash" && !t.disabled);
+    // A part can be taken in cash or by a method the cashier records by hand (card terminal, bank transfer, a delivery platform).
+    const partWays = others.filter((t) => (t.group ?? "custom") === "custom" && !t.disabled && t.id !== "giftcard");
     return (
       <div className="wt wt-pay">
         <aside className="wt-payleft">
@@ -211,9 +217,34 @@ export function WaffleTill(p: WaffleTillProps) {
                   </div>
                 ) : null;
               })}
+              {p.onPart && p.due > 1 && <button className="wt-ghostbtn" disabled={p.busy} onClick={() => setPart({ value: "", method: hasCash ? "cash" : (partWays[0]?.id ?? "cash") })}>Split payment</button>}
             </>
           )}
         </section>
+        {part && p.onPart && (() => {
+          const cents = Math.round(Number(part.value || 0) * 100), ok = cents > 0 && cents < p.due;
+          return (
+            <div className="wt-ovl" role="dialog" aria-modal="true" aria-label="Split payment">
+              <form className="wt-panel wt-newp" onSubmit={(e) => { e.preventDefault(); if (ok) { p.onPart!(part.method, cents); setPart(null); } }}>
+                <div className="body">
+                  <button type="button" className="x" aria-label="Close" onClick={() => setPart(null)}>✕</button>
+                  <div className="mtitle">Split payment</div>
+                  <p className="wt-pnote">Take part of {formatMoney(p.due)} now. What is left is then paid another way, and each part is recorded under its own method.</p>
+                  <label className="mlabel" htmlFor="wt-partamt">Amount of this part</label>
+                  <input id="wt-partamt" className="notein" inputMode="decimal" autoFocus value={part.value} placeholder={(Math.floor(p.due / 2) / 100).toFixed(2)} onChange={(e) => setPart({ ...part, value: e.target.value.replace(/[^0-9.]/g, "") })} />
+                  <div className="wt-pills" style={{ marginTop: 8 }}><button type="button" className="wt-pill" onClick={() => setPart({ ...part, value: (Math.floor(p.due / 2) / 100).toFixed(2) })}>Half · {formatMoney(Math.floor(p.due / 2))}</button></div>
+                  <div className="mlabel">Paid by</div>
+                  <div className="wt-pills" role="radiogroup" aria-label="Paid by">
+                    {hasCash && <button type="button" role="radio" aria-checked={part.method === "cash"} className={`wt-pill${part.method === "cash" ? " sel" : ""}`} onClick={() => setPart({ ...part, method: "cash" })}>Cash</button>}
+                    {partWays.map((t) => <button type="button" key={t.id} role="radio" aria-checked={part.method === t.id} className={`wt-pill${part.method === t.id ? " sel" : ""}`} onClick={() => setPart({ ...part, method: t.id })}>{t.label}</button>)}
+                  </div>
+                  <p className="wt-pnote">{cents >= p.due ? `A part is less than ${formatMoney(p.due)}. To pay it all, close this and choose the method.` : ok ? `${formatMoney(p.due - cents)} will be left to pay.` : "PayNow QR, member credit and vouchers pay what is left, on the payment screen."}</p>
+                </div>
+                <button className="savebar" disabled={!ok}>Save</button>
+              </form>
+            </div>
+          );
+        })()}
         {vAsk && (() => {
           const cents = Math.round(Number(vAsk.value || 0) * 100);
           return (

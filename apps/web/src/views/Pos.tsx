@@ -128,7 +128,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   /** The member attached to this order (their points and last orders), and whether their points pay for part of it. */
   const [memberInfo, setMemberInfo] = useState<MemberSummary | null>(null);
   /** Vouchers taken as part of the payment being made: each lowers what is left to pay, and all are recorded with the payment that completes the sale. Leaving the payment screen forgets them. */
-  const [preTenders, setPreTenders] = useState<Array<{ tender: string; tenderName: string; amountCents: number }>>([]);
+  const [preTenders, setPreTenders] = useState<Array<{ tender: string; tenderName: string; amountCents: number; /** A part payment in cash or by a recorded method (a split payment); a voucher has none. */ method?: PaymentMethod }>>([]);
   /** W-Template: the cashier left the number pad for the usual member screen (search by name). */
   const [memberByName, setMemberByName] = useState(false);
   useEffect(() => { if (dialog !== "customer") setMemberByName(false); }, [dialog]);
@@ -193,7 +193,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     // A table's bill stays open if the QR is abandoned; so does an order that already holds vouchers (they are payments on it).
     const keep = !!orderId || pre.length > 0;
     const placed = await place(null, oid, true);
-    if (placed) for (const v of pre) await record(oid, { type: "PaymentRecorded", paymentId: newId(), method: "other", tender: v.tender, tenderName: v.tenderName, amountCents: v.amountCents, confirmed: true });
+    if (placed) for (const v of pre) await record(oid, { type: "PaymentRecorded", paymentId: newId(), method: v.method ?? "other", ...(v.method === "cash" ? {} : { tender: v.tender, tenderName: v.tenderName }), amountCents: v.amountCents, confirmed: true });
     await syncNow();
     if (placed) await askQr(oid, keep, pre.map((v) => v.tenderName));
     setPayView(false);
@@ -837,7 +837,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     if (payment) {
       // Vouchers taken first are recorded first, each under its own name; the payment that completes the sale is for what was left.
       const pre = payment.checkId ? [] : preTenders;
-      for (const v of pre) await record(id, { type: "PaymentRecorded", paymentId: newId(), method: "other", tender: v.tender, tenderName: v.tenderName, amountCents: v.amountCents, confirmed: true });
+      for (const v of pre) await record(id, { type: "PaymentRecorded", paymentId: newId(), method: v.method ?? "other", ...(v.method === "cash" ? {} : { tender: v.tender, tenderName: v.tenderName }), amountCents: v.amountCents, confirmed: true });
       if (pre.length && payment.amountCents === undefined) payment = { ...payment, amountCents: Math.max(0, due - pre.reduce((n, v) => n + v.amountCents, 0)) };
       const paymentId = newId();
       await record(id, { type: "PaymentRecorded", paymentId, method: payment.method, ...(payment.tender ? { tender: payment.tender } : {}), ...(payment.tenderName ? { tenderName: payment.tenderName } : {}), ...(payment.reference ? { reference: payment.reference } : {}), amountCents: payment.amountCents ?? due, confirmed: payment.confirmed, ...(payment.checkId ? { checkId: payment.checkId } : {}), ...(payment.tenderedCents ? { tenderedCents: payment.tenderedCents } : {}) });
@@ -1285,6 +1285,19 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     setPreTenders((cur) => [...cur, { tender: own.id, tenderName: own.name, amountCents: cents }]);
     notify(`${own.name} taken: ${formatMoney(dueLeft - cents)} left to pay.`);
   }
+  /**
+   * Split payment (W-Template handover §5): part of the bill is taken in cash or by a recorded method, and the rest is paid another way.
+   * Like a voucher taken first, the part is written on the order under its own method when the sale is completed.
+   */
+  function takePart(t: Tender, cents: number) {
+    if (payCheckId || cents <= 0) return;
+    if (cents >= dueLeft) return notify(`A part payment is less than what is left (${formatMoney(dueLeft)}). To pay it all, choose the method itself.`);
+    const as = t === "cash" ? { method: "cash" as PaymentMethod, tender: "cash", tenderName: "Cash" } : recordedAs(t);
+    if (!as) return;
+    const name = as.tenderName ?? tenders.find((x) => x.id === t)?.label ?? "Payment";
+    setPreTenders((cur) => [...cur, { tender: as.tender, tenderName: name, amountCents: cents, method: as.method }]);
+    notify(`${name} ${formatMoney(cents)} taken: ${formatMoney(dueLeft - cents)} left to pay.`);
+  }
   async function payDone(t: Tender, received: number, reference?: string, /** A voucher that covers the rest: recorded for what was left. */ covering = false) {
     // A gift card's code is kept the way the server keeps it (capitals, no spaces), however it was typed or scanned.
     if (t === "giftcard" && reference) reference = reference.toUpperCase().replace(/[\s-]/g, "");
@@ -1543,7 +1556,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
           onCustomer={() => setDialog("customer")}
           customer={customerId ? (memberInfo ? memberInfo.member.name?.split(" ")[0] || `···· ${(memberInfo.member.phone ?? "").slice(-4)}` : `···· ${customerId.slice(-4)}`) : null}
           subtotal={priced.subtotal} off={waffleOff} added={waffleAdded} service={priced.service > 0 || (dineIn && channel.serviceCharge !== false && config.pricing.serviceOn !== false && config.pricing.serviceRate > 0) ? priced.service : null}
-          total={priced.total} due={payView && !payCheckId ? dueLeft : due} taken={preTenders.map((v) => ({ label: v.tenderName, cents: v.amountCents }))} onVoucher={(t, c) => takeVoucher(t, c)}
+          total={priced.total} due={payView && !payCheckId ? dueLeft : due} taken={preTenders.map((v) => ({ label: v.tenderName, cents: v.amountCents }))} onVoucher={(t, c) => takeVoucher(t, c)} onPart={payCheckId ? undefined : (t, c) => takePart(t, c)}
           spot={spot} onSpot={setSpot} note={orderNote} onNote={setOrderNote}
           held={held.length} heldOld={held.filter((h) => heldSince(h.savedAt)).length} onOpenItem={staff && !linked?.split ? () => setDialog("extra") : undefined} onManage={staff ? (m) => setManaging(m) : undefined} onRegister={staff ? () => setDialog("shift") : undefined} onPark={() => { if (!bag.length) return notify("Order is empty"); holdCurrent(); if (!orderId) setSpot(""); }} onRetrieve={() => setDialog("held")}
           onVoid={() => (bag.length ? cancelOrder() : notify("Order is empty"))}

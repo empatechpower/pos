@@ -275,7 +275,7 @@ export function DrawerDialog({ onClose, parked = [], onRetrieve }: { onClose: ()
   }
   if (step === "approve") return wrap("Manager approval needed", (
     <>
-      <p className="muted">{msg || "The drawer does not balance. A manager must approve closing this shift."}</p>
+      <p className="muted">{msg || "A manager must approve closing this shift."}</p>
       <label className="field">Manager code<input type="text" autoComplete="off" aria-label="Manager code" value={mgrCode} onChange={(e) => setMgrCode(e.target.value)} /></label>
       <label className="field">Manager PIN<input type="password" inputMode="numeric" autoComplete="off" maxLength={8} aria-label="Manager PIN" value={mgrPin} onChange={(e) => setMgrPin(e.target.value)} /></label>
       <div className="actions"><button onClick={() => go("z")}>Back</button><button className="primary" disabled={busy || !mgrCode.trim() || !mgrPin} onClick={() => void close(true)}>Approve &amp; close</button></div>
