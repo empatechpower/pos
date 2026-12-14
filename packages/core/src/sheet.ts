@@ -117,7 +117,7 @@ export async function parseXlsx(bytes: Uint8Array, maxRows = 20_000): Promise<st
 
 // ---- 2. the table as items ----------------------------------------------------------------------
 
-export type ItemField = "name" | "variant" | "description" | "category" | "subcategory" | "price" | "barcode" | "sku" | "cost" | "stock" | "low" | "unit";
+export type ItemField = "name" | "variant" | "description" | "category" | "subcategory" | "price" | "barcode" | "sku" | "cost" | "stock" | "low" | "unit" | "types" | "soldas";
 /**
  * An item has ONE name, and it takes any language (TengSern, 3 Dec 2026): "Thai Wanton Mee 泰式云吞面" is one name. There is no
  * second-name column; a column such as "Chinese name" is not read.
@@ -136,8 +136,12 @@ const HEADINGS: Record<ItemField, RegExp> = {
   stock: /^(instock|stock|quantity|qty|onhand|stockonhand|currentstock|instock.*)$/,
   low: /^(lowstock|lowstockalert|reorderlevel|reorderpoint|minstock|minimumstock|lowstock.*)$/,
   unit: /^(unit|uom|unitofmeasure)$/,
+  // A row's own order types (Waffle's export: "POS (Dine-in)|POS (Takeaway)"): the same item is listed once for each group of order types that has its own price.
+  types: /^(variationordertypes)$/,
+  // The order types the item is sold under at all (Waffle's "order_types"), beside the ones a row's price is for.
+  soldas: /^(ordertypes)$/,
 };
-const ORDER: ItemField[] = ["name", "variant", "description", "subcategory", "category", "low", "stock", "cost", "price", "barcode", "sku", "unit"];
+const ORDER: ItemField[] = ["name", "variant", "description", "subcategory", "category", "low", "stock", "cost", "price", "barcode", "sku", "unit", "types", "soldas"];
 
 /** Which column holds what, from the heading row. A heading that could be two things goes to the more specific one. Unknown columns are left out. */
 export function mapItemColumns(header: readonly string[]): Partial<Record<ItemField, number>> {
@@ -174,7 +178,7 @@ export function findPriceColumns(header: readonly string[]): Array<{ col: number
 /** A unit of kg (or "per kg") means sold by weight: the price in the file is per kg, and its stock figures are in kg. */
 export const isKgUnit = (unit: string | undefined): boolean => /^(kg|kgs|kilo|kilos|kilogram|kilograms|per ?kg|\/kg)$/i.test((unit ?? "").trim());
 
-export interface ImportSize { name: string; priceCents: number; barcode?: string }
+export interface ImportSize { name: string; priceCents: number; barcode?: string; /** What this size costs in another price list, when its step up there is not the main list's. By the label. */ prices?: Record<string, number> }
 export interface ImportItem {
   /** The row in the file, counting the heading as row 1, for telling the merchant where a problem is. */
   row: number;
@@ -197,6 +201,23 @@ export interface ImportItem {
   prices?: Record<string, number>;
   /** Rows that share a name and each give a variation are one item with these sizes. */
   sizes?: ImportSize[];
+  /** The file gives no price ("VARIABLE"): an open-price item, the cashier types the price at each sale. */
+  openPrice?: boolean;
+}
+
+/** "POS (Dine-in)" and "POS (Takeaway)" are both "POS": the name before the bracket. "ALL" stays "ALL". */
+const typeBase = (t: string): string => t.replace(/\s*\([^)]*\)\s*$/, "").replace(/\s+/g, " ").trim();
+const typeBases = (cell: string | undefined): string[] => [...new Set(String(cell ?? "").split("|").map(typeBase).filter(Boolean))];
+/**
+ * A file that prices an item once for each group of order types (Waffle's export): the names of those groups, most rows first, and a
+ * guess at which one holds the shop's main prices (the one on the most rows). Empty when the file has no such column.
+ */
+export function orderTypeGroups(table: readonly (readonly string[])[], cols: Partial<Record<ItemField, number>>): { bases: string[]; main: string | null } {
+  if (cols.types === undefined) return { bases: [], main: null };
+  const count = new Map<string, number>();
+  for (const r of table.slice(1)) for (const b of typeBases(r[cols.types])) if (b.toUpperCase() !== "ALL") count.set(b, (count.get(b) ?? 0) + 1);
+  const bases = [...count].sort((a, b) => b[1] - a[1]).map(([b]) => b);
+  return { bases, main: bases[0] ?? null };
 }
 export interface ImportProblem { row: number; text: string }
 
@@ -227,7 +248,7 @@ const PLAIN_VARIANT = /^(default|regular|standard|normal|none|n\/a|-)?$/i;
  * with those sizes. A lone row with a variation is a plain item named "Name (Variation)". `notes` are things the merchant should
  * know about a row that is still imported.
  */
-export function rowsToItems(table: readonly (readonly string[])[], cols: Partial<Record<ItemField, number>>, o: { cents: boolean; priceColumns?: ReadonlyArray<{ col: number; label: string }> }): { items: ImportItem[]; problems: ImportProblem[]; notes: ImportProblem[] } {
+export function rowsToItems(table: readonly (readonly string[])[], cols: Partial<Record<ItemField, number>>, o: { cents: boolean; priceColumns?: ReadonlyArray<{ col: number; label: string }>; /** Where the file prices an item by order type: the order type whose rows are the main prices ("POS"). Missing = the one on the most rows. */ mainType?: string }): { items: ImportItem[]; problems: ImportProblem[]; notes: ImportProblem[] } {
   const problems: ImportProblem[] = [];
   const notes: ImportProblem[] = [];
   if (cols.name === undefined) return { items: [], notes, problems: [{ row: 1, text: "No column for the item's name was found. Name the column \"Name\"." }] };
@@ -236,8 +257,8 @@ export function rowsToItems(table: readonly (readonly string[])[], cols: Partial
   const get = (r: readonly string[], f: ItemField) => (cols[f] === undefined ? "" : String(r[cols[f]!] ?? "").trim());
   // The other price lists' columns: every labelled price column except the one already taken as the price.
   const extra = (o.priceColumns ?? []).filter((c) => c.col !== cols.price);
-  interface Raw extends ImportItem { variant: string }
-  const raws: Raw[] = [];
+  interface Raw extends ImportItem { variant: string; types?: string[]; /** Where the item is sold at all; missing = everywhere. */ soldAs?: string[] }
+  let raws: Raw[] = [];
   for (let i = 1; i < table.length; i++) {
     const r = table[i]!;
     const row = i + 1;
@@ -246,10 +267,15 @@ export function rowsToItems(table: readonly (readonly string[])[], cols: Partial
     if (!base) { if (r.some((c) => String(c ?? "").trim() !== "")) bad("No name."); continue; }
     const variant = get(r, "variant").replace(/\s+/g, " ");
     const label = variant && !PLAIN_VARIANT.test(variant) ? `${base} (${variant})` : base;
-    const priceCents = money(get(r, "price"));
+    // "VARIABLE" (Waffle) or "open": the item has no price of its own, the cashier types it at each sale.
+    const open = /^(variable|open|open price)$/i.test(get(r, "price"));
+    const priceCents = open ? 0 : money(get(r, "price"));
     if (priceCents === null) { bad(`${label}: the price "${get(r, "price")}" is not a number.`); continue; }
     if (priceCents < 0 || priceCents > 10_000_000) { bad(`${label}: the price is out of range.`); continue; }
     const item: Raw = { row, name: base.slice(0, 80), variant: PLAIN_VARIANT.test(variant) ? "" : variant.slice(0, 40), category: get(r, "category").replace(/\s+/g, " ").slice(0, 60), priceCents };
+    if (open) item.openPrice = true;
+    if (cols.types !== undefined) item.types = typeBases(r[cols.types]);
+    if (cols.soldas !== undefined) { const b = typeBases(r[cols.soldas]); if (b.length && !b.some((t) => t.toUpperCase() === "ALL")) item.soldAs = b; }
     const sub = get(r, "subcategory").replace(/\s+/g, " ").slice(0, 60);
     if (sub) item.subcategory = sub;
     // A barcode column wins; a SKU is used as the code to scan when there is no barcode.
@@ -282,6 +308,51 @@ export function rowsToItems(table: readonly (readonly string[])[], cols: Partial
     }
     if (!wrong) raws.push(item);
   }
+  // Priced by order type: the rows of one item and size are folded into one. The main order type's row gives the price; the row of
+  // another order type gives the price in the price list of that name ("EV & Tenant"). An item listed once is that price wherever it is sold.
+  if (cols.types !== undefined) {
+    const main = (o.mainType ?? orderTypeGroups(table, cols).main ?? "").toLowerCase();
+    const isAll = (x: Raw) => !x.types?.length || x.types.some((t) => t.toUpperCase() === "ALL");
+    const sold = (x: Raw, b: string) => !x.soldAs || x.soldAs.some((t) => t.toLowerCase() === b.toLowerCase());
+    const has = (x: Raw, b: string) => sold(x, b) && (isAll(x) || x.types!.some((t) => t.toLowerCase() === b.toLowerCase()));
+    // Some files give the other order type's price as a variation of its own, named after it ("Hot EV" beside "Hot", or just "EV"
+    // beside the plain item). Such a row is the same variation, priced for that order type.
+    const words = (t: string) => t.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+    const perItem = new Map<string, Raw[]>();
+    for (const r of raws) { const k = r.name.toLowerCase(); perItem.set(k, [...(perItem.get(k) ?? []), r]); }
+    for (const g of perItem.values()) {
+      const mains = g.filter((x) => has(x, main));
+      for (const x of g) {
+        if (mains.includes(x) || isAll(x) || mains.some((m) => m.variant.toLowerCase() === x.variant.toLowerCase())) continue;
+        const drop = new Set(x.types!.flatMap(words));
+        const left = words(x.variant).filter((w) => !drop.has(w)).join(" ");
+        if (left === words(x.variant).join(" ")) continue;
+        const m = mains.find((y) => words(y.variant).join(" ") === left);
+        if (m) x.variant = m.variant;
+      }
+    }
+    const same = new Map<string, Raw[]>();
+    for (const r of raws) { const k = `${r.name.toLowerCase()}\u0000${r.variant.toLowerCase()}`; same.set(k, [...(same.get(k) ?? []), r]); }
+    // The order types that have prices of their own somewhere in the file: each is a price list.
+    const lists = new Set<string>();
+    for (const g of same.values()) { const m = g.find((x) => has(x, main)); for (const x of g) if (x !== m && !isAll(x)) for (const t of x.types!) if (m && !has(m, t)) lists.add(t); }
+    const folded: Raw[] = [];
+    for (const g of same.values()) {
+      const m = g.find((x) => has(x, main));
+      if (!m) {
+        const mainName = o.mainType ?? orderTypeGroups(table, cols).main;
+        const only = [...new Set(g.flatMap((x) => (sold(x, main) ? x.types ?? [] : x.soldAs ?? [])))].join(", ");
+        const text = `${g[0]!.name}: ${g.some((x) => sold(x, main)) ? `the file has a price for it only under ${only}` : `it is sold only under ${only}`}, not under ${mainName}, so it was not imported.`;
+        if (!notes.some((n) => n.text === text)) notes.push({ row: g[0]!.row, text });
+        continue;
+      }
+      for (const x of g) if (x !== m) for (const t of x.types ?? []) if (lists.has(t) && !x.openPrice) (m.prices ??= {})[t] = x.priceCents;
+      // Sold under that order type at the one price: the price list gets it too, or the item would not be sold there at all.
+      if (!m.openPrice) for (const t of lists) if (m.prices?.[t] === undefined && has(m, t)) (m.prices ??= {})[t] = m.priceCents;
+      folded.push(m);
+    }
+    raws = folded.sort((a, b) => a.row - b.row);
+  }
   // Rows that share a name: sizes of one item when every one of them names a different variation.
   const groups = new Map<string, Raw[]>();
   for (const r of raws) { const k = r.name.toLowerCase(); groups.set(k, [...(groups.get(k) ?? []), r]); }
@@ -292,28 +363,28 @@ export function rowsToItems(table: readonly (readonly string[])[], cols: Partial
     const g = groups.get(r.name.toLowerCase())!;
     const sized = g.length > 1 && g.every((x) => x.variant) && new Set(g.map((x) => x.variant.toLowerCase())).size === g.length && g.length <= 30;
     if (!sized) {
-      const { variant, ...plain } = r;
+      const { variant, types: _t, soldAs: _s, ...plain } = r;
       items.push(variant ? { ...plain, name: `${r.name} (${variant})`.slice(0, 80) } : plain);
       done.add(r);
       continue;
     }
     for (const x of g) done.add(x);
     const first = g[0]!;
-    const { variant: _v, barcode: _b, prices: _p, stockQty, lowLevel, unit: _u, ...head } = first;
+    const { variant: _v, barcode: _b, prices: _p, stockQty, lowLevel, unit: _u, types: _ty, soldAs: _sa, ...head } = first;
     const item: ImportItem = {
       ...head,
       priceCents: Math.min(...g.map((x) => x.priceCents)),
       ...(g.find((x) => x.description) ? { description: g.find((x) => x.description)!.description } : {}),
       sizes: g.map((x) => ({ name: x.variant, priceCents: x.priceCents, ...(x.barcode ? { barcode: x.barcode } : {}) })),
     };
-    // Another price list holds one price for the item, and a size adds the same amount everywhere. So the item's price there is
-    // what its cheapest size costs there; a size whose step up is different in that list cannot be kept, and the merchant is told.
+    // Another price list holds one price for the item: what its cheapest size costs there. A size whose step up is different in that
+    // list keeps its own price there (the price list's own price for that size).
     for (const label of new Set(g.flatMap((x) => Object.keys(x.prices ?? {})))) {
-      const bases = g.filter((x) => x.prices?.[label] !== undefined).map((x) => x.prices![label]! - (x.priceCents - item.priceCents));
-      const base = bases[0]!;
-      if (base < 0) { notes.push({ row: first.row, text: `${first.name}: its ${label} prices do not fit its sizes, so they were not imported.` }); continue; }
+      const priced = g.filter((x) => x.prices?.[label] !== undefined);
+      if (priced.length !== g.length) { notes.push({ row: first.row, text: `${first.name}: not every size has a ${label} price, so its ${label} prices were not imported.` }); continue; }
+      const base = Math.min(...g.map((x) => x.prices![label]!));
       (item.prices ??= {})[label] = base;
-      if (bases.some((b) => b !== base)) notes.push({ row: first.row, text: `${first.name}: in ${label}, the sizes are not the same amount apart as in the main price list. A size adds the same amount in every price list, so ${label} follows the main list's steps from ${(base / 100).toFixed(2)}.` });
+      g.forEach((x, n) => { if (x.prices![label]! - base !== x.priceCents - item.priceCents) (item.sizes![n]!.prices ??= {})[label] = x.prices![label]!; });
     }
     // Stock is counted per item here, not per size, so a sheet's stock figures for sizes cannot be used.
     if (g.some((x) => x.stockQty !== undefined || x.lowLevel !== undefined) || stockQty !== undefined || lowLevel !== undefined) notes.push({ row: first.row, text: `${first.name}: it has sizes, so its stock figures were not imported. Set its stock up on the Stock screen.` });

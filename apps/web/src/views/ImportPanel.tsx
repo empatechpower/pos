@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
-import { findPriceColumns, formatMoney, mapItemColumns, parseCsv, parseXlsx, pricesLookLikeCents, rowsToItems, type Catalog, type ImportItem, type ImportProblem, type ItemField } from "@pos/core";
+import { findPriceColumns, formatMoney, mapItemColumns, orderTypeGroups, parseCsv, parseXlsx, pricesLookLikeCents, rowsToItems, type Catalog, type ImportItem, type ImportProblem, type ItemField } from "@pos/core";
 import { staffFetch } from "../auth";
 import { ItemGroups } from "./ItemGroups";
 
 interface Preview { applied: boolean; counts: { new: number; change: number; same: number; problems: number }; items: Array<{ row: number; name: string; what: "new" | "change"; changes: string[] }>; problems: ImportProblem[]; /** Items whose container deposit the import turns on (the new name says BCRS), and those whose name lost BCRS while the deposit is on. */ depositOn?: Array<{ row: number; name: string }>; depositReview?: Array<{ row: number; name: string }>; depositOff?: boolean }
-const FIELD: Record<ItemField, string> = { name: "Name", variant: "Size or variation", description: "Description", category: "Category", subcategory: "Subcategory", price: "Price", barcode: "Barcode", sku: "SKU", cost: "Cost", stock: "In stock", low: "Low-stock level", unit: "Unit" };
+const FIELD: Record<ItemField, string> = { name: "Name", variant: "Size or variation", description: "Description", category: "Category", subcategory: "Subcategory", price: "Price", barcode: "Barcode", sku: "SKU", cost: "Cost", stock: "In stock", low: "Low-stock level", unit: "Unit", types: "Order type of the price", soldas: "Order types it is sold under" };
 
 /**
  * Bring a merchant's item list in from a spreadsheet (Excel or CSV), and keep what each item costs beside what it sells for.
@@ -20,11 +20,17 @@ export function ImportPanel({ catalog, outletId, onChanged }: { catalog: Catalog
   const [busy, setBusy] = useState(false);
   // One answer for every item whose name lost "BCRS": off only when ticked (kickoff specification C5.2).
   const [depositOff, setDepositOff] = useState(false);
+  const [keepCat, setKeepCat] = useState(false);
 
   const cols = useMemo(() => (table ? mapItemColumns(table[0] ?? []) : {}), [table]);
   // Price columns that name a price list ("Price [Take away]"), apart from the one read as the price.
   const priceCols = useMemo(() => (table ? findPriceColumns(table[0] ?? []).filter((c) => c.col !== cols.price) : []), [table, cols]);
-  const read = useMemo(() => (table ? rowsToItems(table, cols, { cents, priceColumns: priceCols }) : { items: [] as ImportItem[], problems: [] as ImportProblem[], notes: [] as ImportProblem[] }), [table, cols, cents, priceCols]);
+  // A file that prices an item once per group of order types (Waffle's export): which order type holds the main prices.
+  const types = useMemo(() => (table ? orderTypeGroups(table, cols) : { bases: [] as string[], main: null }), [table, cols]);
+  const [mainType, setMainType] = useState<string | null>(null);
+  useEffect(() => { setMainType(null); }, [table]);
+  const main = mainType ?? types.main ?? undefined;
+  const read = useMemo(() => (table ? rowsToItems(table, cols, { cents, priceColumns: priceCols, mainType: main }) : { items: [] as ImportItem[], problems: [] as ImportProblem[], notes: [] as ImportProblem[] }), [table, cols, cents, priceCols, main]);
   const sized = read.items.filter((i) => i.sizes);
 
   async function choose(f: File | undefined) {
@@ -40,9 +46,9 @@ export function ImportPanel({ catalog, outletId, onChanged }: { catalog: Catalog
       setMsg(/\.xls$/i.test(f.name) ? "That is the old Excel format (.xls). Open it in Excel and save it as .xlsx or CSV." : `That file could not be read (${(e as Error).message}). Save it as .xlsx or CSV and try again.`);
     }
   }
-  async function send(apply: boolean) {
+  async function send(apply: boolean, keep = keepCat) {
     setBusy(true); setMsg("");
-    const r = await staffFetch("/api/catalog/import", { body: { rows: read.items, apply, outletId, ...(apply && depositOff ? { depositOff: true } : {}) } });
+    const r = await staffFetch("/api/catalog/import", { body: { rows: read.items, apply, outletId, ...(keep ? { keepCategory: true } : {}), ...(apply && depositOff ? { depositOff: true } : {}) } });
     setBusy(false);
     if (!("res" in r)) return setMsg(r.problem);
     const j = (await r.res.json().catch(() => ({}))) as Preview & { error?: string; problems?: unknown };
@@ -51,11 +57,12 @@ export function ImportPanel({ catalog, outletId, onChanged }: { catalog: Catalog
     if (apply) {
       const on = j.depositOn?.length ?? 0, rev = j.depositReview?.length ?? 0;
       const deposit = `${on ? ` Container deposit turned ON for ${on} item${on === 1 ? "" : "s"} now named BCRS.` : ""}${rev ? ` Container deposit ${j.depositOff ? "turned OFF" : "left ON"} for ${rev} item${rev === 1 ? "" : "s"} no longer named BCRS${j.depositOff ? "" : ": check them under Prices"}.` : ""}`;
-      setMsg(`Done: ${j.counts.new} item${j.counts.new === 1 ? "" : "s"} added, ${j.counts.change} changed.${deposit}`); setTable(null); setFileName(""); setDepositOff(false); onChanged?.();
+      setMsg(`Done: ${j.counts.new} item${j.counts.new === 1 ? "" : "s"} added, ${j.counts.change} changed.${deposit}`); setTable(null); setFileName(""); setDepositOff(false); setKeepCat(false); onChanged?.();
     }
   }
   // Row 1 is the heading row: a problem there is about a whole column (a price list that does not exist), not about an item.
   const columns = (preview?.problems ?? []).filter((x) => x.row === 1);
+  const movers = (preview?.items ?? []).filter((i) => i.changes.some((c) => c.startsWith("category:"))).length;
   const problems = [...read.problems, ...(preview?.problems ?? []).filter((x) => x.row !== 1)].sort((a, b) => a.row - b.row);
   const found = [...(Object.keys(cols) as ItemField[]).map((f) => `${FIELD[f]} = "${table?.[0]?.[cols[f]!] ?? ""}"`), ...priceCols.map((c) => `${c.label} price = "${table?.[0]?.[c.col] ?? ""}"`)];
   const sizesOf = (row: number) => read.items.find((i) => i.row === row)?.sizes;
@@ -76,6 +83,14 @@ export function ImportPanel({ catalog, outletId, onChanged }: { catalog: Catalog
               {read.items[0] && <span className="muted"> so {read.items[0].name} is {formatMoney(read.items[0].priceCents)}.</span>}
             </div>
           )}
+          {types.bases.length > 1 && (
+            <div className="choices" role="group" aria-label="Main prices are the ones for" style={{ margin: "6px 0" }}>
+              <span className="muted">This file prices an item by order type. The main prices are the ones for </span>
+              {types.bases.map((b) => <button type="button" key={b} className={b === main ? "selected" : ""} aria-pressed={b === main} onClick={() => { setMainType(b); setPreview(null); }}>{b}</button>)}
+              <span className="muted"> Another order type with its own prices goes to the price list of the same name; make that price list first.</span>
+            </div>
+          )}
+          {read.items.some((i) => i.openPrice) && <p className="muted">{read.items.filter((i) => i.openPrice).length} item{read.items.filter((i) => i.openPrice).length === 1 ? " has" : "s have"} no price in the file (VARIABLE): {read.items.filter((i) => i.openPrice).slice(0, 4).map((i) => i.name).join(", ")}. The cashier will type the price at each sale.</p>}
           {sized.length > 0 && <p className="muted">{sized.length} item{sized.length === 1 ? " has" : "s have"} sizes, for example <b>{sized[0]!.name}</b>: {sized[0]!.sizes!.map((z) => `${z.name} ${formatMoney(z.priceCents)}`).join(", ")}.</p>}
           {read.notes.slice(0, 20).map((n, k) => <p key={k} className="muted" style={{ fontSize: 13 }}>Row {n.row}: {n.text}</p>)}
           {cols.stock !== undefined && <p className="muted">The "In stock" figures are counted into outlet <b>{outletId}</b>, as a stocktake.</p>}
@@ -87,6 +102,9 @@ export function ImportPanel({ catalog, outletId, onChanged }: { catalog: Catalog
           <p><b>{preview.counts.new}</b> new, <b>{preview.counts.change}</b> changed, {preview.counts.same} already as in the file{problems.length ? <>, <b style={{ color: "var(--danger, #b00020)" }}>{problems.length} row{problems.length === 1 ? "" : "s"} left out</b></> : ""}.</p>
           {preview.items.slice(0, 60).map((i) => <div key={i.row} className="muted" style={{ fontSize: 13 }}>Row {i.row}: <b>{i.name}</b> {i.what === "new" ? `is new${sizesOf(i.row) ? `, with ${sizesOf(i.row)!.length} sizes` : ""}` : `changes (${i.changes.join("; ")})`}</div>)}
           {preview.counts.new + preview.counts.change > 60 && <div className="muted" style={{ fontSize: 13 }}>and {preview.counts.new + preview.counts.change - Math.min(60, preview.items.length)} more.</div>}
+          {(keepCat || movers > 0) && (
+            <label style={{ fontSize: 13, display: "block", marginTop: 8 }}><input type="checkbox" checked={keepCat} disabled={busy} onChange={(e) => { setKeepCat(e.target.checked); void send(false, e.target.checked); }} /> Keep items that are already on the menu in their present category{movers > 0 ? <> (the file would move at least <b>{movers}</b> to another category)</> : ""}. New items go where the file's other items of that category already are.</label>
+          )}
           {(preview.depositOn?.length ?? 0) > 0 && (
             <p style={{ fontSize: 13, marginTop: 8 }}>The container deposit (S$0.10 each) will be turned <b>ON</b> for {preview.depositOn!.length} item{preview.depositOn!.length === 1 ? "" : "s"} whose new name says BCRS: {preview.depositOn!.slice(0, 20).map((x) => x.name).join(", ")}{preview.depositOn!.length > 20 ? ` and ${preview.depositOn!.length - 20} more` : ""}.</p>
           )}

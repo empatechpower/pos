@@ -672,7 +672,7 @@ export class PgCatalogStore implements CatalogStore {
    * menu is checked once at the end, not once per item, and either every item goes in or none does. A barcode is set where given;
    * `tracked` items get a finished-stock link to the stock item of the same id (made by the caller).
    */
-  importProducts(list: ReadonlyArray<{ id: string; name: string; category: string; subcategory?: string; priceCents: number; barcode?: string; tracked?: boolean; description?: string; options?: OptionGroup[]; bookPrices?: Record<string, number>; byWeight?: boolean; bcrsUnits?: number; /** Set the container deposit on an item already here (a rename brought "BCRS" in, or the importer chose to turn it off). Missing = left as it is. */ bcrs?: boolean }>) {
+  importProducts(list: ReadonlyArray<{ id: string; name: string; category: string; subcategory?: string; priceCents: number; barcode?: string; tracked?: boolean; description?: string; options?: OptionGroup[]; bookPrices?: Record<string, number>; /** A size's own price in another price list; null = back to the size's usual step. */ optionPrices?: Array<{ pricebookId: string; groupId: string; choiceId: string; cents: number | null }>; /** The cashier types the price at each sale. */ openPrice?: boolean; byWeight?: boolean; bcrsUnits?: number; /** Set the container deposit on an item already here (a rename brought "BCRS" in, or the importer chose to turn it off). Missing = left as it is. */ bcrs?: boolean }>) {
     return this.change(async (c) => {
       const m = this.merchantId;
       const def = (await c.query("SELECT default_pricebook_id FROM catalog_meta WHERE merchant_id=$1", [m])).rows[0].default_pricebook_id as string;
@@ -710,6 +710,15 @@ export class PgCatalogStore implements CatalogStore {
             [m, book, p.id, cents],
           );
         }
+        for (const o of p.optionPrices ?? []) {
+          if (o.cents === null) await c.query("DELETE FROM pricebook_option_prices WHERE merchant_id=$1 AND pricebook_id=$2 AND product_id=$3 AND group_id=$4 AND choice_id=$5", [m, o.pricebookId, p.id, o.groupId, o.choiceId]);
+          else await c.query(
+            `INSERT INTO pricebook_option_prices (merchant_id,pricebook_id,product_id,group_id,choice_id,price_cents) VALUES ($1,$2,$3,$4,$5,$6)
+             ON CONFLICT (merchant_id,pricebook_id,product_id,group_id,choice_id) DO UPDATE SET price_cents=EXCLUDED.price_cents`,
+            [m, o.pricebookId, p.id, o.groupId, o.choiceId, o.cents],
+          );
+        }
+        if (p.openPrice) await c.query("UPDATE products SET open_price=true WHERE merchant_id=$1 AND id=$2", [m, p.id]);
         if (p.tracked) await c.query("UPDATE products SET stock=$3::jsonb WHERE merchant_id=$1 AND id=$2 AND stock IS NULL", [m, p.id, JSON.stringify({ basis: "finished", itemId: p.id })]);
       }
       return { count: list.length, created };

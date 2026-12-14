@@ -1,6 +1,6 @@
 import { deflateRawSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { isKgUnit, findPriceColumns, mapItemColumns, parseCsv, parseXlsx, pricesLookLikeCents, rowsToItems } from "../src/index.js";
+import { isKgUnit, findPriceColumns, mapItemColumns, orderTypeGroups, parseCsv, parseXlsx, pricesLookLikeCents, rowsToItems } from "../src/index.js";
 
 /** A small real .xlsx, built here: a zip of the workbook's XML files, packed the way Excel packs them. */
 function xlsx(sheet: string, shared: string[] = []): Uint8Array {
@@ -109,11 +109,12 @@ describe("reading a merchant's item list", () => {
     ]);
     expect(problems).toEqual([{ row: 10, text: 'Bad: the Take away price "abc" is not a number.' }]);
     expect(notes).toEqual([]);
-    // Sizes a different amount apart in another price list: said, and the main list's steps are kept.
+    // Sizes a different amount apart in another price list: the size keeps its own price in that list.
     const un = [["Name", "Size", "Price", "Price [Grab]"], ["Soup", "S", "5", "6"], ["Soup", "L", "7", "9"]];
     const u = rowsToItems(un, mapItemColumns(un[0]!), { cents: false, priceColumns: findPriceColumns(un[0]!) });
     expect(u.items[0]!.prices).toEqual({ Grab: 600 });
-    expect(u.notes.map((n) => n.text)).toEqual(["Soup: in Grab, the sizes are not the same amount apart as in the main price list. A size adds the same amount in every price list, so Grab follows the main list's steps from 6.00."]);
+    expect(u.items[0]!.sizes).toEqual([{ name: "S", priceCents: 500 }, { name: "L", priceCents: 700, prices: { Grab: 900 } }]);
+    expect(u.notes).toEqual([]);
     // Stock figures on an item with sizes are said to be skipped, not silently dropped.
     const st = [["Name", "Size", "Price", "In stock", "Cost"], ["Tea", "Hot", "2", "5", "0.50"], ["Tea", "Iced", "2.50", "", "0.70"]];
     expect(rowsToItems(st, mapItemColumns(st[0]!), { cents: false }).notes.map((n) => n.text)).toEqual(["Tea: it has sizes, so its stock figures were not imported. Set its stock up on the Stock screen.", "Tea: its sizes have different costs; the cost of Hot was kept for the item."]);
@@ -133,5 +134,49 @@ describe("a spreadsheet's stock figures for items sold by weight", () => {
       { row: 5, text: 'Egg: the stock "1.5" must be a whole number of zero or more.' },
     ]);
     expect([isKgUnit("KG"), isKgUnit("/kg"), isKgUnit("g"), isKgUnit(undefined)]).toEqual([true, true, false, false]);
+  });
+
+  it("a file priced by order type (Waffle's export): one item, the other order type's prices as a price list, and VARIABLE as an open price", () => {
+    const table = [
+      ["name", "categories", "order_types", "variation_name", "variation_price", "variation_order_types"],
+      ["Wing", "Sides", "POS (Dine-in)|EV & Tenant (Dine-in)", "Default", "1080", "POS (Dine-in)|POS (Takeaway)|QR (Dine-in)"],
+      ["Wing", "Sides", "POS (Dine-in)|EV & Tenant (Dine-in)", "Default", "972", "EV & Tenant (Dine-in)|EV & Tenant (Takeaway)"],
+      ["Barley", "Drinks", "ALL", "Hot", "270", "POS (Dine-in)|QR (Dine-in)"],
+      ["Barley", "Drinks", "ALL", "Cold", "300", "POS (Dine-in)|QR (Dine-in)"],
+      ["Barley", "Drinks", "ALL", "Hot", "243", "EV & Tenant (Dine-in)"],
+      ["Barley", "Drinks", "ALL", "Cold", "270", "EV & Tenant (Dine-in)"],
+      ["Toast", "Toast", "ALL", "Default", "200", "ALL"],
+      ["Open Item", "Others", "ALL", "Default", "VARIABLE", "ALL"],
+      ["Bath", "Grooming", "Grooming Services", "Small", "3000", "ALL"],
+      ["Bath", "Grooming", "Grooming Services", "Large", "5000", "ALL"],
+      ["Beer", "Beer", "POS (Dine-in)|EV & Tenant (Dine-in)", "Default", "900", "POS (Dine-in)|POS (Takeaway)"],
+      ["Kamquat", "Drinks", "POS (Dine-in)|EV & Tenant (Dine-in)", "Hot EV", "315", "EV & Tenant (Dine-in)|EV & Tenant (Takeaway)"],
+      ["Kamquat", "Drinks", "POS (Dine-in)|EV & Tenant (Dine-in)", "Hot", "350", "POS (Dine-in)|POS (Takeaway)"],
+      ["Kamquat", "Drinks", "POS (Dine-in)|EV & Tenant (Dine-in)", "Cold EV", "342", "EV & Tenant (Dine-in)"],
+      ["Kamquat", "Drinks", "POS (Dine-in)|EV & Tenant (Dine-in)", "Cold", "380", "POS (Dine-in)"],
+      ["Claypot", "Mains", "POS (Dine-in)|EV & Tenant (Dine-in)", "Default", "2580", "POS (Dine-in)"],
+      ["Claypot", "Mains", "POS (Dine-in)|EV & Tenant (Dine-in)", "EV", "2322", "EV & Tenant (Dine-in)"],
+    ];
+    const cols = mapItemColumns(table[0]!);
+    expect(orderTypeGroups(table, cols).main).toBe("POS");
+    const { items, problems, notes } = rowsToItems(table, cols, { cents: true });
+    expect(problems).toEqual([]);
+    expect(items).toEqual([
+      { row: 2, name: "Wing", category: "Sides", priceCents: 1080, prices: { "EV & Tenant": 972 } },
+      // Cold is 30 cents above Hot on the main list and 27 on the other: it keeps its own price there.
+      { row: 4, name: "Barley", category: "Drinks", priceCents: 270, prices: { "EV & Tenant": 243 }, sizes: [{ name: "Hot", priceCents: 270 }, { name: "Cold", priceCents: 300, prices: { "EV & Tenant": 270 } }] },
+      // Listed once and sold everywhere: the same price on the other list, or it would not be sold there.
+      { row: 8, name: "Toast", category: "Toast", priceCents: 200, prices: { "EV & Tenant": 200 } },
+      { row: 9, name: "Open Item", category: "Others", priceCents: 0, openPrice: true },
+      // Priced for POS only: it gets no price on the other list.
+      { row: 12, name: "Beer", category: "Beer", priceCents: 900 },
+      // The other order type's price given as a variation of its own ("Hot EV", "EV"): the same variation, priced for that list.
+      { row: 14, name: "Kamquat", category: "Drinks", priceCents: 350, prices: { "EV & Tenant": 315 }, sizes: [{ name: "Hot", priceCents: 350 }, { name: "Cold", priceCents: 380, prices: { "EV & Tenant": 342 } }] },
+      { row: 17, name: "Claypot", category: "Mains", priceCents: 2580, prices: { "EV & Tenant": 2322 } },
+    ]);
+    expect(notes.map((n) => n.text)).toEqual(["Bath: it is sold only under Grooming Services, not under POS, so it was not imported."]);
+    // The other order type as the main one: its prices are the main prices.
+    const ev = rowsToItems(table, cols, { cents: true, mainType: "EV & Tenant" }).items;
+    expect(ev.find((i) => i.name === "Wing")).toMatchObject({ priceCents: 972, prices: { POS: 1080, QR: 1080 } });
   });
 });

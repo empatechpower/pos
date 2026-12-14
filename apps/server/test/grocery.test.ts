@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { PRESETS, findByBarcode, findPriceColumns, mapItemColumns, newId, parseCsv, rowsToItems } from "@pos/core";
+import { PRESETS, findByBarcode, findPriceColumns, mapItemColumns, newId, optionPriceKey, parseCsv, rowsToItems } from "@pos/core";
 import { buildApp } from "../src/app.js";
 import { createStaff } from "../src/auth.js";
 import { PgCatalogStore } from "../src/catalog.js";
@@ -180,6 +180,55 @@ Fried Wanton,,Crispy,Fave Side Dishes,10 pcs,7.90,8.80,,FW10`;
     expect(p.problems.map((x: any) => x.text)).toEqual(["Spring Roll: the barcode FW7 is already on Fried Wanton."]);
     expect(p.items.map((i: any) => i.name)).toEqual(["Lime Juice"]);
     expect((await call("/api/catalog/import", { body: { rows: [{ name: "X", priceCents: 100, sizes: [{ name: "A", priceCents: 100 }] }] }, ...as(mgr) })).status).toBe(400);
+  });
+
+  it("a file priced by order type: the other price list gets its own item and size prices, and an open-price item is marked", async () => {
+    const ev = (await call("/api/catalog/pricebooks", { body: { name: "EV & Tenant", missing: "hide" }, ...as(mgr) })).json.id;
+    const rows = [
+      { row: 2, name: "Wing", category: "Sides", priceCents: 1080, prices: { "EV & Tenant": 972 } },
+      { row: 4, name: "Barley", category: "Hot drinks", priceCents: 270, prices: { "EV & Tenant": 243 }, sizes: [{ name: "Hot", priceCents: 270 }, { name: "Cold", priceCents: 300, prices: { "EV & Tenant": 270 } }] },
+      { row: 9, name: "Open Item", category: "Others", priceCents: 0, openPrice: true },
+    ];
+    const p = (await importRows(rows)).json;
+    expect(p.problems).toEqual([]);
+    expect(p.items.map((i: any) => `${i.name}:${i.what}`)).toEqual(["Wing:new", "Barley:new", "Open Item:new"]);
+    expect((await importRows(rows, true)).json.applied).toBe(true);
+    const m = await menu();
+    const by = (name: string) => m.products.find((x: any) => x.name === name);
+    const book = m.pricebooks.find((b: any) => b.id === ev);
+    expect([book.prices[by("Wing").id], book.prices[by("Barley").id]]).toEqual([972, 243]);
+    // Cold is 30 cents above Hot on the main list and 27 on this one.
+    expect(by("Barley").options[0].choices.map((c: any) => c.priceCents)).toEqual([0, 30]);
+    expect(book.optionPrices[optionPriceKey(by("Barley").id, "size", "cold")]).toBe(27);
+    expect(by("Open Item").openPrice).toBe(true);
+    // The same file again changes nothing.
+    expect((await importRows(rows)).json.counts).toMatchObject({ new: 0, change: 0, same: 3 });
+    // The size's own price taken out of the file: it goes back to the usual step.
+    const back = [{ ...rows[1]!, sizes: [{ name: "Hot", priceCents: 270 }, { name: "Cold", priceCents: 300 }] }];
+    expect((await importRows(back)).json.counts).toMatchObject({ change: 1 });
+    await importRows(back, true);
+    expect((await menu()).pricebooks.find((b: any) => b.id === ev).optionPrices?.[optionPriceKey(by("Barley").id, "size", "cold")]).toBeUndefined();
+  });
+
+  it("an item kept as a zero price with each variation carrying the whole price: the file's Cold is its Iced, and a variation the file leaves out keeps its selling price", async () => {
+    const made = (await call("/api/catalog/products", { body: { name: "Teh Tarik", category: "Hot drinks", priceCents: 0, options: [{ id: "variant", name: "Variant", kind: "single", required: true, variant: true, choices: [{ id: "hot", name: "Hot", priceCents: 350 }, { id: "iced", name: "Iced", priceCents: 380 }, { id: "jug", name: "Jug", priceCents: 900 }] }] }, ...as(mgr) }));
+    expect(made.status).toBe(200);
+    const rows = [{ row: 2, name: "Teh Tarik", priceCents: 350, sizes: [{ name: "Hot", priceCents: 350 }, { name: "Cold", priceCents: 390 }] }];
+    expect((await importRows(rows)).json.items[0].changes).toEqual(["sizes: Jug stays S$9.00, Hot S$3.50, Cold S$3.90", "price: S$0.00 to S$3.50"]);
+    await importRows(rows, true);
+    const m = await menu(); const t = m.products.find((x: any) => x.name === "Teh Tarik");
+    expect(m.pricebooks.find((b: any) => b.id === m.defaultPricebookId).prices[t.id]).toBe(350);
+    expect(t.options[0].choices.map((c: any) => `${c.id}:${c.name}+${c.priceCents}`)).toEqual(["hot:Hot+0", "iced:Iced+40", "jug:Jug+550"]);
+    expect((await importRows(rows)).json.counts).toMatchObject({ change: 0, same: 1 });
+  });
+
+  it("keeping categories: an item already here stays where it is, and a new one joins the file's other items of its category", async () => {
+    const rows = [{ row: 2, name: "Teh Tarik", category: "Drinks (hot)", priceCents: 350 }, { row: 3, name: "Kopi Tarik", category: "Drinks (hot)", priceCents: 300 }];
+    expect((await importRows(rows)).json.items.find((i: any) => i.name === "Teh Tarik").changes).toEqual(["category: Hot drinks to Drinks (hot)"]);
+    const kept = await call("/api/catalog/import", { body: { rows, keepCategory: true }, ...as(mgr) });
+    expect(kept.json.items.map((i: any) => `${i.name}:${i.what}`)).toEqual(["Kopi Tarik:new"]);
+    await call("/api/catalog/import", { body: { rows, keepCategory: true, apply: true }, ...as(mgr) });
+    expect((await menu()).products.filter((x: any) => /Tarik/.test(x.name)).map((x: any) => x.category)).toEqual(["Hot drinks", "Hot drinks"]);
   });
 });
 

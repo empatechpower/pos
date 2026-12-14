@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { isKgUnit, type Catalog, type ImportItem, type ImportProblem, type OptionGroup } from "@pos/core";
+import { isKgUnit, optionPriceKey, type Catalog, type ImportItem, type ImportProblem, type OptionGroup } from "@pos/core";
 import { audit, type Permission } from "./auth.js";
 import type { PgCatalogStore } from "./catalog.js";
 import type { Db } from "./db/pool.js";
@@ -30,6 +30,8 @@ export interface PlannedItem extends ImportItem {
   bookPrices?: Record<string, number>;
   /** Sold by weight (the file's unit is kg). */
   byWeight?: boolean;
+  /** A size's own price in another price list (the option's price there), when its step up differs from the main list's. Null = back to the size's usual step. */
+  optionPrices?: Array<{ pricebookId: string; groupId: string; choiceId: string; cents: number | null }>;
   /**
    * The container deposit when the file renames an item (kickoff specification C5.2). "on": the new name says BCRS, so the deposit is
    * switched on by itself. "review": the name no longer says BCRS while the deposit is on. It is never switched off by itself: it stays
@@ -43,16 +45,18 @@ const slug = (name: string) => (name.toLowerCase().normalize("NFKD").replace(/[^
 const money = (c: number) => `S$${(c / 100).toFixed(2)}`;
 const plain = (t: string) => t.toLowerCase().replace(/[^a-z0-9]/g, "");
 type Existing = Catalog["products"][number];
+/** Two size names that mean the same size: the same letters and digits, or "Iced" and "Cold" (one till says one, one the other). */
+const cold = (t: string) => { const k = plain(t); return k === "iced" || k === "ice" ? "cold" : k; };
+const sameSize = (a: string, b: string) => cold(a) === cold(b);
 
 /**
  * The item's option groups with these sizes in them, or why they cannot go in. Sizes already there keep their ids (orders and
  * kitchen tickets know them by id) and anything else set on them; a size not in the file stays. Null = already as in the file.
  */
-function withSizes(existing: Existing | undefined, r: ImportItem): { options: OptionGroup[] | null; text?: string } | { problem: string } {
+function withSizes(existing: Existing | undefined, r: ImportItem, oldBase?: number): { options: OptionGroup[] | null; text?: string } | { problem: string } {
   const groups = existing?.options ?? [];
   const variants = groups.filter((g) => g.variant);
-  const names = new Set(r.sizes!.map((z) => plain(z.name)));
-  let g = variants.find((v) => v.choices.some((c) => names.has(plain(c.name))));
+  let g = variants.find((v) => v.choices.some((c) => r.sizes!.some((z) => sameSize(c.name, z.name))));
   if (!g && variants.length === 1 && !existing) g = variants[0];
   if (!g && variants.length) return { problem: `${r.name}: it already has variations (${variants.map((v) => v.name).join(", ")}) and none of them has these sizes, so it is not clear where the sizes go. Change it on the Prices screen.` };
   const used = new Set((g?.choices ?? []).map((c) => c.id));
@@ -60,9 +64,12 @@ function withSizes(existing: Existing | undefined, r: ImportItem): { options: Op
   const choices = (g?.choices ?? []).map((c) => ({ ...c }));
   let changed = !g;
   const said: string[] = [];
+  // A size the file does not list stays at the price it sells for: its step is counted from the item's price, so it moves with it.
+  const shift = oldBase === undefined ? 0 : oldBase - r.priceCents;
+  if (shift) for (const c of choices) if (!r.sizes!.some((z) => sameSize(c.name, z.name))) { c.priceCents = Math.max(0, c.priceCents + shift); changed = true; said.push(`${c.name} stays ${money(r.priceCents + c.priceCents)}`); }
   for (const z of r.sizes!) {
     const add = z.priceCents - r.priceCents;
-    const c = choices.find((x) => plain(x.name) === plain(z.name));
+    const c = choices.find((x) => sameSize(x.name, z.name));
     if (!c) { choices.push({ id: fresh(z.name), name: z.name, priceCents: add, ...(z.barcode ? { barcode: z.barcode } : {}), ...(!g && add === 0 && !choices.some((x) => x.default) ? { default: true } : {}) }); changed = true; said.push(`${z.name} ${money(z.priceCents)}`); continue; }
     if (c.priceCents !== add || (z.barcode && c.barcode !== z.barcode)) { changed = true; said.push(`${z.name} ${money(z.priceCents)}`); }
     c.priceCents = add;
@@ -74,7 +81,7 @@ function withSizes(existing: Existing | undefined, r: ImportItem): { options: Op
 }
 
 /** What importing these rows would do to this menu. Pure: nothing is read or written. */
-export function planImport(rows: readonly ImportItem[], catalog: Pick<Catalog, "products" | "pricebooks" | "defaultPricebookId">, have: { costs: Record<string, number>; onHand: Map<string, number>; lowLevels: Map<string, number | null> }, newId: (name: string) => string = (n) => `${slug(n)}-${randomBytes(3).toString("hex")}`): ImportPlan {
+export function planImport(rows: readonly ImportItem[], catalog: Pick<Catalog, "products" | "pricebooks" | "defaultPricebookId">, have: { costs: Record<string, number>; onHand: Map<string, number>; lowLevels: Map<string, number | null> }, newId: (name: string) => string = (n) => `${slug(n)}-${randomBytes(3).toString("hex")}`, opts: { /** Items already on the menu stay in their present category, and a new item goes where the file's other items of its category already are. */ keepCategory?: boolean } = {}): ImportPlan {
   const problems: ImportProblem[] = [];
   const items: PlannedItem[] = [];
   const prices = catalog.pricebooks.find((b) => b.id === catalog.defaultPricebookId)?.prices ?? {};
@@ -87,6 +94,13 @@ export function planImport(rows: readonly ImportItem[], catalog: Pick<Catalog, "
   const books = new Map(catalog.pricebooks.flatMap((b) => [[plain(b.name), b], [plain(b.id), b]] as const));
   const noBook = new Set<string>();
   const seenCode = new Map<string, number>(); const seenName = new Map<string, number>(); const seenId = new Map<string, number>();
+  // Keeping categories: where the items of each of the file's categories are today (the category most of them are in).
+  const home = new Map<string, string>();
+  if (opts.keepCategory) {
+    const tally = new Map<string, Map<string, number>>();
+    for (const r of rows.slice(0, IMPORT_MAX)) { const e = (r.barcode ? byCode.get(r.barcode) : undefined) ?? byName.get(r.name.trim().toLowerCase()); if (!e || !r.category) continue; const t = tally.get(r.category) ?? new Map<string, number>(); t.set(e.category, (t.get(e.category) ?? 0) + 1); tally.set(r.category, t); }
+    for (const [c, t] of tally) home.set(c, [...t].sort((a, b) => b[1] - a[1])[0]![0]);
+  }
   for (const row of rows.slice(0, IMPORT_MAX)) {
     let r = row;
     const bad = (text: string) => void problems.push({ row: r.row, text });
@@ -115,20 +129,34 @@ export function planImport(rows: readonly ImportItem[], catalog: Pick<Catalog, "
     const id = existing?.id ?? newId(r.name);
     seenId.set(id, r.row);
     // No category in the file: an item already here stays in its category, a new one goes under Other.
+    if (opts.keepCategory && r.category) r = { ...r, category: existing?.category ?? home.get(r.category) ?? r.category };
     if (!r.category) r = { ...r, category: existing?.category ?? "Other" };
     const changes: string[] = [];
-    const extra: Pick<PlannedItem, "options" | "bookPrices" | "byWeight" | "deposit"> = {};
+    const extra: Pick<PlannedItem, "options" | "bookPrices" | "byWeight" | "deposit" | "optionPrices"> = {};
     if (r.sizes) {
-      const z = withSizes(existing, r);
+      const z = withSizes(existing, r, existing ? prices[existing.id] : undefined);
       if ("problem" in z) { bad(z.problem); continue; }
       if (z.options) { extra.options = z.options; if (existing) changes.push(z.text!); }
     }
+    // The sizes as they will be on the item: the variation group that holds them, to find each size's id.
+    const sizeGroup = r.sizes ? (extra.options ?? existing?.options ?? []).find((g) => g.variant && r.sizes!.every((z) => g.choices.some((c) => sameSize(c.name, z.name)))) : undefined;
     for (const [label, cents] of Object.entries(r.prices ?? {})) {
       const b = books.get(plain(label));
       if (!b) { noBook.add(label); continue; }
       if (b.id === catalog.defaultPricebookId) continue; // the Price column is the main list's price
       if (b.prices[existing?.id ?? ""] !== cents) { (extra.bookPrices ??= {})[b.id] = cents; if (existing) changes.push(`${b.name} price: ${b.prices[existing.id] === undefined ? "none" : money(b.prices[existing.id]!)} to ${money(cents)}`); }
+      // A size whose step up in this price list is its own: the price list's own price for that size. One back in step loses it.
+      if (sizeGroup) for (const z of r.sizes!) {
+        const c = sizeGroup.choices.find((x) => sameSize(x.name, z.name))!;
+        const want = z.prices?.[label] === undefined ? null : z.prices[label]! - cents;
+        const have = b.optionPrices?.[optionPriceKey(id, sizeGroup.id, c.id)];
+        if ((want ?? undefined) === have || (want === c.priceCents && have === undefined)) continue;
+        if (want !== null && want < 0) continue;
+        (extra.optionPrices ??= []).push({ pricebookId: b.id, groupId: sizeGroup.id, choiceId: c.id, cents: want === c.priceCents ? null : want });
+        if (existing) changes.push(`${b.name} price of ${z.name}: ${money(cents + (want ?? c.priceCents))}`);
+      }
     }
+    if (r.openPrice && !existing?.openPrice) { if (existing) changes.push("open price: the cashier types the price at each sale"); }
     if (existing) {
       if (r.description !== undefined && (existing.description ?? "") !== r.description) changes.push(`description: ${existing.description ? "changed" : "added"}`);
       if (existing.name !== r.name) changes.push(`name: ${existing.name} to ${r.name}`);
@@ -137,7 +165,7 @@ export function planImport(rows: readonly ImportItem[], catalog: Pick<Catalog, "
       if (!was && now && !existing.bcrs) { extra.deposit = "on"; changes.push("container deposit: turned ON, because the name now says BCRS"); }
       if (was && !now && existing.bcrs) { extra.deposit = "review"; changes.push("the name no longer says BCRS: the container deposit stays ON unless you choose to turn it off"); }
       if (existing.category !== r.category) changes.push(`category: ${existing.category} to ${r.category}`);
-      if (prices[id] !== r.priceCents) changes.push(`price: ${prices[id] === undefined ? "none" : money(prices[id]!)} to ${money(r.priceCents)}`);
+      if (prices[id] !== r.priceCents && !r.openPrice) changes.push(`price: ${prices[id] === undefined ? "none" : money(prices[id]!)} to ${money(r.priceCents)}`);
       if (r.barcode && existing.barcode !== r.barcode) changes.push(`barcode: ${existing.barcode ?? "none"} to ${r.barcode}`);
       if (r.costCents !== undefined && have.costs[id] !== r.costCents) changes.push(`cost: ${have.costs[id] === undefined ? "none" : money(have.costs[id]!)} to ${money(r.costCents)}`);
       // A weighed item's stock is kept in grams and shown in kg.
@@ -202,30 +230,35 @@ export function registerImport(app: FastifyInstance, d: ImportDeps) {
           const zn = text(z?.name, 40), zp = int(z?.priceCents, 0, 10_000_000);
           const zb = z?.barcode === undefined || z.barcode === null || z.barcode === "" ? undefined : String(z.barcode);
           if (!zn || zp === undefined || Number.isNaN(zp) || (zb !== undefined && !/^[A-Za-z0-9._-]{3,40}$/.test(zb))) return null;
-          sizes.push({ name: zn, priceCents: zp, ...(zb ? { barcode: zb } : {}) });
+          let zprices: Record<string, number> | undefined;
+          if (z.prices !== undefined && z.prices !== null) {
+            if (typeof z.prices !== "object" || Array.isArray(z.prices) || Object.keys(z.prices).length > 20) return null;
+            for (const [k, v] of Object.entries(z.prices as Record<string, unknown>)) { if (!k.trim() || k.length > 60 || v === null || Number.isNaN(int(v, 0, 10_000_000))) return null; (zprices ??= {})[k.trim()] = v as number; }
+          }
+          sizes.push({ name: zn, priceCents: zp, ...(zb ? { barcode: zb } : {}), ...(zprices ? { prices: zprices } : {}) });
         }
         if (new Set(sizes.map((z) => z.name.toLowerCase())).size !== sizes.length) return null;
       }
       // An item with sizes costs what its cheapest size costs; stock is not counted per size, so it carries no stock figures.
       const sized = sizes ? { sizes, priceCents: Math.min(...sizes.map((z) => z.priceCents)) } : {};
-      out.push({ row: Number(x.row) || out.length + 2, name, category: String(x.category ?? "").replace(/\s+/g, " ").trim().slice(0, 60), priceCents: price, ...(typeof x.subcategory === "string" && x.subcategory.trim() ? { subcategory: x.subcategory.replace(/\s+/g, " ").trim().slice(0, 60) } : {}), ...(barcode && !sizes ? { barcode } : {}), ...(cost !== undefined ? { costCents: cost } : {}), ...(stock !== undefined && !sizes ? { stockQty: stock } : {}), ...(low !== undefined && !sizes ? { lowLevel: low } : {}), ...(x.unit ? { unit: String(x.unit).slice(0, 12) } : {}), ...(description ? { description } : {}), ...(prices ? { prices } : {}), ...sized });
+      out.push({ row: Number(x.row) || out.length + 2, name, category: String(x.category ?? "").replace(/\s+/g, " ").trim().slice(0, 60), priceCents: price, ...(typeof x.subcategory === "string" && x.subcategory.trim() ? { subcategory: x.subcategory.replace(/\s+/g, " ").trim().slice(0, 60) } : {}), ...(barcode && !sizes ? { barcode } : {}), ...(cost !== undefined ? { costCents: cost } : {}), ...(stock !== undefined && !sizes ? { stockQty: stock } : {}), ...(low !== undefined && !sizes ? { lowLevel: low } : {}), ...(x.unit ? { unit: String(x.unit).slice(0, 12) } : {}), ...(description ? { description } : {}), ...(prices ? { prices } : {}), ...(x.openPrice === true ? { openPrice: true } : {}), ...sized });
     }
     return out;
   };
-  const plan = async (rows: ImportItem[], outlet: string) => {
+  const plan = async (rows: ImportItem[], outlet: string, keepCategory = false) => {
     const lows = new Map((await db.query("SELECT id, low_level FROM inventory_items WHERE merchant_id=$1", [merchantId])).rows.map((r) => [r.id as string, r.low_level as number | null]));
-    return planImport(rows, await d.catalog.load(), { costs: await costsOf(db, merchantId), onHand: await onHandAt(db, merchantId, outlet), lowLevels: lows });
+    return planImport(rows, await d.catalog.load(), { costs: await costsOf(db, merchantId), onHand: await onHandAt(db, merchantId, outlet), lowLevels: lows }, undefined, { keepCategory });
   };
 
   /**
    * Show what an import would do (`apply` not set), or do it. Doing it re-works the plan from the menu as it is now, so what is
    * applied is what would be shown at that moment. Rows with problems are left out; the rest go in together or not at all.
    */
-  app.post<{ Body: { rows?: unknown; apply?: boolean; outletId?: string; /** Turn the deposit off for every item whose new name no longer says BCRS (one answer for all of them). Anything else leaves it on. */ depositOff?: boolean } | undefined }>("/api/catalog/import", { ...manage, bodyLimit: 8 * 1024 * 1024 }, async (req, reply) => {
+  app.post<{ Body: { rows?: unknown; apply?: boolean; outletId?: string; /** Turn the deposit off for every item whose new name no longer says BCRS (one answer for all of them). Anything else leaves it on. */ depositOff?: boolean; /** Leave items already on the menu in their present category. */ keepCategory?: boolean } | undefined }>("/api/catalog/import", { ...manage, bodyLimit: 8 * 1024 * 1024 }, async (req, reply) => {
     const rows = clean(req.body?.rows);
     if (!rows) return reply.code(400).send({ error: "rows must be a list of items with a name and a price in whole cents" });
     const outlet = await d.outletOf(req.body?.outletId);
-    const p = await plan(rows, outlet);
+    const p = await plan(rows, outlet, req.body?.keepCategory === true);
     // Every item whose deposit the import touches or leaves for review is listed in full, however long the file (the report of the operation).
     const dep = (w: "on" | "review") => p.items.filter((i) => i.deposit === w).map((i) => ({ row: i.row, name: i.name }));
     const sample = { ...p, items: p.items.filter((i) => i.what !== "same").slice(0, 200).map((i) => ({ row: i.row, name: i.name, what: i.what, changes: i.changes })), depositOn: dep("on"), depositReview: dep("review") };
@@ -244,7 +277,7 @@ export function registerImport(app: FastifyInstance, d: ImportDeps) {
            unit = CASE WHEN $6 THEN EXCLUDED.unit ELSE inventory_items.unit END`,
         [merchantId, i.id, i.name, i.byWeight ? "g" : i.unit ?? "pcs", i.lowLevel ?? null, !!i.byWeight]);
     }
-    const r = await d.catalogAdmin.importProducts(todo.map((i) => ({ id: i.id, name: i.name, category: i.category, ...(i.subcategory ? { subcategory: i.subcategory } : {}), priceCents: i.priceCents, barcode: i.barcode, tracked: tracked.includes(i), description: i.description, options: i.options, bookPrices: i.bookPrices, ...(i.byWeight ? { byWeight: true } : {}), ...(i.deposit === "on" ? { bcrs: true } : i.deposit === "review" && depositOff ? { bcrs: false } : {}) })));
+    const r = await d.catalogAdmin.importProducts(todo.map((i) => ({ id: i.id, name: i.name, category: i.category, ...(i.subcategory ? { subcategory: i.subcategory } : {}), priceCents: i.priceCents, barcode: i.barcode, tracked: tracked.includes(i), description: i.description, options: i.options, bookPrices: i.bookPrices, ...(i.optionPrices ? { optionPrices: i.optionPrices } : {}), ...(i.openPrice ? { openPrice: true } : {}), ...(i.byWeight ? { byWeight: true } : {}), ...(i.deposit === "on" ? { bcrs: true } : i.deposit === "review" && depositOff ? { bcrs: false } : {}) })));
     if (!r.ok) return reply.code(409).send({ error: "not_imported", problems: r.problems.slice(0, 20) });
     for (const i of todo) if (i.costCents !== undefined) await db.query("INSERT INTO product_costs (merchant_id, product_id, cost_cents) VALUES ($1,$2,$3) ON CONFLICT (merchant_id, product_id) DO UPDATE SET cost_cents=EXCLUDED.cost_cents, updated_at=now()", [merchantId, i.id, i.costCents]);
     // The stock figure in the file is a count: recorded as a movement of the difference, like any stocktake.
