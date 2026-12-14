@@ -69,18 +69,26 @@ export async function refreshReference(): Promise<{ config: BusinessConfig; cata
 
 // ---- push/pull -------------------------------------------------------------------------------
 
-let running = false;
-let again = false;
+let current: Promise<void> | null = null;
+let queued: Promise<void> | null = null;
 
-/** Push anything created while offline, then pull anything new. Safe to call at any time. */
-export async function syncNow(): Promise<void> {
-  if (running) {
-    again = true;
-    return;
+/**
+ * Push anything created while offline, then pull anything new. Safe to call at any time.
+ * The promise ends only after a pass that STARTED after this call: a pass already under way may have collected its events before
+ * the caller's were written, so a caller that waits (a PayNow QR is asked for right after) must not be told "done" by that one.
+ */
+export function syncNow(): Promise<void> {
+  if (current) {
+    queued ??= current.then(() => { queued = null; return syncNow(); });
+    return queued;
   }
+  current = syncPass().finally(() => { current = null; });
+  return current;
+}
+
+async function syncPass(): Promise<void> {
   if (needsEnrollment()) return; // nothing to say to the server until this device is enrolled
   if (isTraining()) return; // practice mode never talks to the server
-  running = true;
   set({ syncing: true });
   try {
     const pending = await unsynced();
@@ -117,12 +125,7 @@ export async function syncNow(): Promise<void> {
   } finally {
     // With or without the server, orders also pass through the shop's hub, so the shop's own devices see each other's orders either way.
     try { const ok = await relayPass(status.reachable); if (ok) { set({ local: true, lastLocalAt: Date.now() }); if (!status.reachable) void offlinePrintPass(); } else if (status.local && Date.now() - (status.lastLocalAt ?? 0) > 20_000) set({ local: false }); } catch { /* the relay is optional */ }
-    running = false;
     set({ syncing: false });
-    if (again) {
-      again = false;
-      void syncNow();
-    }
   }
 }
 

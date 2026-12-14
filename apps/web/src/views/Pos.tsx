@@ -10,7 +10,7 @@ import { WaffleOptions } from "../till/WaffleOptions";
 import QRCode from "qrcode";
 import { lineIdOfKey, nameOfKey, packCents, promoShares, qualifies, rekeyLine, rekeyPromos, ownPartsOf, ownUnits, promotionsForBasket, toOrderPromos, weighedPrice, confirmedPaid, formatMoney, formatQueueNumber, newId, nextQueueCounter, orderTotals, splitEqual, priceOrder, fulfilmentOf, checkStanding, paymentKey, paymentLabel, nextCourse, reduceOrder, COURSE_NAMES, menuFor, optionLines, findByBarcode, roundTotal, findOrderByCode, totalsLines, basePriceFor, RECORDED_TENDERS, recordedTender, comboSaving, isCombo, priceRange, resolveOptions, staffDiscountCents, feeCentsOf, type StaffDiscount, type BusinessConfig, type ChosenOption, type ChosenOptionInput, type Catalog, type MenuEntry, type PaymentMethod, type OrderState, type OrderEventBody, VOUCHER_MESSAGES } from "@pos/core";
 import { hasPerm, staffFetch, useStaff } from "../auth";
-import { allEvents, deviceId, getDeviceCode, record } from "../db";
+import { allEvents, deviceId, getDeviceCode, record, unsynced } from "../db";
 import { useOrders } from "../hooks";
 import { TillOptions } from "../till/TillOptions";
 import { getBalance, spend } from "../wallet";
@@ -169,6 +169,10 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   }, [qrPay?.paymentId, qrPay?.paid]);
 
   async function askQr(orderId: string, keep = qrPay?.orderId === orderId ? !!qrPay.keep : false, held: string[] = qrPay?.orderId === orderId ? qrPay.held ?? [] : []): Promise<boolean> {
+    // The server works out the amount from the order as it has it. A QR is never asked for while part of this order (a voucher, a
+    // discount) is still on this till only: the QR would be for the wrong amount.
+    if ((await unsynced()).some((e) => e.orderId === orderId)) await syncNow();
+    if ((await unsynced()).some((e) => e.orderId === orderId)) { notify("This order has not reached the server yet, so a PayNow QR would show the wrong amount. Check the connection and try again."); return false; }
     let r = await staffFetch("/api/payments/paynow/qr", { method: "POST", body: { orderId } });
     // The order may still be on its way to the server: send it again and retry once.
     if ("res" in r && r.res.status === 404) { await syncNow(); r = await staffFetch("/api/payments/paynow/qr", { method: "POST", body: { orderId } }); }
@@ -1817,16 +1821,23 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
                   {qrPay.ended && <p className="error" role="status">This payment did not go through{qrPay.terminal ? ": it was cancelled or ran out on the Soundbox" : ""}. The order is still unpaid and nothing on it has changed. Tap New QR to try again, or take the payment another way.</p>}
                   {left > 0 ? <img src={qrPay.img} alt="PayNow QR" width={260} height={260} /> : <p style={{ margin: "60px 0" }}><b>This QR has timed out.</b></p>}
                   <p className="muted">{left > 0 ? `Waiting for the bank · valid ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}` : late > 0 ? `Still checking for a payment for ${Math.floor(late / 60)}:${String(late % 60).padStart(2, "0")} more. If the customer has not paid, tap New QR.` : "No payment found. Tap New QR if the customer still wants to pay."}</p>
-                  <div className="row" style={{ justifyContent: "center", gap: 8, flexWrap: "wrap" }}>
-                    {left === 0 && <button className="primary sm" onClick={() => void askQr(qrPay.orderId)}>New QR</button>}
-                    <button className="primary sm" onClick={() => void closeQr("paynow")}>Confirm PayNow received</button>
-                    <button className="secondary sm" onClick={() => void closeQr("cash")}>Paid in cash</button>
-                    {paySound.simulator && left > 0 && <button className="secondary sm" onClick={() => void simulatePayment({ paymentId: qrPay.paymentId }).then((e) => { if (e) notify(e); })}>Simulate UOB payment</button>}
-                    {/* Demonstrations only (the same switch as the stand-in bank): the QR ends as a failed payment, to show the retry. */}
-                    {paySound.simulator && left > 0 && <button className="secondary sm" onClick={() => setQrPay((q) => (q ? { ...q, ended: true, expiresAt: Date.now() } : q))}>Simulate a failed payment</button>}
-                    <button className="secondary sm" onClick={() => void closeQr("back")}>Back to the order</button>
-                    {!qrPay.keep && <button className="secondary sm" onClick={() => void closeQr("cancel")}>Cancel order</button>}
+                  <div className="qr-actions">
+                    {left === 0 && <button className="primary wide" onClick={() => void askQr(qrPay.orderId)}>New QR</button>}
+                    <button className={left === 0 ? "secondary wide" : "primary wide"} onClick={() => void closeQr("paynow")}>Confirm PayNow received</button>
+                    <button className="secondary" onClick={() => void closeQr("cash")}>Paid in cash</button>
+                    <button className="secondary" onClick={() => void closeQr("back")}>Back to the order</button>
+                    {!qrPay.keep && <button className="secondary wide danger" onClick={() => void closeQr("cancel")}>Cancel order</button>}
                   </div>
+                  {/* Demonstrations only (the same switch as the stand-in bank): a payment that arrives, and one that fails, to show the retry. */}
+                  {paySound.simulator && left > 0 && (
+                    <div className="qr-demo">
+                      <span className="muted">Demo only</span>
+                      <div className="qr-actions">
+                        <button className="secondary" onClick={() => void simulatePayment({ paymentId: qrPay.paymentId }).then((e) => { if (e) notify(e); })}>Simulate UOB payment</button>
+                        <button className="secondary" onClick={() => setQrPay((q) => (q ? { ...q, ended: true, expiresAt: Date.now() } : q))}>Simulate a failed payment</button>
+                      </div>
+                    </div>
+                  )}
                 </>
               )}
             </div>
