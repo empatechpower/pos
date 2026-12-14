@@ -70,7 +70,7 @@ function builtLines(b: Pick<StoredBuild, "selections" | "variantName">): ChosenO
 export function Pos({ config, catalog, online, customerId, setCustomerId, header }: PosProps) {
   const orders = useOrders();
   // The order being built stays on the device: a lock, a reload or a different cashier signing in finds it where it was.
-  const [saved] = useState(() => { try { return JSON.parse(localStorage.getItem(isTraining() ? "pos.bag.practice" : "pos.bag") ?? "null") as { bag: BagLine[]; billDiscounts: BillDiscount[]; orderNote: string; orderId?: string; fees?: TillFee[]; taxOff?: TaxOff | null } | null; } catch { return null; } });
+  const [saved] = useState(() => { try { return JSON.parse(localStorage.getItem(isTraining() ? "pos.bag.practice" : "pos.bag") ?? "null") as { bag: BagLine[]; billDiscounts: BillDiscount[]; orderNote: string; orderId?: string; fees?: TillFee[]; taxOff?: TaxOff | null; /** The order type the ticket was on. */ channelId?: string } | null; } catch { return null; } });
   const [bag, setBag] = useState<BagLine[]>(() => saved?.bag ?? []);
   const [billDiscounts, setBillDiscounts] = useState<BillDiscount[]>(() => saved?.billDiscounts ?? []);
   const [sheet, setSheet] = useState<null | { scope: "line"; key: string } | { scope: "bill" }>(null);
@@ -94,9 +94,10 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   const [dropAsk, setDropAsk] = useState<string | null>(null);
   const [refundOpen, setRefundOpen] = useState(false);
   const [noteFor, setNoteFor] = useState<null | { scope: "line"; key: string } | { scope: "order" }>(null);
-  useEffect(() => { try { localStorage.setItem(isTraining() ? "pos.bag.practice" : "pos.bag", JSON.stringify({ bag, billDiscounts, orderNote, orderId, fees, taxOff })); } catch { /* storage full: the order simply is not kept */ } }, [bag, billDiscounts, orderNote, orderId, fees, taxOff]);
+  // A ticket kept across a reload comes back on the order type it was on (its prices follow the order type), never on the first one by default.
+  const [chosenChannel, setChosenChannel] = useState<string>(() => (saved?.bag?.length && saved.channelId && catalog.channels.some((c) => c.active && c.id === saved.channelId) ? saved.channelId : catalog.channels.find((c) => c.active)?.id ?? ""));
+  useEffect(() => { try { localStorage.setItem(isTraining() ? "pos.bag.practice" : "pos.bag", JSON.stringify({ bag, billDiscounts, orderNote, orderId, fees, taxOff, channelId: chosenChannel })); } catch { /* storage full: the order simply is not kept */ } }, [bag, billDiscounts, orderNote, orderId, fees, taxOff, chosenChannel]);
   const channels = catalog.channels.filter((c) => c.active);
-  const [chosenChannel, setChosenChannel] = useState<string>(channels[0]?.id ?? "");
   // If the chosen channel was removed or switched off while the app was open, use the first one.
   const channel = channels.find((c) => c.id === chosenChannel) ?? channels[0]!;
   const channelId = channel.id;

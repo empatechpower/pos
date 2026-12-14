@@ -252,3 +252,7 @@
 .proto .partdot { display: inline-block; width: calc(0.75 * var(--u)); height: calc(0.75 * var(--u)); border-radius: 50%; margin-right: calc(0.375 * var(--u)); vertical-align: baseline; border: 1px solid #ffffffaa; }
 /* A question that needs an answer now (confirm, a manager's code and PIN) always sits above whatever box asked it, in every look. */
 .proto .overlay:has(> .confirmdialog) { z-index: 90; }
+
+/* The payment screen is its own white card, so its figures and notes read clearly whatever colour the menu panel behind it is. */
+.proto .catalog > .paypanel { background: #fff; color: #303b40; border-radius: calc(0.75 * var(--u)); box-shadow: 0 1px 4px rgba(0, 0, 0, .12); }
+.proto .catalog > .paypanel .paypanel-head .muted { color: #5b6a70; }

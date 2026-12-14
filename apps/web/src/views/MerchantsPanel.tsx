@@ -71,7 +71,7 @@ export function MerchantsPanel() {
   const ok = /^[a-z0-9][a-z0-9-]{1,39}$/.test(f.id) && f.name.trim() && f.outletName.trim() && (!f.host || f.host.includes("."));
 
   return (
-    <>
+    <div className="merchants-panel">
       <h3>Merchants (Rezein)</h3>
       <p className="muted">Each merchant is a separate shop at its own address, {location.origin}/&lt;currency&gt;/&lt;id&gt;/&lt;outlet&gt;: its own menu, staff, devices, outlets and money. This list is Rezein's; a merchant never sees it. Nothing here shows a merchant's orders or sales.</p>
       {list.length === 0 && <p className="muted">No other merchants yet.</p>}
@@ -105,7 +105,7 @@ export function MerchantsPanel() {
         </div>
       ))}
       <fieldset disabled={busy} style={{ border: 0, padding: 0, margin: "12px 0 0" }}>
-        <b>Add a merchant</b>
+        <b className="mp-head">Add a merchant</b>
         <div className="row">
           <label className="field">Short id<input value={f.id} maxLength={40} onChange={(e) => setF({ ...f, id: e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, "") })} placeholder="soi19" /><span className="muted" style={{ fontSize: 12 }}>Lower case, never changes.</span></label>
           <label className="field">Name<input value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} placeholder="Soi19" /></label>
@@ -119,6 +119,6 @@ export function MerchantsPanel() {
         <div className="row"><button className="primary sm" disabled={!ok || busy} onClick={() => void add()}>Add merchant</button></div>
       </fieldset>
       {msg && <div className="flash" role="status">{msg}</div>}
-    </>
+    </div>
   );
 }
