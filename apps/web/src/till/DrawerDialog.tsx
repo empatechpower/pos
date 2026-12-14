@@ -33,18 +33,19 @@ function Count({ label, value, onChange }: { label: string; value: CountValue; o
 }
 
 /** A shift's figures as the prototype's report table: each way of paying, the cash in and out, what the drawer should hold and, once closed, what was counted. */
-function ReportTable({ r }: { r: ShiftReport }) {
+function ReportTable({ r, blind = false }: { r: ShiftReport; /** Blind count: until the drawer is counted, nothing that tells what it should hold. */ blind?: boolean }) {
   const s = r.shift;
+  const hide = blind && s.countedCents === null;
   const row = (k: ReactNode, v: ReactNode, key?: string) => <tr key={key ?? String(k)}><td>{k}</td><td>{v}</td></tr>;
   return (
     <table className="rep">
       <tbody>
         {row("Paid orders", r.orders)}
-        {r.tenders.map((t) => row(`${METHOD[t.method] ?? paymentLabel(t.method)}${t.refundsCents ? ` (refunded ${formatMoney(t.refundsCents)})` : ""}`, formatMoney(t.netCents), `t-${t.method}`))}
+        {r.tenders.map((t) => (hide && t.method === "cash" ? row("Cash", "Shown once the drawer is counted", "t-cash") : row(`${METHOD[t.method] ?? paymentLabel(t.method)}${t.refundsCents ? ` (refunded ${formatMoney(t.refundsCents)})` : ""}`, formatMoney(t.netCents), `t-${t.method}`)))}
         {row("Opening float", formatMoney(s.openingFloatCents))}
         {r.cashIn.map((m, i) => row(`Cash in · ${m.reason}`, formatMoney(m.amountCents), `in-${i}`))}
         {r.cashOut.map((m, i) => row(`Cash out · ${m.reason}`, signed(-m.amountCents), `out-${i}`))}
-        {row(<strong>Expected in drawer</strong>, <strong>{formatMoney(r.expectedCashCents)}</strong>, "expected")}
+        {!hide && row(<strong>Expected in drawer</strong>, <strong>{formatMoney(r.expectedCashCents)}</strong>, "expected")}
         {s.countedCents !== null && row("Counted", formatMoney(s.countedCents))}
         {s.varianceCents !== null && row("Variance", `${signed(s.varianceCents)}${s.approvedByName ? ` · approved by ${s.approvedByName}` : ""}`)}
         {(s.dispositions ?? []).map((d, i) => row(`Order ${d.queueNumber ?? "·"} left open`, `${d.by} · ${hm(d.at)}`, `d-${i}`))}
@@ -66,6 +67,8 @@ export function DrawerDialog({ onClose, parked = [], onRetrieve }: { onClose: ()
   const staff = useStaff();
   const shift = useShift();
   const [step, setStep] = useState<Step>("hub");
+  // Blind count (the shop's setting): a cashier is not shown what the drawer should hold. Someone who may approve shifts still is.
+  const blind = shiftSettings().blindCount && !hasPerm(staff, "shift.approve");
   const [figures, setFigures] = useState<ShiftReport | null>(null);
   const [floatCount, setFloatCount] = useState<CountValue>(emptyCount());
   const [assigned, setAssigned] = useState<null | { drawer: number; floatCents: number }>(null);
@@ -176,7 +179,7 @@ export function DrawerDialog({ onClose, parked = [], onRetrieve }: { onClose: ()
     return wrap("Drawer count", (
       <>
         <Count label="Counted total $" value={count} onChange={setCount} />
-        <p className="muted">{figures ? `Expected ${formatMoney(figures.expectedCashCents)}` : "The shift stays open. The till then shows what it expected."}</p>
+        <p className="muted">{blind ? "The shift stays open." : figures ? `Expected ${formatMoney(figures.expectedCashCents)}` : "The shift stays open. The till then shows what it expected."}</p>
         {error}
         <div className="actions"><button onClick={() => go("hub")}>Back</button><button className="primary" disabled={busy} onClick={() => void compare()}>Compare</button></div>
       </>
@@ -186,8 +189,8 @@ export function DrawerDialog({ onClose, parked = [], onRetrieve }: { onClose: ()
     <>
       <table className="rep"><tbody>
         <tr><td>Counted</td><td>{formatMoney(compared.countedCents)}</td></tr>
-        <tr><td>Expected</td><td>{formatMoney(compared.expectedCents)}</td></tr>
-        <tr><td>Variance</td><td>{signed(compared.varianceCents)}</td></tr>
+        {!blind && <tr><td>Expected</td><td>{formatMoney(compared.expectedCents)}</td></tr>}
+        {!blind && <tr><td>Variance</td><td>{signed(compared.varianceCents)}</td></tr>}
       </tbody></table>
       <div className="actions"><button onClick={() => go("hub")}>Done</button></div>
     </>
@@ -208,8 +211,8 @@ export function DrawerDialog({ onClose, parked = [], onRetrieve }: { onClose: ()
 
   if (step === "x") return wrap(`X Report · ${shift.staffName} · Drawer ${shift.drawer}`, (
     <>
-      <p className="muted">Shift opened {when(shift.openedAt)} · Float {formatMoney(shift.openingFloatCents)}{figures ? ` · Expected cash ${formatMoney(figures.expectedCashCents)}` : ""}</p>
-      {figures ? <ReportTable r={figures} /> : <p className="muted">The figures could not be loaded. Check the connection and try again.</p>}
+      <p className="muted">Shift opened {when(shift.openedAt)} · Float {formatMoney(shift.openingFloatCents)}{figures && !blind ? ` · Expected cash ${formatMoney(figures.expectedCashCents)}` : ""}</p>
+      {figures ? <ReportTable r={figures} blind={blind} /> : <p className="muted">The figures could not be loaded. Check the connection and try again.</p>}
       <div className="actions"><button onClick={() => go("hub")}>Back</button></div>
     </>
   ));
@@ -226,7 +229,7 @@ export function DrawerDialog({ onClose, parked = [], onRetrieve }: { onClose: ()
   // Parked orders first. Carrying them into the next shift takes someone who may close shifts (or a manager's code and PIN), and is logged.
   const carryOver = async () => {
     setMsg("");
-    const approver = hasPerm(staff, "shift.approve") ? { id: staff.code, name: staff.name } : await askManager("shift.approve", "carry parked orders over", `Carrying ${parked.length} parked order${parked.length === 1 ? "" : "s"} into the next shift`);
+    const approver = hasPerm(staff, "shift.approve") || shiftSettings().parkedCarry === "cashier" ? { id: staff.code, name: staff.name } : await askManager("shift.approve", "carry parked orders over", `Carrying ${parked.length} parked order${parked.length === 1 ? "" : "s"} into the next shift`);
     if (!approver) return;
     const r = await staffFetch("/api/till/parked-carried", { body: { approvedBy: approver.id, approvedByName: approver.name, orders: parked.map((x) => ({ savedAt: x.savedAt, totalCents: x.totalCents, items: x.items, orderType: x.orderType, ...(x.table ? { table: x.table } : {}) })) } });
     if (!("res" in r) || !r.res.ok) return setMsg("That could not be recorded. Check the connection and try again.");
@@ -264,7 +267,7 @@ export function DrawerDialog({ onClose, parked = [], onRetrieve }: { onClose: ()
       <>
         <Count label="Counted total $" value={count} onChange={setCount} />
         <label className="field">Note<input type="text" maxLength={200} aria-label="Closing note" placeholder="Optional" value={note} onChange={(e) => setNote(e.target.value)} /></label>
-        <p className="muted">{figures ? `Expected ${formatMoney(figures.expectedCashCents)} · ` : ""}Variance policy: {policy === "proceed" ? "close proceeds, variance on Z" : policy === "managerpin" ? "manager PIN for variance" : "blocked on variance"}</p>
+        <p className="muted">{figures && !blind ? `Expected ${formatMoney(figures.expectedCashCents)} · ` : ""}Variance policy: {policy === "proceed" ? "close proceeds, variance on Z" : policy === "managerpin" ? "manager PIN for variance" : "blocked on variance"}</p>
         {error}
         <div className="actions"><button onClick={() => go("hub")}>Back</button><button className="primary" disabled={busy} onClick={() => void close(false)}>Close shift</button></div>
       </>
@@ -298,10 +301,10 @@ export function DrawerDialog({ onClose, parked = [], onRetrieve }: { onClose: ()
       <table className="rep"><tbody>
         <tr><td>Shift opened</td><td>{when(shift.openedAt)}</td></tr>
         <tr><td>Opening float</td><td>{formatMoney(shift.openingFloatCents)}</td></tr>
-        <tr><td>Cash sales</td><td>{figures ? formatMoney(cashSales ?? 0) : "—"}</td></tr>
+        {!blind && <tr><td>Cash sales</td><td>{figures ? formatMoney(cashSales ?? 0) : "—"}</td></tr>}
         <tr><td>Cash in</td><td>{sum(figures?.cashIn)}</td></tr>
         <tr><td>Cash out</td><td>{sum(figures?.cashOut)}</td></tr>
-        <tr><td><strong>Expected in drawer</strong></td><td><strong>{figures ? formatMoney(figures.expectedCashCents) : "—"}</strong></td></tr>
+        {!blind && <tr><td><strong>Expected in drawer</strong></td><td><strong>{figures ? formatMoney(figures.expectedCashCents) : "—"}</strong></td></tr>}
       </tbody></table>
       {msg && <div className="error" role="status">{msg}</div>}
       <div className="settingsgroup">

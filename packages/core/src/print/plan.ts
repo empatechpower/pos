@@ -134,12 +134,14 @@ export function planOrderPrints(order: OrderState, targets: readonly PrintTarget
 }
 
 const qtyMark = (lineId: string, qty: number) => `qty:${lineId}:${qty}`;
+/** How long after an item was sent a cancellation still matters to the kitchen. */
+const STALE_MS = 3 * 60 * 60 * 1000;
 
 /**
  * The kitchen printer is told when something it already printed is no longer wanted: the order was voided or cancelled, an item was
  * voided or removed, or its quantity went down. (A kitchen screen simply drops it; a kitchen with only a printer would go on cooking.)
- * Each slip goes to the printers that printed the item. Nothing is printed for an order that was finished before it was voided (a
- * refund of food already eaten), nor for one merged into another table, whose items carry on there.
+ * Each slip goes to the printers that printed the item. Nothing is printed for an order that was finished before it was voided, or
+ * cancelled more than three hours after it was sent (a refund of food already eaten), nor for one merged into another table, whose items carry on there.
  */
 function planCancelSlips(order: OrderState, targets: readonly PrintTarget[], x: PlanInput, jobs: PlannedJob[], marks: PrintPlan["marks"]): void {
   const mine = targets.filter((t) => t.roles.includes("kitchen"));
@@ -151,6 +153,10 @@ function planCancelSlips(order: OrderState, targets: readonly PrintTarget[], x: 
   const told: string[] = [];
   for (const l of order.lines) {
     if (!sent.has(l.lineId) || l.carried) continue;
+    // Long after it was sent the food has been made and handed over (a printer-only kitchen never marks an order finished): a refund
+    // of yesterday's order must not print in the kitchen.
+    const cancelledAt = whole ? order.voided?.at ?? order.closedAt : l.voided?.at, sentAt = l.sentAt ?? order.lastSentAt;
+    if (cancelledAt !== undefined && sentAt !== undefined && cancelledAt - sentAt > STALE_MS) continue;
     // A voided line keeps the quantity it had; a voided order leaves its lines as they were.
     const now = whole ? 0 : l.qty;
     const before = [...sent].filter((m) => m.startsWith(`qty:${l.lineId}:`)).map((m) => Number(m.slice(m.lastIndexOf(":") + 1))).filter(Number.isFinite);

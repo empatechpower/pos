@@ -98,7 +98,7 @@ export class PgCatalogStore implements CatalogStore {
       q.query("SELECT barcode,id,name,category,subcategory,sold_out,points_exempt,description,alt_name,options,image_version,bcrs,bcrs_units,names,builder,tax_inclusive,tax_group,stock,by_weight,packaging_product_id,containers_per_unit,system_managed,set_packaging,open_price,extract(epoch from sell_from)*1000 AS sell_from_ms,extract(epoch from sell_until)*1000 AS sell_until_ms FROM products WHERE merchant_id=$1 ORDER BY sort", [m]),
       q.query("SELECT id,name,missing FROM pricebooks WHERE merchant_id=$1 ORDER BY name", [m]),
       q.query("SELECT pricebook_id, product_id, price_cents, member_price_cents FROM pricebook_prices WHERE merchant_id=$1", [m]),
-      q.query("SELECT id,name,kind,service_charge,active,commission_rate_pct FROM channels WHERE merchant_id=$1 ORDER BY sort", [m]),
+      q.query("SELECT id,name,kind,service_charge,active,commission_rate_pct,packaging FROM channels WHERE merchant_id=$1 ORDER BY sort", [m]),
       q.query("SELECT pricebook_id, outlet_id, channel_id FROM pricebook_assignments WHERE merchant_id=$1", [m]),
       q.query("SELECT pricebook_id, product_id FROM pricebook_off WHERE merchant_id=$1", [m]),
       q.query("SELECT category, names FROM category_names WHERE merchant_id=$1", [m]),
@@ -180,7 +180,7 @@ export class PgCatalogStore implements CatalogStore {
         }),
       ),
       pricebooks: books.rows.map((b) => ({ id: b.id, name: b.name, missing: b.missing, prices: pb.get(b.id)!, ...(offBy.get(b.id)?.length ? { off: offBy.get(b.id)! } : {}), ...(memberBy.get(b.id) ? { memberPrices: memberBy.get(b.id)! } : {}), ...(optionBy.get(b.id) ? { optionPrices: optionBy.get(b.id)! } : {}) })),
-      channels: channels.rows.map((c): Channel => ({ id: c.id, name: c.name, kind: c.kind as ChannelKind, serviceCharge: c.service_charge, active: c.active, ...(c.commission_rate_pct !== null && c.commission_rate_pct !== undefined ? { commission: { ratePct: Number(c.commission_rate_pct) } } : {}) })),
+      channels: channels.rows.map((c): Channel => ({ id: c.id, name: c.name, kind: c.kind as ChannelKind, serviceCharge: c.service_charge, active: c.active, ...(typeof c.packaging === "boolean" ? { packaging: c.packaging } : {}), ...(c.commission_rate_pct !== null && c.commission_rate_pct !== undefined ? { commission: { ratePct: Number(c.commission_rate_pct) } } : {}) })),
       assignments: assigns.rows.map((a): PricebookAssignment => ({ pricebookId: a.pricebook_id, outletId: a.outlet_id ?? undefined, channelId: a.channel_id ?? undefined })),
       ...(zoneRows.rows.length
         ? {
@@ -426,17 +426,18 @@ export class PgCatalogStore implements CatalogStore {
   }
 
   /** `commission`: undefined keeps what is there, null stops recording commission for the channel, { ratePct } starts it. */
-  upsertChannel(ch: { id?: string; name: string; kind: ChannelKind; serviceCharge: boolean; active: boolean; commission?: { ratePct: number } | null }) {
+  upsertChannel(ch: { id?: string; name: string; kind: ChannelKind; serviceCharge: boolean; active: boolean; commission?: { ratePct: number } | null; /** undefined keeps what is there. */ packaging?: boolean }) {
     return this.change(async (c) => {
       const id = ch.id ?? shortId("ch");
       // A shop has up to 8 dining options, each with its own pricebook (decisions Q15 and Q19). Changing an existing one is always allowed.
       const have = (await c.query("SELECT id FROM channels WHERE merchant_id=$1", [this.merchantId])).rows.map((r) => r.id as string);
       if (!have.includes(id) && have.length >= MAX_CHANNELS) throw new ChangeError(`a shop can have up to ${MAX_CHANNELS} dining options; switch one off or rename it instead`);
       await c.query(
-        `INSERT INTO channels (merchant_id,id,name,kind,service_charge,active,commission_rate_pct) VALUES ($1,$2,$3,$4,$5,$6,$7)
+        `INSERT INTO channels (merchant_id,id,name,kind,service_charge,active,commission_rate_pct,packaging) VALUES ($1,$2,$3,$4,$5,$6,$7,$9)
          ON CONFLICT (merchant_id,id) DO UPDATE SET name=EXCLUDED.name, kind=EXCLUDED.kind, service_charge=EXCLUDED.service_charge, active=EXCLUDED.active,
-           commission_rate_pct = CASE WHEN $8 THEN EXCLUDED.commission_rate_pct ELSE channels.commission_rate_pct END`,
-        [this.merchantId, id, ch.name, ch.kind, ch.serviceCharge, ch.active, ch.commission ? ch.commission.ratePct : null, ch.commission !== undefined],
+           commission_rate_pct = CASE WHEN $8 THEN EXCLUDED.commission_rate_pct ELSE channels.commission_rate_pct END,
+           packaging = CASE WHEN $10 THEN EXCLUDED.packaging ELSE channels.packaging END`,
+        [this.merchantId, id, ch.name, ch.kind, ch.serviceCharge, ch.active, ch.commission ? ch.commission.ratePct : null, ch.commission !== undefined, ch.packaging ?? null, ch.packaging !== undefined],
       );
       return { ...ch, id };
     });

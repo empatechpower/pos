@@ -757,6 +757,19 @@ function MerchantSettings({ till, save }: { till: TillSettings; save: (patch: Pa
             <option value="blocked">Blocked until balanced</option>
           </select>
         </label>
+        <label className="row"><span>Blind count{note("A cashier counts the drawer without being shown what it should hold. Managers still see it, and the shift report shows everything once the drawer is counted.")}</span><input type="checkbox" aria-label="Blind count" checked={shifts.blindCount} onChange={(e) => void shift({ blindCount: e.target.checked })} /></label>
+        <label className="field">Parked orders at shift close
+          <select aria-label="Parked orders at shift close" value={shifts.parkedCarry} onChange={(e) => void shift({ parkedCarry: e.target.value as ShiftSettings["parkedCarry"] })}>
+            <option value="manager">A manager approves carrying them over</option>
+            <option value="cashier">The cashier may carry them over</option>
+          </select>
+        </label>
+        <label className="field">Promotion with a total limit, till offline
+          <select aria-label="Promotion with a total limit, till offline" value={shifts.offlineLimitedPromos} onChange={(e) => void shift({ offlineLimitedPromos: e.target.value as ShiftSettings["offlineLimitedPromos"] })}>
+            <option value="give">Still give it (the limit may be passed)</option>
+            <option value="hold">Hold it until the till is online</option>
+          </select>
+        </label>
         <label className="field">Auto-lock after (minutes, 0 = never)<input type="number" min={0} max={240} aria-label="Auto-lock after minutes" value={lock ?? String(shifts.lockMinutes)} onChange={(e) => setLock(e.target.value)} onBlur={() => { if (lock === null) return; const n = Math.min(240, Math.max(0, parseInt(lock || "0", 10) || 0)); setLock(null); if (n !== shifts.lockMinutes) void shift({ lockMinutes: n }); }} /></label>
         <label className="field">Removing a ticket item by sliding
           <select aria-label="Removing a ticket item by sliding" value={till.lineRemove} onChange={(e) => void save({ lineRemove: e.target.value as "bin" | "swipe" })}>

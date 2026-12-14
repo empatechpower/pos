@@ -111,9 +111,9 @@ export async function closeShift(id: string, countedCents: number, note: string,
 }
 
 /** The shop's shift rules. Kept on the device so a till that starts offline still knows them. */
-export interface ShiftSettings { required: boolean; variancePolicy: "proceed" | "managerpin" | "blocked"; dayEnd: boolean; lockMinutes: number }
+export interface ShiftSettings { required: boolean; variancePolicy: "proceed" | "managerpin" | "blocked"; dayEnd: boolean; lockMinutes: number; /** A cashier counts the drawer without seeing what it should hold. */ blindCount: boolean; /** Who may carry parked orders past a shift close. */ parkedCarry: "manager" | "cashier"; /** A promotion with a total limit while the till is offline. */ offlineLimitedPromos: "give" | "hold" }
 const LS_SET = "pos.shiftSettings";
-const DEFAULT: ShiftSettings = { required: true, variancePolicy: "managerpin", dayEnd: false, lockMinutes: 3 };
+const DEFAULT: ShiftSettings = { required: true, variancePolicy: "managerpin", dayEnd: false, lockMinutes: 3, blindCount: false, parkedCarry: "manager", offlineLimitedPromos: "give" };
 let settings: ShiftSettings = (() => { try { return { ...DEFAULT, ...(JSON.parse(localStorage.getItem(LS_SET) ?? "null") ?? {}) }; } catch { return DEFAULT; } })();
 export async function loadShiftRequired(): Promise<void> {
   if (isTraining()) return;

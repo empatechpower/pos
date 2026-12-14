@@ -149,10 +149,14 @@ describe("shifts, floats and drawers", () => {
   });
 
   it("whether a shift is required before selling is the shop's setting", async () => {
-    expect((await call("/api/settings/shifts", { bearer: tok.C1 })).json).toEqual({ required: true, variancePolicy: "managerpin", dayEnd: false, lockMinutes: 3 }); // decision Q13: the gate is on until the shop switches it off
+    expect((await call("/api/settings/shifts", { bearer: tok.C1 })).json).toEqual({ required: true, variancePolicy: "managerpin", dayEnd: false, lockMinutes: 3, blindCount: false, parkedCarry: "manager", offlineLimitedPromos: "give" }); // decision Q13: the gate is on until the shop switches it off
     expect((await call("/api/settings/shifts", { bearer: tok.C1, method: "PUT", body: { required: false } })).status).toBe(403);
     expect((await call("/api/settings/shifts", { bearer: tok.M1, method: "PUT", body: { required: true } })).json).toMatchObject({ required: true, variancePolicy: "managerpin" });
     expect((await call("/api/settings/shifts", { bearer: tok.M1, method: "PUT", body: { lockMinutes: 999 } })).status).toBe(400);
+    // The shop's own choices: blind count, who carries parked orders over, and limited promotions on an offline till. A value that is not offered changes nothing.
+    expect((await call("/api/settings/shifts", { bearer: tok.M1, method: "PUT", body: { blindCount: true, parkedCarry: "cashier", offlineLimitedPromos: "hold" } })).json).toMatchObject({ blindCount: true, parkedCarry: "cashier", offlineLimitedPromos: "hold", lockMinutes: 3 });
+    expect((await call("/api/settings/shifts", { bearer: tok.M1, method: "PUT", body: { blindCount: false, parkedCarry: "anyone", offlineLimitedPromos: "maybe" } })).json).toMatchObject({ blindCount: false, parkedCarry: "cashier", offlineLimitedPromos: "hold" });
+    expect((await call("/api/settings/shifts", { bearer: tok.M1, method: "PUT", body: { parkedCarry: "manager", offlineLimitedPromos: "give" } })).json).toMatchObject({ parkedCarry: "manager", offlineLimitedPromos: "give" });
     expect((await call("/api/settings/shifts", { bearer: tok.C1 })).json.required).toBe(true);
     await call("/api/settings/shifts", { bearer: tok.M1, method: "PUT", body: { required: false } });
   });

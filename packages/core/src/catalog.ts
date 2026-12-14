@@ -122,6 +122,11 @@ export interface Channel {
   /** Whether the service charge applies to orders in this channel. */
   serviceCharge: boolean;
   active: boolean;
+  /**
+   * Whether the system attaches take-away packaging to items sold through this order type (packaging.ts). The shop's own choice for each
+   * order type; missing = every order type that is not dine-in.
+   */
+  packaging?: boolean;
   /** Opt-in (Q&A A-5): this merchant records commission for this channel, at this contract rate unless an order says otherwise. Absent = not recorded. */
   commission?: { ratePct: number };
 }
@@ -409,8 +414,8 @@ export function greyedFor(catalog: Catalog, ctx: PriceContext): Product[] {
  */
 export function packFor(catalog: Catalog, p: Pick<Product, "id" | "packagingProductId" | "containersPerUnit">, ctx: PriceContext, byId?: ReadonlyMap<string, Product>): LinePack | undefined {
   if (!p.packagingProductId || p.packagingProductId === p.id) return undefined;
-  const kind = catalog.channels.find((c) => c.id === ctx.channelId)?.kind;
-  if (!kind || kind === "dine_in") return undefined;
+  const ch = catalog.channels.find((c) => c.id === ctx.channelId), kind = ch?.kind;
+  if (!ch || !kind || !(ch.packaging ?? kind !== "dine_in")) return undefined;
   const box = byId ? byId.get(p.packagingProductId) : catalog.products.find((x) => x.id === p.packagingProductId);
   if (!box?.systemManaged) return undefined;
   // The container's price on this channel's price list; a list that does not price it uses the container's own (default) price.

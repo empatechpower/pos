@@ -94,9 +94,15 @@ export interface ShiftSettings {
   dayEnd: boolean;
   /** Minutes of no use before a till locks itself (0 = never). */
   lockMinutes: number;
+  /** Blind count (Kickoff C9.4): a cashier counts the drawer without being shown what it should hold. Managers still see it. Off unless switched on. */
+  blindCount: boolean;
+  /** Who may carry parked orders past a shift close: a manager (Kickoff C2, the default) or the cashier alone (decision Q3). Logged either way. */
+  parkedCarry: "manager" | "cashier";
+  /** A promotion with a total limit on a till that is offline and so cannot count: still give it (the default) or hold it until the till is back online. */
+  offlineLimitedPromos: "give" | "hold";
 }
 // Decision Q13: a cashier opens their own shift before selling. It stays a shop setting (standing rule 2), but that is where it starts.
-export const DEFAULT_SHIFT_SETTINGS: ShiftSettings = { required: true, variancePolicy: "managerpin", dayEnd: false, lockMinutes: 3 };
+export const DEFAULT_SHIFT_SETTINGS: ShiftSettings = { required: true, variancePolicy: "managerpin", dayEnd: false, lockMinutes: 3, blindCount: false, parkedCarry: "manager", offlineLimitedPromos: "give" };
 
 export async function loadShiftSettings(db: Db | null, merchantId: string): Promise<ShiftSettings> {
   const r = db ? (await db.query("SELECT value FROM merchant_settings WHERE merchant_id=$1 AND key='shifts'", [merchantId])).rows[0] : undefined;
@@ -106,6 +112,9 @@ export async function loadShiftSettings(db: Db | null, merchantId: string): Prom
     variancePolicy: ["proceed", "managerpin", "blocked"].includes(v.variancePolicy) ? v.variancePolicy : DEFAULT_SHIFT_SETTINGS.variancePolicy,
     dayEnd: !!v.dayEnd,
     lockMinutes: Number.isInteger(v.lockMinutes) && v.lockMinutes >= 0 && v.lockMinutes <= 240 ? v.lockMinutes : DEFAULT_SHIFT_SETTINGS.lockMinutes,
+    blindCount: !!v.blindCount,
+    parkedCarry: v.parkedCarry === "cashier" ? "cashier" : "manager",
+    offlineLimitedPromos: v.offlineLimitedPromos === "hold" ? "hold" : "give",
   };
 }
 
@@ -127,6 +136,9 @@ export function registerShifts(app: FastifyInstance, d: { db: Db; merchantId: st
       variancePolicy: b.variancePolicy === undefined ? cur.variancePolicy : (["proceed", "managerpin", "blocked"].includes(b.variancePolicy as string) ? (b.variancePolicy as VariancePolicy) : cur.variancePolicy),
       dayEnd: b.dayEnd === undefined ? cur.dayEnd : !!b.dayEnd,
       lockMinutes: b.lockMinutes === undefined ? cur.lockMinutes : Number(b.lockMinutes),
+      blindCount: b.blindCount === undefined ? cur.blindCount : !!b.blindCount,
+      parkedCarry: b.parkedCarry === "cashier" || b.parkedCarry === "manager" ? b.parkedCarry : cur.parkedCarry,
+      offlineLimitedPromos: b.offlineLimitedPromos === "hold" || b.offlineLimitedPromos === "give" ? b.offlineLimitedPromos : cur.offlineLimitedPromos,
     };
     if (!Number.isInteger(next.lockMinutes) || next.lockMinutes < 0 || next.lockMinutes > 240) return reply.code(400).send({ error: "lock_minutes_not_allowed" });
     await db.query("INSERT INTO merchant_settings (merchant_id, key, value) VALUES ($1,'shifts',$2::jsonb) ON CONFLICT (merchant_id, key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()", [merchantId, JSON.stringify(next)]);

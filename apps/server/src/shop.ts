@@ -650,7 +650,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
 
   interface OrderBody {
     channelId?: string;
-    items?: Array<{ productId?: string; qty?: number; note?: string; build?: BuildInput; ownContainers?: number; ownContainerParts?: Record<string, number>; options?: Array<{ groupId?: string; choiceId?: string; qty?: number; parts?: number[] }> }>;
+    items?: Array<{ productId?: string; qty?: number; note?: string; build?: BuildInput; ownContainers?: number; ownContainerParts?: Record<string, number>; channelId?: string; options?: Array<{ groupId?: string; choiceId?: string; qty?: number; parts?: number[] }> }>;
     customerName?: string;
     customerPhone?: string;
     spot?: string;
@@ -690,6 +690,8 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       // Take-away: how many units of this line the customer brings their own container for. Clamped to the line; ignored where no container applies.
       ...(Number.isInteger(i?.ownContainers) && (i!.ownContainers as number) > 0 ? { ownContainers: i!.ownContainers as number } : {}),
       ...(cleanOwnParts(i?.ownContainerParts) ? { ownContainerParts: cleanOwnParts(i?.ownContainerParts)! } : {}),
+      // One item through another order type than the order's (one dish to take away). The order's own is the same as none.
+      ...(typeof i?.channelId === "string" && i.channelId && i.channelId !== b.channelId ? { channelId: i.channelId.slice(0, 80) } : {}),
     }));
 
     // Quick service takes no table. Table service takes dine-in only, at one of the shop's own tables (any table name when it has no list).
@@ -700,6 +702,13 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     const tabCfg = d.tabs ? await d.tabs.outletSettings(outlet.id) : null;
     const tabRound = !!tabCfg?.tabService && chKind === "dine_in";
     const takeawayAtTsr = !!tabCfg?.tabService && chKind !== "dine_in";
+    // An item with an order type of its own: only a take-away item on a dine-in order (TengSern's own example, 14 Dec 2026), and never on a
+    // table's shared tab, whose rounds are priced as one dine-in bill.
+    if (items.some((i) => i.channelId)) {
+      const chs = (await d.catalog.load()).channels;
+      if (tabRound || chKind !== "dine_in" || items.some((i) => i.channelId && chs.find((c) => c.id === i.channelId)?.kind !== "takeaway"))
+        return reply.code(400).send({ error: "item_order_type_not_allowed", message: "Only an item on a dine-in order can be changed to take away." });
+    }
     let tabCtx: { tabId: string; participantId: string } | null = null;
     if (tabRound) {
       try {
@@ -840,7 +849,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     if (b.payWithCredit && member) {
       const key = String(b.idempotencyKey ?? "");
       if (!/^[\w-]{8,64}$/.test(key)) return reply.code(400).send({ error: "idempotency_key_required" });
-      const hash = createHash("sha256").update(JSON.stringify({ m: member.id, c: b.channelId, i: items.map((x) => [x.productId, x.qty, x.options, x.note]), s: table ?? clean(b.spot, 30) ?? null, p: b.usePoints ?? null, k: b.couponId ?? null })).digest("hex");
+      const hash = createHash("sha256").update(JSON.stringify({ m: member.id, c: b.channelId, i: items.map((x) => [x.productId, x.qty, x.options, x.note, x.channelId ?? ""]), s: table ?? clean(b.spot, 30) ?? null, p: b.usePoints ?? null, k: b.couponId ?? null })).digest("hex");
       const ins = await d.db.query("INSERT INTO purchase_requests (merchant_id, idem_key, request_hash, member_id, order_id) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING", [merchantId, key, hash, member.id, orderId]);
       if (!ins.rowCount) {
         const ex = (await d.db.query("SELECT * FROM purchase_requests WHERE merchant_id=$1 AND idem_key=$2", [merchantId, key])).rows[0];
@@ -934,7 +943,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       ...(couponUsed || promoUsed ? [mk({ type: "CouponApplied", title: [couponUsed ? coupon!.title : "", promoUsed ? `Code ${promo!.promo.code}` : ""].filter(Boolean).join(" + "), amountCents: quote.priced.couponDiscount, minSpendCents: couponUsed ? coupon!.minSpendCents : 0 })] : []),
       ...(pointsUsed > 0 ? [mk({ type: "PointsRedeemed", points: pointsUsed })] : []),
       ...(voucherUsed ? [mk({ type: "VoucherRedeemed", ...voucherUsed })] : []),
-      ...placed.lines.map((l) => mk({ type: "ItemAdded", lineId: l.lineId, ...(l.promoGift ? { promoGift: l.promoGift } : {}), productId: l.productId, name: l.name, unitCents: l.unitCents, qty: l.qty, pointsExempt: l.pointsExempt, bcrs: l.bcrs, ...(l.bcrsUnits ? { bcrsUnits: l.bcrsUnits } : {}), ...(l.taxInclusive !== undefined ? { taxInclusive: l.taxInclusive } : {}), ...(l.taxGroup ? { taxGroup: l.taxGroup } : {}), ...(l.build ? { build: l.build } : {}), ...(l.pack ? { pack: l.pack } : {}), options: l.options.length ? l.options : undefined })),
+      ...placed.lines.map((l) => mk({ type: "ItemAdded", lineId: l.lineId, ...(l.promoGift ? { promoGift: l.promoGift } : {}), productId: l.productId, name: l.name, unitCents: l.unitCents, qty: l.qty, pointsExempt: l.pointsExempt, bcrs: l.bcrs, ...(l.bcrsUnits ? { bcrsUnits: l.bcrsUnits } : {}), ...(l.taxInclusive !== undefined ? { taxInclusive: l.taxInclusive } : {}), ...(l.taxGroup ? { taxGroup: l.taxGroup } : {}), ...(l.build ? { build: l.build } : {}), ...(l.pack ? { pack: l.pack } : {}), ...(l.channelId ? { channelId: l.channelId, channelName: l.channelName, serviceCharge: l.serviceCharge } : {}), options: l.options.length ? l.options : undefined })),
       ...(placed.promos.length ? [mk({ type: "PromotionsApplied", applied: placed.promos })] : []),
       // Paid with the member's credit: the order is paid and accepted at once, so it goes straight to the kitchen.
       // Nothing left to pay (a voucher, points or a coupon covered all of it): the order is accepted at once too, never left waiting for a payment that cannot come.
@@ -1191,13 +1200,13 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
   });
 
   /** Check a typed code against a cart before ordering: accepted with what it takes off, or rejected with the reason. Never a silent failure. */
-  app.post<{ Body: { outletId?: string; channelId?: string; items?: Array<{ productId?: string; qty?: number; note?: string; build?: BuildInput; ownContainers?: number; ownContainerParts?: Record<string, number>; options?: Array<{ groupId?: string; choiceId?: string; qty?: number; parts?: number[] }> }>; code?: string } }>("/api/shop/promo/validate", async (req, reply) => {
+  app.post<{ Body: { outletId?: string; channelId?: string; items?: Array<{ productId?: string; qty?: number; note?: string; build?: BuildInput; ownContainers?: number; ownContainerParts?: Record<string, number>; channelId?: string; options?: Array<{ groupId?: string; choiceId?: string; qty?: number; parts?: number[] }> }>; code?: string } }>("/api/shop/promo/validate", async (req, reply) => {
     if (limited(readLimit, req, reply)) return;
     const b = req.body ?? {};
     if (!Array.isArray(b.items)) return reply.code(400).send({ error: "items are required" });
     const v = await outletView(b.outletId);
     const member = members ? await members.fromToken(bearer(req)) : null;
-    const items = b.items.map((i) => ({ productId: String(i?.productId ?? ""), qty: Number(i?.qty), note: cleanNote(i?.note), build: cleanBuild(i?.build), options: (Array.isArray(i?.options) ? i.options.slice(0, 40) : []).map(cleanPick), ...(Number.isInteger(i?.ownContainers) && (i!.ownContainers as number) > 0 ? { ownContainers: i!.ownContainers as number } : {}), ...(cleanOwnParts(i?.ownContainerParts) ? { ownContainerParts: cleanOwnParts(i?.ownContainerParts)! } : {}) }));
+    const items = b.items.map((i) => ({ productId: String(i?.productId ?? ""), qty: Number(i?.qty), note: cleanNote(i?.note), build: cleanBuild(i?.build), options: (Array.isArray(i?.options) ? i.options.slice(0, 40) : []).map(cleanPick), ...(Number.isInteger(i?.ownContainers) && (i!.ownContainers as number) > 0 ? { ownContainers: i!.ownContainers as number } : {}), ...(cleanOwnParts(i?.ownContainerParts) ? { ownContainerParts: cleanOwnParts(i?.ownContainerParts)! } : {}), ...(typeof i?.channelId === "string" && i.channelId ? { channelId: i.channelId.slice(0, 80) } : {}) }));
     const base = quoteOrder(v.cat, cfgOf(v.outlet.id), { outletId: v.outlet.id, channelId: defaultChannel(v.cat, b.channelId), member: !!member }, items, null, null);
     if (!base.ok) return reply.code(400).send({ error: base.error, productId: base.productId });
     // A bounce-back voucher from a receipt goes in the same box.

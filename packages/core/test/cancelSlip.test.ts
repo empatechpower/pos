@@ -88,6 +88,14 @@ describe("the kitchen printer is told when something it printed is cancelled (Ki
     expect(plan(merged, sent2).jobs).toHaveLength(0);
   });
 
+  it("a void more than three hours after the food was sent prints nothing in the kitchen", () => {
+    const events = start();
+    const sent = sendAll(events);
+    const late = ev({ type: "OrderVoided", reason: "Refund next day", approvedBy: "m", approvedByName: "Mia" });
+    expect(plan([...events, { ...late, ts: late.ts + 3 * 60 * 60 * 1000 + 60_000 }], sent).jobs).toHaveLength(0);
+    expect(plan([...events, { ...late, ts: late.ts + 2 * 60 * 60 * 1000 }], sent).jobs).toHaveLength(2);
+  });
+
   it("an order sent before quantities were kept still gets its cancellation", () => {
     const events = [...start(), ev({ type: "OrderVoided", reason: "x", approvedBy: "m", approvedByName: "Mia" })];
     const p = plan(events, ["l0", "l1"]);

@@ -15,7 +15,7 @@ import { useOrders } from "../hooks";
 import { TillOptions } from "../till/TillOptions";
 import { getBalance, spend } from "../wallet";
 import { syncNow } from "../sync";
-import { useShift, useShiftRequired } from "../shift";
+import { shiftSettings, useShift, useShiftRequired } from "../shift";
 import { DrawerDialog } from "../till/DrawerDialog";
 import { DiscountSheet, type DiscountChoice } from "./DiscountSheet";
 import { NoteSheet } from "./NoteSheet";
@@ -254,6 +254,18 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     });
   }, [menu]);
 
+  /**
+   * The cashier changes the order type of the whole order: every item follows it, the ones moved to another order type on their own included
+   * (TengSern, 14 Dec 2026: price follows the channel strictly; changing the main channel resets all items to it). Items already sent stay as sold.
+   */
+  const changeOrderChannel = (id: string) => {
+    if (id === channelId) return;
+    const moved = bag.filter((l) => !l.sent && !l.extra && l.channelId).length;
+    if (moved) setBag((cur) => cur.map((l) => (!l.sent && !l.extra && l.channelId ? { ...l, channelId: undefined, channelName: undefined } : l)));
+    setChosenChannel(id);
+    if (moved) notify(`${moved} item(s) that had their own order type now follow ${channels.find((c) => c.id === id)?.name ?? "the order"}.`);
+  };
+
   // Discounts staff gave: on a line (tied to its bag key) or on the whole bill.
   const staffDiscounts: StaffDiscount[] = [
     ...bag.flatMap((b) => (b.discounts ?? []).map((d): StaffDiscount => ({ id: d.id, scope: "line", lineId: b.key, kind: d.kind, value: d.value, reason: d.reason, at: 0 }))),
@@ -271,11 +283,17 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   const soldOutNow = bag.filter((l) => !l.sent && !l.extra && menu.find((m) => m.id === l.item.id)?.soldOut);
   // Promotions on the bag as it stands, worked out on the device (so they apply with no network). A free product a promotion already added is left out.
   const pickedKeys = Object.fromEntries(Object.entries(promoPicks).flatMap(([id, pk]) => { const b = bag.find((x) => (pk.key !== undefined && x.key === lineIdOfKey(pk.key)) || (pk.lineId !== undefined && x.sent?.lineId === lineIdOfKey(pk.lineId))); return b ? [[id, rekeyLine(pk.key ?? pk.lineId!, () => b.key)] as const] : []; }));
+  // Promotions this ticket may not have: the member's used-up ones, and, on a till that is offline where the shop chose to hold them,
+  // every promotion with a total limit (the till cannot count what other tills gave).
+  const promoHeld = [
+    ...(memberInfo && customerId === memberInfo.member.id ? memberInfo.promoExhausted ?? [] : []),
+    ...(!online && shiftSettings().offlineLimitedPromos === "hold" ? (catalog.promotions ?? []).filter((p) => p.maxTotal !== undefined).map((p) => p.id) : []),
+  ];
   const promo = promotionsForBasket(
     bag.map((b) => ({ lineId: b.key, productId: b.item.id, unitCents: effUnit(b), qty: b.qty, pack: packOf(b), options: optionsOf(b), ...(b.promoGift ? { promoGift: b.promoGift } : {}) })),
     catalog.promotions,
     (id) => catalog.products.find((x) => x.id === id)?.category,
-    { at: Date.now(), picks: pickedKeys, member: !!memberInfo && customerId === memberInfo.member.id, ...(memberInfo && customerId === memberInfo.member.id && memberInfo.promoExhausted?.length ? { exhausted: new Set(memberInfo.promoExhausted) } : {}), priceOf: (id) => { const m = menu.find((x) => x.id === id); return m && !m.soldOut && !m.byWeight ? m.priceCents : undefined; } },
+    { at: Date.now(), picks: pickedKeys, member: !!memberInfo && customerId === memberInfo.member.id, ...(promoHeld.length ? { exhausted: new Set(promoHeld) } : {}), priceOf: (id) => { const m = menu.find((x) => x.id === id); return m && !m.soldOut && !m.byWeight ? m.priceCents : undefined; } },
   );
   // A purchase-with-purchase price that was on the ticket and no longer is while its items still are (H3): say so, once.
   const pwpOn = promo.applied.filter((a) => a.kind === "pwp").map((a) => a.promotionId).join(",");
@@ -1477,7 +1495,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
         <WaffleTill
           menu={tillMenu} bag={bag} shop={config.name} online={online} staff={staff?.name ?? ""} flash={flash}
           channels={channels.map((c) => ({ id: c.id, name: c.name }))} channelId={channelId}
-          onChannel={(id) => (id === channelId ? undefined : orderId ? notify("This order was already sent. The order type can no longer change.") : setChosenChannel(id))}
+          onChannel={(id) => (id === channelId ? undefined : orderId ? notify("This order was already sent. The order type can no longer change.") : changeOrderChannel(id))}
           onAdd={(m) => (m.off ? notify(`${m.name} is switched off here.`) : m.soldOut ? notify("Sold out") : add(m))}
           onLine={(k) => { if (splitLocked()) return notify(SPLIT_LOCKED); setLineKey(k); setDialog("line"); }}
           onDiscount={() => (staff && bag.length ? setSheet({ scope: "bill" }) : notify(staff ? "Add an item first." : "Sign in to give a discount."))}
@@ -1532,7 +1550,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
 
       {dropAsk && (() => { const h = held.find((x) => x.id === dropAsk); return h ? <CancelOrderDialog held items={(h.orderId ? h.bag.filter((l) => !l.sent) : h.bag).reduce((n, l) => n + l.qty, 0)} sent={!!h.orderId} onConfirm={(r, n) => void dropHeld(h.id, r, n)} onClose={() => setDropAsk(null)} /> : null; })()}
       {cancelAsk && <CancelOrderDialog items={(orderId ? bag.filter((l) => !l.sent) : bag).reduce((n, l) => n + l.qty, 0)} sent={!!orderId} onConfirm={(r, n) => void doCancelOrder(r, n)} onClose={() => setCancelAsk(false)} />}
-      {dialog === "dining" && <DiningDialog channels={channels.map((c) => ({ id: c.id, name: c.name }))} current={channelId} onPick={(id) => setChosenChannel(id)} onClose={() => setDialog(null)} />}
+      {dialog === "dining" && <DiningDialog channels={channels.map((c) => ({ id: c.id, name: c.name }))} current={channelId} onPick={(id) => changeOrderChannel(id)} onClose={() => setDialog(null)} />}
       {dialog === "guests" && <GuestsDialog current={pax} onSave={(n) => { setPax(n); if (linked && n !== linked.pax) void record(linked.orderId, { type: "GuestsChanged", pax: n, ...(staff ? { byName: staff.name } : {}) }); }} onClose={() => setDialog(null)} />}
       {dialog === "qty" && <QuantityDialog current={pendingQty} onSave={setPendingQty} onClose={() => setDialog(null)} />}
       {dialog === "held" && waffle && <WaffleRetrieve held={held} total={heldTotal} channelName={(id) => channels.find((c) => c.id === id)?.name ?? ""} onRetrieve={recall} onClose={() => setDialog(null)} />}

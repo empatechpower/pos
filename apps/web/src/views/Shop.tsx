@@ -81,6 +81,8 @@ export interface BagLine {
   own?: number;
   /** The same for a set's parts that carry containers of their own, by part. */
   ownParts?: Record<string, number>;
+  /** This one item through another order type than the order's (one dish of a dine-in order to take away). Its key ends in "@" + this. */
+  channelId?: string;
 }
 
 const LS_LAST = "shop.lastOrder";
@@ -373,6 +375,18 @@ const bagKeyFor = (table: string) => {
   return `${n ? `pos.shopBag:t${n}` : "pos.shopBag"}${o ? `@${o}` : ""}`;
 };
 /** The unsent bag and table survive a reload or an interrupted visit for a few hours, then are forgotten. */
+/** Every line back on the order's own type: a line changed to take away joins the same item that was not, or becomes it. */
+function backToOrder(bag: BagLine[]): BagLine[] {
+  const out: BagLine[] = [];
+  for (const l of bag) {
+    const key = l.channelId ? l.key.slice(0, l.key.length - l.channelId.length - 1) : l.key;
+    const at = out.findIndex((x) => x.key === key);
+    if (at >= 0) out[at] = { ...out[at]!, qty: Math.min(20, out[at]!.qty + l.qty) };
+    else out.push(l.channelId ? { key, productId: l.productId, qty: l.qty, selection: l.selection, ...(l.build ? { build: l.build } : {}), ...(l.note ? { note: l.note } : {}) } : l);
+  }
+  return out;
+}
+
 function loadBag(key: string): { bag: BagLine[]; spot: string } | null {
   try {
     const j = JSON.parse(localStorage.getItem(key) ?? "null") as { at: number; bag: BagLine[]; spot: string } | null;
@@ -746,6 +760,18 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
   const choose = (m: MenuEntry, then: () => void) => { const offers = upsellOffers(menu, m); if (offers.length) setMeal({ item: m, offers, then }); else then(); };
   const byId = useMemo(() => new Map(menu.map((m) => [m.id, m])), [menu]);
   const channel = channels.find((c) => c.id === channelId);
+  // One item of a dine-in order can be changed to take away (TengSern, 14 Dec 2026): it then takes the take-away price and container.
+  const takeCh = channel?.kind === "dine_in" ? channels.find((c) => c.kind === "takeaway") : undefined;
+  const takeById = useMemo(() => new Map(takeCh ? menuFor(catalog, { ...ctx, channelId: takeCh.id }).filter((m) => !m.byWeight && !m.openPrice).map((m) => [m.id, m]) : []), [catalog, info.outletId, info.outletName, takeCh?.id, !!member]); // eslint-disable-line react-hooks/exhaustive-deps
+  /** A basket line's item as its own order type sells it. */
+  const entryOf = (l: BagLine) => (l.channelId ? (l.channelId === takeCh?.id ? takeById.get(l.productId) : undefined) : byId.get(l.productId));
+  // Changing the order type of the whole order puts every item back on it, the ones changed on their own included.
+  const lastChannel = useRef(channelId);
+  useEffect(() => {
+    if (lastChannel.current === channelId) return;
+    lastChannel.current = channelId;
+    setBag((cur) => (cur.some((l) => l.channelId) ? backToOrder(cur) : cur));
+  }, [channelId]);
   const categories = useMemo(() => ["All", ...new Set(menu.map((m) => m.category))], [menu]);
   // The rail lights the category whose heading is at the top of the list (the last one when the page ends).
   useEffect(() => {
@@ -773,22 +799,22 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
   useEffect(() => {
     setBag((cur) => {
       const ok = (l: BagLine) => {
-        const m = byId.get(l.productId);
+        const m = entryOf(l);
         if (m && l.build) return !m.soldOut && hasBuilder(m.builder) && priceBuild(m.builder, l.build, m.priceCents).ok;
         return !!m && !m.soldOut && resolveOptions(m.options, l.selection).ok;
       };
       const kept = cur.filter(ok);
       if (kept.length < cur.length) {
-        const names = [...new Set(cur.filter((l) => !ok(l)).map((l) => byId.get(l.productId)?.name))].filter(Boolean) as string[];
+        const names = [...new Set(cur.filter((l) => !ok(l)).map((l) => (entryOf(l) ?? byId.get(l.productId))?.name))].filter(Boolean) as string[];
         setNote(names.length ? tx("{x} was changed or is no longer available, so it was taken out of your bag. Please add it again.", { x: names.join(", ") }) : tx("Some items were removed from your bag: they are no longer available."));
       }
       return kept.length === cur.length ? cur : kept;
     });
-  }, [byId]);
+  }, [byId, takeById]);
 
   useEffect(() => { if (screen === "payment" && member && (member.creditCents ?? 0) >= shownTotal && payMethod === "counter") setPayMethod("credit"); }, [screen]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (!usePoints) { setPointsPts(null); setPEdit(false); setPEditAmt(false); } }, [usePoints]);
-  const items = bag.map((l) => ({ productId: l.productId, qty: l.qty, options: l.selection, ...(l.build ? { build: l.build } : {}), ...(l.note ? { note: l.note } : {}), ...(l.own ? { ownContainers: l.own } : {}), ...(l.ownParts ? { ownContainerParts: l.ownParts } : {}) }));
+  const items = bag.map((l) => ({ productId: l.productId, qty: l.qty, options: l.selection, ...(l.build ? { build: l.build } : {}), ...(l.note ? { note: l.note } : {}), ...(l.own ? { ownContainers: l.own } : {}), ...(l.ownParts ? { ownContainerParts: l.ownParts } : {}), ...(l.channelId ? { channelId: l.channelId } : {}) }));
   const count = bag.reduce((n, l) => n + l.qty, 0);
   // Rewards (points, coupons, stamps) can be switched off for a shop. Then none of their screens or wording shows.
   const rewardsOn = config.rewards.pointsEnabled || config.rewards.welcomeVoucherCents > 0 || config.rewards.stampCard.enabled;
@@ -864,12 +890,12 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
   const editBuild = (old: BagLine, m: MenuEntry, build: BuildInput, rawNote: string) => {
     if (!hasBuilder(m.builder) || !priceBuild(m.builder, build, m.priceCents).ok) return;
     const note = cleanNote(rawNote);
-    const key = buildKey(m, build, note);
+    const key = buildKey(m, build, note) + (old.channelId ? `@${old.channelId}` : "");
     setBag((cur) => {
       const rest = cur.filter((x) => x.key !== old.key);
       const same = rest.find((x) => x.key === key);
       if (same) return rest.map((x) => (x.key === key ? { ...x, qty: Math.min(20, x.qty + old.qty) } : x));
-      return cur.map((x) => (x.key === old.key ? { key, productId: m.id, qty: old.qty, selection: [], build, ...(note ? { note } : {}) } : x));
+      return cur.map((x) => (x.key === old.key ? { key, productId: m.id, qty: old.qty, selection: [], build, ...(note ? { note } : {}), ...(old.channelId ? { channelId: old.channelId } : {}) } : x));
     });
     setAgreed(null);
   };
@@ -878,18 +904,31 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
     const r = resolveOptions(m.options, selection);
     if (!r.ok) return;
     const note = cleanNote(rawNote);
-    const key = `${m.id}#${r.key}${note ? `#${note}` : ""}`;
+    const key = `${m.id}#${r.key}${note ? `#${note}` : ""}${old.channelId ? `@${old.channelId}` : ""}`;
     setBag((cur) => {
       const rest = cur.filter((x) => x.key !== old.key);
       const same = rest.find((x) => x.key === key);
       if (same) return rest.map((x) => (x.key === key ? { ...x, qty: Math.min(20, x.qty + old.qty) } : x));
-      return cur.map((x) => (x.key === old.key ? { key, productId: m.id, qty: old.qty, selection, ...(note ? { note } : {}) } : x));
+      return cur.map((x) => (x.key === old.key ? { key, productId: m.id, qty: old.qty, selection, ...(note ? { note } : {}), ...(old.channelId ? { channelId: old.channelId } : {}) } : x));
+    });
+    setAgreed(null);
+  };
+  /** Move one line to take away, or back to the order's own type. It joins a line that is the same in every other way. */
+  const setLineChannel = (l: BagLine, chId: string | undefined) => {
+    setBag((cur) => {
+      const base = l.channelId ? l.key.slice(0, l.key.length - l.channelId.length - 1) : l.key;
+      const key = chId ? `${base}@${chId}` : base;
+      const rest = cur.filter((x) => x.key !== l.key);
+      if (rest.some((x) => x.key === key)) return rest.map((x) => (x.key === key ? { ...x, qty: Math.min(20, x.qty + l.qty) } : x));
+      // Containers differ from one order type to the next, so the bring-your-own counts start again.
+      return cur.map((x) => (x.key === l.key ? { key, productId: x.productId, qty: x.qty, selection: x.selection, ...(x.build ? { build: x.build } : {}), ...(x.note ? { note: x.note } : {}), ...(chId ? { channelId: chId } : {}) } : x));
     });
     setAgreed(null);
   };
   const bump = (l: BagLine, d: number) => {
     const m = byId.get(l.productId);
-    if (m) (l.build ? addBuild(m, l.build, d, l.note) : addLine(m, l.selection, d, l.note));
+    if (l.channelId) { setBag((cur) => (l.qty + d <= 0 ? cur.filter((x) => x.key !== l.key) : cur.map((x) => (x.key === l.key ? { ...x, qty: Math.min(20, x.qty + d), ...(x.own ? { own: Math.min(x.own, x.qty + d) } : {}) } : x)))); setAgreed(null); }
+    else if (m) (l.build ? addBuild(m, l.build, d, l.note) : addLine(m, l.selection, d, l.note));
     // After a + / − (or removing a line) in the Bag, push the page down so the Total stays visible above the bottom nav.
     window.setTimeout(() => document.getElementById("bag-total")?.scrollIntoView({ behavior: "smooth", block: "nearest" }), 80);
   };
@@ -1018,6 +1057,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
   const [tabCfg, setTabCfg] = useState<{ tabService: boolean } | null>(null);
   useEffect(() => { void fetch(`/api/shop/tab/settings${info.outletId ? `?outlet=${encodeURIComponent(info.outletId)}` : ""}`).then((r) => (r.ok ? r.json() : null)).then(setTabCfg).catch(() => undefined); }, [info.outletId]);
   const tabMode = !!tabCfg?.tabService && dine && !!spot;
+  useEffect(() => { if (tabMode) setBag((cur) => (cur.some((l) => l.channelId) ? backToOrder(cur) : cur)); }, [tabMode]);
   const memberToken = member ? localStorage.getItem(LS_MEMBER) : null;
   const tab = useTab(info.outletId, spot, tabMode, memberToken);
   const [joining, setJoining] = useState(false);
@@ -1134,7 +1174,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
       .map((s) => ({ part: s.pack.part, of: s.item ? `${s.item}: ` : "", name: s.pack.name, fixed: !!s.pack.fixed, qty: s.qty, units: packUnits(s), own: ownUnits(s), cents: packCents({ qty: s.qty, pack: s.pack }) }));
   const setOwn = (l: BagLine, part: string | undefined, n: number) => { setBag((cur) => cur.map((x) => (x.key !== l.key ? x : part ? { ...x, ownParts: { ...x.ownParts, [part]: Math.max(0, n) } } : { ...x, own: Math.max(0, Math.min(x.qty, n)) || undefined }))); setAgreed(null); };
   const lineView = (l: BagLine) => {
-    const m = byId.get(l.productId);
+    const m = entryOf(l);
     if (m && l.build && hasBuilder(m.builder)) {
       const pb = priceBuild(m.builder, l.build, m.priceCents);
       if (!pb.ok) return null;
@@ -1738,6 +1778,8 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
                     )}
                   </Fragment>
                 ))}
+                {l.channelId ? <p className="bag-desc"><b>{t("takeAway", takeCh?.name ?? "Take away")}</b> · <button className="shop-link" onClick={() => setLineChannel(l, undefined)}>{tx("Have it here instead")}</button></p>
+                  : takeCh && !tabMode && takeById.has(l.productId) && !takeById.get(l.productId)!.soldOut && <p className="bag-desc"><button className="shop-link" onClick={() => setLineChannel(l, takeCh.id)}>{tx("Take away this item")}</button></p>}
                 <button className="shop-link bag-remove" aria-label={`${tx("Remove")} ${v.m.name}`} onClick={() => removeLine(l)}>{tx("Remove")}</button>
               </div>
               <div className="sc-act sc-act-col"><button className="sc-edit" aria-label={`Edit ${v.m.name}`} onClick={() => setEditing(l)}>{t("edit", "Edit")}</button><span className="sc-step"><button className="minus" aria-label={`Fewer ${v.m.name}`} onClick={() => bump(l, -1)}>−</button><b>{l.qty}</b><button className="plus" aria-label={`More ${v.m.name}`} onClick={() => bump(l, 1)}>+</button></span></div>
@@ -2035,8 +2077,8 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
           onAdd={(sel, note) => { addLine(picking, sel, 1, note); setPicking(null); }}
         />
       )}
-      {editing && byId.get(editing.productId) && (() => {
-        const em = byId.get(editing.productId)!;
+      {editing && entryOf(editing) && (() => {
+        const em = entryOf(editing)!;
         if (editing.build && hasBuilder(em.builder)) {
           return (
             <BuilderSheet

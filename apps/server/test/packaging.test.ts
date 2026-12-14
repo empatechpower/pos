@@ -169,4 +169,28 @@ describe("take-away packaging on the server", () => {
     expect((await save({ ...saved, target: { exceptProductIds: ["nothing-here"] } })).status).toBe(400);
     expect((await call(`/api/catalog/promotions/${saved.id}`, { method: "DELETE", staff: owner })).status).toBe(200);
   });
+  it("one item of a dine-in order can be take-away: it alone gets the container and no service charge; other mixes are refused", async () => {
+    const r = await order("dine-in", [{ productId: laksa, qty: 1 }, { productId: laksa, qty: 1, channelId: "take-away" }]);
+    expect(r.status).toBe(200);
+    expect(r.json.totalCents).toBe(648 + 600 + 30); // dine-in: the item and its service charge; take-away: the item and its container
+    const lines = (await stateOf(r.json.orderId)).lines;
+    expect(lines.map((l) => [!!l.pack, l.serviceCharge])).toEqual([[false, undefined], [true, false]]);
+    const back = await order("take-away", [{ productId: laksa, qty: 1, channelId: "dine-in" }]);
+    expect(back.status).toBe(400);
+    expect(back.json.error).toBe("item_order_type_not_allowed");
+    expect((await order("dine-in", [{ productId: laksa, qty: 1, channelId: "nowhere" }])).status).toBe(400);
+  });
+  it("packaging is the shop's choice for each order type: off on take-away drops the container, on for dine-in adds it", async () => {
+    const chs = (await call("/api/catalog")).json.channels as any[];
+    const ta = chs.find((c) => c.id === "take-away"), dine = chs.find((c) => c.id === "dine-in");
+    expect((await call("/api/catalog/channels", { body: { ...ta, packaging: false }, staff: owner })).status).toBe(200);
+    expect((await order("take-away", [{ productId: laksa, qty: 1 }])).json.totalCents).toBe(600);
+    expect((await call("/api/catalog/channels", { body: { ...dine, packaging: true }, staff: owner })).status).toBe(200);
+    expect((await order("dine-in", [{ productId: laksa, qty: 1 }])).json.totalCents).toBe(648 + 30 + 2); // the item, its container, and service charge on both
+    // Saving an order type without naming the choice keeps it.
+    await call("/api/catalog/channels", { body: { id: ta.id, name: ta.name, kind: ta.kind, serviceCharge: ta.serviceCharge, active: true }, staff: owner });
+    expect(((await call("/api/catalog")).json.channels as any[]).find((c) => c.id === "take-away").packaging).toBe(false);
+    await call("/api/catalog/channels", { body: { ...ta, packaging: true }, staff: owner });
+    await call("/api/catalog/channels", { body: { ...dine, packaging: false }, staff: owner });
+  });
 });

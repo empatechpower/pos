@@ -1707,11 +1707,11 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       return changed(req, reply, "pricebook.clone", () => cat.clonePricebook(name, { fromPricebookId: req.params.id, kind: req.body?.kind }));
     });
 
-    app.post<{ Body: { id?: string; name?: string; kind?: ChannelKind; serviceCharge?: boolean; active?: boolean; commission?: { ratePct?: number } | null } }>("/api/catalog/channels", manage, async (req, reply) => {
+    app.post<{ Body: { id?: string; name?: string; kind?: ChannelKind; serviceCharge?: boolean; active?: boolean; packaging?: boolean; commission?: { ratePct?: number } | null } }>("/api/catalog/channels", manage, async (req, reply) => {
       const b = req.body ?? {};
       if (!b.name?.trim() || !b.kind || !KINDS.includes(b.kind)) return bad(reply, "name and a valid kind are required");
       return changed(req, reply, "channel", () =>
-        cat.upsertChannel({ id: b.id, name: b.name!.trim(), kind: b.kind!, serviceCharge: !!b.serviceCharge, active: b.active !== false, ...(b.commission === null ? { commission: null } : b.commission && typeof b.commission.ratePct === "number" ? { commission: { ratePct: b.commission.ratePct } } : {}) }),
+        cat.upsertChannel({ id: b.id, name: b.name!.trim(), kind: b.kind!, serviceCharge: !!b.serviceCharge, active: b.active !== false, ...(typeof b.packaging === "boolean" ? { packaging: b.packaging } : {}), ...(b.commission === null ? { commission: null } : b.commission && typeof b.commission.ratePct === "number" ? { commission: { ratePct: b.commission.ratePct } } : {}) }),
       );
     });
 
