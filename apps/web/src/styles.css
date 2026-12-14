@@ -811,3 +811,13 @@ html.training-on body { box-shadow: inset 0 0 0 5px #c62828; }
 
 /* A subcategory's heading inside a category, on the customer menu. */
 .shop .subcat-head { grid-column: 1 / -1; width: 100%; margin: 10px 2px 0; font-size: 14px; line-height: 19px; font-weight: 700; color: #6d5c4a; }
+
+/* The discount box at the till: each field on its own line, full width, with room to tap. */
+.discount-sheet .seg { margin-bottom: 14px; }
+.discount-sheet label.field { display: flex; flex-direction: column; gap: 6px; margin: 0 0 12px; font-size: 14px; font-weight: 500; text-align: left; flex: 1 1 0; min-width: 0; }
+.discount-sheet label.field input, .discount-sheet label.field select { width: 100%; box-sizing: border-box; padding: 10px 12px; border: 1px solid #c9c2b6; border-radius: 10px; font: inherit; font-size: 16px; background: #fff; color: inherit; }
+.discount-sheet label.field input[readonly] { background: #f3efe8; }
+.discount-sheet .muted { margin: -4px 0 12px; font-size: 13px; text-align: left; }
+.discount-sheet .row { display: flex; gap: 10px; margin-top: 4px; }
+.discount-sheet .row button { min-height: 44px; padding: 0 20px; }
+.discount-sheet .seg button:disabled { opacity: .4; }

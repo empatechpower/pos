@@ -25,7 +25,6 @@ export function DiscountPolicyPanel() {
     <div style={{ marginTop: 24 }}>
       <h3>Discounts and price changes</h3>
       <p className="muted">What a cashier may take off alone. Anything above this needs a manager's code and PIN at the till. Managers and owners are not limited. Every discount records who gave it, who approved it and why.</p>
-      {msg && <div className="flash">{msg}</div>}
       <div className="row">
         <label className="field">Cashier may give up to (% off)<input inputMode="numeric" value={pct} onChange={(e) => setPct(e.target.value.replace(/\D/g, ""))} /></label>
         <label className="field">or up to (S$ off)<input inputMode="decimal" value={amt} onChange={(e) => setAmt(e.target.value.replace(/[^\d.]/g, ""))} /></label>
@@ -41,7 +40,7 @@ export function DiscountPolicyPanel() {
         <textarea aria-label="Cancel reasons" rows={4} value={cancels} placeholder={"Wrong order\nCustomer left\nDuplicate"} onChange={(e) => setCancels(e.target.value)} />
       </label>
       <p className="muted">Asked for whenever a ticket is cancelled (Void Order) or a held order is discarded, and recorded with who did it. "Other" (typed) is always offered last. Leave it empty to use the built-in list.</p>
-      <div className="row"><button className="primary sm" onClick={() => void save()}>Save</button></div>
+      <div className="row"><button className="primary sm" onClick={() => { setMsg(""); void save(); }}>Save</button>{msg && <span role="status" style={{ marginLeft: 10 }}>{msg}</span>}</div>
     </div>
   );
 }

@@ -31,6 +31,9 @@ export function DiscountSheet({ target, onApply, onClose }: { target: { scope: "
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
   useEffect(() => { void loadDiscountPolicy().then(setPolicy); }, []);
+  // A set discount (a reason the shop gave a percentage, "EV10 = 10%"): choosing it is that percentage, nothing to type.
+  const set = policy.fixed?.[why];
+  useEffect(() => { if (set) { setKind("percent"); setVal(String(set)); } else setVal(""); }, [why, set]);
   if (!staff) return null;
 
   const raw = Number(val);
@@ -55,15 +58,15 @@ export function DiscountSheet({ target, onApply, onClose }: { target: { scope: "
 
   return (
     <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,.55)", display: "grid", placeItems: "center", zIndex: 60 }}>
-      <div style={{ background: "var(--bg, #fff)", color: "var(--fg, #111)", borderRadius: 14, padding: 20, width: "min(94vw, 440px)" }}>
+      <div className="discount-sheet" style={{ background: "var(--bg, #fff)", color: "var(--fg, #111)", borderRadius: 14, padding: 20, width: "min(94vw, 440px)" }}>
         <h3 style={{ marginTop: 0 }}>{target.scope === "line" ? `Discount or price · ${target.name}` : "Discount the whole bill"}</h3>
         <div className="seg" role="tablist">
           <button className={kind === "percent" ? "on" : ""} onClick={() => setKind("percent")}>% off</button>
-          <button className={kind === "amount" ? "on" : ""} onClick={() => setKind("amount")}>S$ off</button>
-          {target.scope === "line" && <button className={kind === "price" ? "on" : ""} onClick={() => setKind("price")}>Set price</button>}
+          <button className={kind === "amount" ? "on" : ""} disabled={!!set} onClick={() => setKind("amount")}>S$ off</button>
+          {target.scope === "line" && <button className={kind === "price" ? "on" : ""} disabled={!!set} onClick={() => setKind("price")}>Set price</button>}
         </div>
         <label className="field">{kind === "percent" ? "Percent (1 to 100)" : kind === "amount" ? "Amount off (S$)" : "New price for one (S$)"}
-          <input autoFocus inputMode="decimal" value={val} onChange={(e) => setVal(e.target.value.replace(/[^\d.]/g, ""))} />
+          <input autoFocus inputMode="decimal" value={val} readOnly={!!set} onChange={(e) => setVal(e.target.value.replace(/[^\d.]/g, ""))} />
         </label>
         {kind !== "price" && val !== "" && <p className="muted">Takes off {formatMoney(off)} of {formatMoney(base)}.</p>}
         <label className="field">Why
