@@ -104,6 +104,9 @@ const deviceToken = (req: FastifyRequest) => {
   return Array.isArray(h) ? h[0] : h;
 };
 
+/** An email address with most of the name hidden, for screens and the audit log: "jo***@gmail.com". */
+export const maskEmail = (email: string): string => { const at = email.lastIndexOf("@"); return at < 1 ? "***" : `${email.slice(0, Math.min(2, at))}***${email.slice(at)}`; };
+
 export async function buildApp({ config, store, db, catalog, catalogAdmin, print, logger = true, trustProxy = false, integrations, now, alertMailbox, alertWatchMs, gmailPushTopic, gmailPushLog, mailboxCheckMs, imapFactory, env = process.env, platform, rewardsAllowed: rewardsAtStart = true, slipReader }: Deps) {
   const app = Fastify({ logger, trustProxy });
   // Logo uploads arrive as raw image bytes.
@@ -2112,7 +2115,41 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       const outletId = (await store.outletOfOrder?.(req.params.id)) ?? undefined;
       if (outletId && !outletAllowed(await visibleOutletIds(db, merchantId, req.staff!), outletId)) return reply.code(403).send({ error: "outside_your_scope" });
       const doc = receipt(order, config, await printCtxFor(order, outletId), { printModifiers: req.query.modifiers === "1" });
-      return { text: plainText(doc, 42).join("\n") };
+      // Whether the receipt can also be emailed from here, and the member's own address (partly hidden) when the order has one.
+      const memberEmail = integrations?.mail && order.memberId ? (await members?.byId(order.memberId))?.email ?? null : null;
+      return { text: plainText(doc, 42).join("\n"), email: { ready: !!integrations?.mail, ...(memberEmail ? { member: maskEmail(memberEmail) } : {}) } };
+    });
+
+    /**
+     * The receipt by email (Kickoff C6.11: print / email / the customer's own page). To the address the cashier types, or, with none
+     * typed, to the email on the member's account. Nothing is charged or printed. The address is not kept: the audit log records who
+     * sent it and the address partly hidden. At most three per order, so a till cannot be used to send mail over and over.
+     */
+    app.post<{ Params: { id: string }; Body: { to?: string; modifiers?: boolean } }>("/api/orders/:id/receipt/email", { preHandler: needs("print.reprint") }, async (req, reply) => {
+      if (!integrations?.mail) return reply.code(409).send({ error: "mail_not_set_up" });
+      const order = reduceOrder(req.params.id, await store.eventsForOrder(req.params.id));
+      if (!order) return reply.code(404).send({ error: "order_not_found" });
+      const outletId = (await store.outletOfOrder?.(req.params.id)) ?? undefined;
+      if (outletId && !outletAllowed(await visibleOutletIds(db, merchantId, req.staff!), outletId)) return reply.code(403).send({ error: "outside_your_scope" });
+      if (order.onTab || (!order.voided && !isFullyPaid(order, config))) return reply.code(409).send({ error: "not_paid" });
+      const typed = String(req.body?.to ?? "").trim().toLowerCase();
+      const to = typed || (order.memberId ? (await members?.byId(order.memberId))?.email ?? "" : "");
+      if (!to) return reply.code(400).send({ error: "email_required" });
+      if (to.length > 254 || !/^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;.]{2,}$/.test(to)) return reply.code(400).send({ error: "bad_email" });
+      const sent = Number((await db.query("SELECT count(*)::int AS n FROM audit_log WHERE merchant_id=$1 AND action='receipt.emailed' AND detail->>'orderId'=$2", [merchantId, order.orderId])).rows[0].n);
+      if (sent >= 3) return reply.code(429).send({ error: "sent_too_often" });
+      const ctx = await printCtxFor(order, outletId);
+      const lines = plainText(receipt(order, config, ctx, { printModifiers: req.body?.modifiers === true }), 42);
+      const esc = (t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      const shop = ctx.merchantName || config.name;
+      const ok = await sendMail(integrations, {
+        to, subject: `Your receipt from ${shop}${order.queueNumber ? ` (${order.queueNumber})` : ""}`,
+        text: lines.join("\n"),
+        html: `<pre style="font:14px/1.4 ui-monospace,Menlo,Consolas,monospace">${esc(lines.join("\n"))}</pre>`,
+      });
+      if (!ok) return reply.code(502).send({ error: "mail_refused" });
+      await audit(db, merchantId, req.staff!.id, "receipt.emailed", { orderId: order.orderId, to: maskEmail(to), toMember: !typed });
+      return { sent: maskEmail(to) };
     });
 
     /** No-sale / change: opens the till without printing anything. Cashiers and up; every use is audited. */

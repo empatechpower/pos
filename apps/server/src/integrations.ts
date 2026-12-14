@@ -156,14 +156,14 @@ export async function createStripeRefund(i: Integrations, o: { paymentIntent: st
 // ---- Email (Resend) ---------------------------------------------------------------------------------
 
 /** Send a plain-text email. False when mail is not set up or the provider refuses; callers never show that to the customer. */
-export async function sendMail(i: Integrations, m: { to: string; subject: string; text: string }): Promise<boolean> {
+export async function sendMail(i: Integrations, m: { to: string; subject: string; text: string; /** The same message laid out for mail programs that show it (a receipt keeps its columns). */ html?: string }): Promise<boolean> {
   if (!i.mail) return false;
   const f = i.fetch ?? fetch;
   try {
     const res = await f("https://api.resend.com/emails", {
       method: "POST",
       headers: { authorization: `Bearer ${i.mail.apiKey}`, "content-type": "application/json" },
-      body: JSON.stringify({ from: i.mail.from, to: [m.to], subject: m.subject, text: m.text }),
+      body: JSON.stringify({ from: i.mail.from, to: [m.to], subject: m.subject, text: m.text, ...(m.html ? { html: m.html } : {}) }),
     });
     return res.ok;
   } catch {

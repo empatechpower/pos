@@ -4,6 +4,7 @@ import { cachedPolicy } from "../discountPolicy";
 import { judgeOffline } from "../offlineVouchers";
 import { VOUCHER_MESSAGES, formatMoney } from "@pos/core";
 import { ProtoDialog } from "../proto/ProtoDialog";
+import { askConfirm, askText } from "../proto/confirm";
 import { staffFetch } from "../auth";
 import { heldSince, type HeldOrder } from "./types";
 
@@ -224,10 +225,43 @@ export function CustomerDialog({ current, info, usePoints, pointsWorthCents, onU
  * Print and New Order under it. The receipt is the server's own (the same text the printer gets); until the order has reached the server, or
  * with no connection, the queue number and the figures stand in for it. Change due stays above the receipt so it is never below the fold.
  */
+/** What the server says about emailing a receipt: whether mail is set up, and the member's own address (partly hidden) when there is one. */
+export type ReceiptMail = { ready: boolean; member?: string };
+/**
+ * Email a paid order's receipt: offers the member's own address when the order has one, otherwise asks for an address, and returns
+ * what to tell the cashier, or null when they backed out.
+ */
+export async function emailReceipt(orderId: string, mail: ReceiptMail, modifiers: boolean): Promise<string | null> {
+  // A member with an address on their account: offer that first. Otherwise, or for another address, the cashier types one.
+  const own = mail.member ? await askConfirm({ title: "Email the receipt", message: `Send it to the member's own address (${mail.member})?`, ok: "Send", cancel: "Another address" }) : false;
+  let to = "";
+  if (!own) {
+    const typed = await askText({ title: "Email the receipt", message: "Type the customer's email address. It is used for this receipt only and is not kept.", label: "Email address", ok: "Send" });
+    if (typed === null) return null;
+    to = typed.trim();
+  }
+  const r = await staffFetch(`/api/orders/${orderId}/receipt/email`, { body: { ...(to ? { to } : {}), ...(modifiers ? { modifiers: true } : {}) } });
+  if ("problem" in r) return r.problem;
+  const j = (await r.res.json().catch(() => ({}))) as { error?: string; sent?: string };
+  if (r.res.ok) return `Receipt emailed to ${j.sent ?? "the customer"}.`;
+  const why: Record<string, string> = {
+    bad_email: "That email address does not look right. Check it and try again.",
+    email_required: "Type an email address first.",
+    not_paid: "This order is not paid yet, so there is no receipt to send.",
+    sent_too_often: "This receipt has already been emailed three times.",
+    mail_not_set_up: "Email is not set up for this shop.",
+    mail_refused: "The email could not be sent. Check the address, or print the receipt instead.",
+    order_not_found: "The server doesn't have this order yet. Wait a moment, then try again.",
+    outside_your_scope: "That order belongs to another outlet.",
+  };
+  return why[j.error ?? ""] ?? (r.res.status === 403 ? "This account is not allowed to send receipts." : "Could not send the email.");
+}
+
 export function DoneDialog({ orderId, queue, changeCents, totalCents, onClose }: { orderId?: string; queue?: string; changeCents: number; totalCents: number; onClose: () => void }) {
   const [mods, setMods] = useState(false);
   const [text, setText] = useState<string | null>(null);
   const [msg, setMsg] = useState("");
+  const [mail, setMail] = useState<ReceiptMail | undefined>();
   useEffect(() => {
     if (!orderId) return;
     let live = true, tries = 0, fresh = 0;
@@ -236,7 +270,9 @@ export function DoneDialog({ orderId, queue, changeCents, totalCents, onClose }:
       const r = await staffFetch(`/api/orders/${orderId}/receipt${mods ? "?modifiers=1" : ""}`);
       if (!live) return;
       if ("res" in r && r.res.ok) {
-        setText(((await r.res.json()) as { text: string }).text);
+        const j = (await r.res.json()) as { text: string; email?: ReceiptMail };
+        setText(j.text);
+        setMail(j.email);
         // The last payment may reach the server a moment after the order did (a split bill's final check, a table settled later):
         // look again twice, so the receipt shown is the finished one.
         if (++fresh <= 2) setTimeout(() => void ask(), fresh === 1 ? 2500 : 5000);
@@ -272,6 +308,7 @@ export function DoneDialog({ orderId, queue, changeCents, totalCents, onClose }:
         <div className="actions">
           <button disabled={!orderId} onClick={() => setMods((m) => !m)}>Print modifiers: {mods ? "On" : "Off"}</button>
           <button disabled={!orderId} onClick={() => void print()}>Print</button>
+          {orderId && mail?.ready && <button onClick={() => void emailReceipt(orderId, mail, mods).then((m) => m && setMsg(m))}>Email</button>}
           <button className="primary" autoFocus onClick={onClose}>New Order</button>
         </div>
       </ProtoDialog>

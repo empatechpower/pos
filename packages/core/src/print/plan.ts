@@ -3,7 +3,7 @@ import { isFullyPaid, lineFired, visibleToKitchen, type OrderLine, type OrderSta
 import { splitComboLine } from "../options.js";
 import { hasPack } from "../packaging.js";
 import type { Doc, Label } from "./doc.js";
-import { itemLabel, kitchenCuts, kitchenTicket, noteSlip, packSlip, receipt, unitLines, withDrawer, type CutMode, type PrintContext } from "./templates.js";
+import { cancelSlip, itemLabel, kitchenCuts, kitchenTicket, noteSlip, packSlip, receipt, unitLines, withDrawer, type CutMode, type PrintContext } from "./templates.js";
 
 /**
  * What an order needs printed, worked out in one place. The server uses it for every order; a till uses the same rules to print by
@@ -66,6 +66,8 @@ export function planOrderPrints(order: OrderState, targets: readonly PrintTarget
     }
   }
 
+  planCancelSlips(order, targets, x, jobs, marks);
+
   if (visibleToKitchen(order, x.config) && order.stage !== "completed" && order.stage !== "cancelled") {
     for (const docType of ["kitchen", "label"] as const) {
       const mine = targets.filter((t) => t.roles.includes(docType));
@@ -124,7 +126,49 @@ export function planOrderPrints(order: OrderState, targets: readonly PrintTarget
       for (const id of claimed) marks.push({ docType, lineId: id });
       if (docType === "kitchen") for (const l of order.lines.filter((x) => claimed.has(x.lineId)).flatMap(splitComboLine)) if (hasPack(l)) marks.push({ docType, lineId: packMark(l) });
       if (noteMark && claimed.size) marks.push({ docType, lineId: noteMark });
+      // How many of each the kitchen was told to make, so a later cancellation can say how many to stop.
+      if (docType === "kitchen") for (const l of order.lines) if (claimed.has(l.lineId)) marks.push({ docType, lineId: qtyMark(l.lineId, l.qty) });
     }
   }
   return { jobs, marks };
+}
+
+const qtyMark = (lineId: string, qty: number) => `qty:${lineId}:${qty}`;
+
+/**
+ * The kitchen printer is told when something it already printed is no longer wanted: the order was voided or cancelled, an item was
+ * voided or removed, or its quantity went down. (A kitchen screen simply drops it; a kitchen with only a printer would go on cooking.)
+ * Each slip goes to the printers that printed the item. Nothing is printed for an order that was finished before it was voided (a
+ * refund of food already eaten), nor for one merged into another table, whose items carry on there.
+ */
+function planCancelSlips(order: OrderState, targets: readonly PrintTarget[], x: PlanInput, jobs: PlannedJob[], marks: PrintPlan["marks"]): void {
+  const mine = targets.filter((t) => t.roles.includes("kitchen"));
+  const sent = x.sent.kitchen;
+  if (!mine.length || !sent.size || order.mergedInto) return;
+  const whole = !!order.voided || order.stage === "cancelled";
+  if (order.voided && order.closedAt !== undefined && order.closedAt < order.voided.at) return;
+  const gone: OrderLine[] = [];
+  const told: string[] = [];
+  for (const l of order.lines) {
+    if (!sent.has(l.lineId) || l.carried) continue;
+    // A voided line keeps the quantity it had; a voided order leaves its lines as they were.
+    const now = whole ? 0 : l.qty;
+    const before = [...sent].filter((m) => m.startsWith(`qty:${l.lineId}:`)).map((m) => Number(m.slice(m.lastIndexOf(":") + 1))).filter(Number.isFinite);
+    let believed: number;
+    if (before.length) believed = Math.min(...before);
+    // Sent before quantities were kept: only a full cancellation can be told, with the quantity when it is known (0 = not known).
+    else if (now > 0) continue;
+    else believed = l.voided?.qty ?? (whole ? l.qty : 0);
+    if (before.length && now >= believed) continue;
+    gone.push({ ...l, qty: Math.max(0, believed - now) });
+    told.push(qtyMark(l.lineId, now));
+  }
+  if (!gone.length) return;
+  const parts = gone.flatMap((l) => (l.qty > 0 ? splitComboLine(l) : [l]));
+  const specific = mine.filter((t) => t.categories.length);
+  for (const t of mine) {
+    const part = t.categories.length ? parts.filter((l) => t.categories.includes(x.categoryOf(l.productId))) : parts.filter((l) => !specific.some((sp) => sp.categories.includes(x.categoryOf(l.productId))));
+    if (part.length) jobs.push({ printerId: t.id, docType: "kitchen", key: `kitchen:${order.orderId}:${t.id}:cancel:${x.hash(told.slice().sort().join(","))}`, doc: cancelSlip(order, part, x.print, { showQueue: t.showQueue, whole }) });
+  }
+  for (const m of told) marks.push({ docType: "kitchen", lineId: m });
 }

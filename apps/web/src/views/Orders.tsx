@@ -8,6 +8,7 @@ import { record } from "../db";
 import { go, queryParams } from "../nav";
 import { logView } from "../orderViews";
 import { ProtoModal } from "../proto/ProtoDialog";
+import { emailReceipt, type ReceiptMail } from "../till/Dialogs";
 
 const timeOf = (ms: number) => new Date(ms).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", timeZone: "Asia/Singapore" });
 const DAY = 86_400_000;
@@ -52,11 +53,11 @@ export function Orders({ config }: { config: BusinessConfig }) {
   const [limit, setLimit] = useState(40);
   /** "Print modifiers" is off every time (TengSern, Q46): a receipt shows the item and its price; the choices print only when asked for. */
   const [mods, setMods] = useState(false);
-  const [preview, setPreview] = useState<null | { id: string; text: string }>(null);
+  const [preview, setPreview] = useState<null | { id: string; text: string; email?: ReceiptMail }>(null);
   async function showReceipt(id: string, withMods = mods) {
     logView(id, "Orders");
     const r = await staffFetch(`/api/orders/${id}/receipt${withMods ? "?modifiers=1" : ""}`);
-    if ("res" in r && r.res.ok) setPreview({ id, text: ((await r.res.json()) as { text: string }).text });
+    if ("res" in r && r.res.ok) setPreview({ id, ...((await r.res.json()) as { text: string; email?: ReceiptMail }) });
     else setMsg("The server does not have that order yet. Wait for it to sync, then try again.");
   }
   const now = Date.now();
@@ -172,6 +173,7 @@ export function Orders({ config }: { config: BusinessConfig }) {
           <div className="actions">
             <button onClick={() => { setMods((m) => !m); void showReceipt(preview.id, !mods); }}>Print modifiers: {mods ? "On" : "Off"}</button>
             <button onClick={() => void reprint(preview.id, "receipt").then(() => setPreview(null))}>Print</button>
+            {preview.email?.ready && <button onClick={() => void emailReceipt(preview.id, preview.email!, mods).then((m) => { if (m) { setMsg(m); setPreview(null); } })}>Email</button>}
             <button className="primary" onClick={() => setPreview(null)}>Close</button>
           </div>
         </ProtoModal>

@@ -366,6 +366,25 @@ export function noteSlip(order: OrderState, ctx: PrintContext, opts: { showQueue
   return { blocks: b };
 }
 
+/**
+ * A small slip for the kitchen when something it was already sent is no longer wanted: the whole order, an item, or some of an item.
+ * `lines` carry the quantity to stop making (0 = how many is not known: stop all of it).
+ */
+export function cancelSlip(order: OrderState, lines: readonly OrderLine[], ctx: PrintContext, opts: { showQueue?: boolean; whole?: boolean } = {}): Doc {
+  const b: Block[] = [{ t: "text", text: opts.whole ? "ORDER CANCELLED" : "ITEM CANCELLED", align: "center", bold: true, size: 2 }];
+  if (opts.showQueue !== false) b.push({ t: "text", text: order.queueNumber ?? "-", align: "center", bold: true, size: 3 });
+  b.push({ t: "text", text: where(order), align: "center", bold: true, size: 2 });
+  if (order.customerName) b.push({ t: "text", text: order.customerName, align: "center", bold: true });
+  b.push({ t: "rule" }, { t: "text", text: "DO NOT MAKE:", bold: true });
+  for (const l of lines) {
+    b.push({ t: "text", text: l.qty > 0 ? `${l.qty} x ${l.name}` : `ALL ${l.name}`, bold: true, size: 2 });
+    if (l.build) for (const o of buildTicketLines(l.build, false, formatMoney)) b.push({ t: "text", text: o.startsWith("  ") ? `- ${o.trim()}` : o, size: 1.4 });
+    else for (const o of optionLines(l.options).filter((x) => !x.startsWith("Note: "))) b.push({ t: "text", text: `- ${o}`, size: 1.4 });
+  }
+  b.push({ t: "rule" }, { t: "text", text: printedAt(ctx.now, ctx.timeZone) }, { t: "feed", n: 3 }, { t: "cut" });
+  return { blocks: b };
+}
+
 export type CutMode = "grouped" | "unit" | "category";
 export interface Cut {
   /** What is printed on this cut. */

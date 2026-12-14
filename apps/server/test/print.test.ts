@@ -160,6 +160,50 @@ describe("what gets queued, and when", () => {
     expect((await call("/api/orders/nope/receipt", { staff: mgr, device: till.token })).status).toBe(404);
   });
 
+  it("a paid order's receipt can be emailed: only where mail is set up, to a real-looking address, three times at most, and audited", async () => {
+    const o = orderEvents([{ id: "kopi", name: "Coffee", qty: 1 }], { queue: "A141", pay: "cash" });
+    const unpaid = orderEvents([{ id: "kopi", name: "Coffee", qty: 1 }], { queue: "A142" });
+    await push([...o.events, ...unpaid.events]);
+    // This server has no mail set up: the till is told so, and nothing is sent.
+    expect((await call(`/api/orders/${o.orderId}/receipt`, { staff: mgr, device: till.token })).json.email).toEqual({ ready: false });
+    expect((await call(`/api/orders/${o.orderId}/receipt/email`, { body: { to: "amy@example.com" }, staff: mgr, device: till.token })).json.error).toBe("mail_not_set_up");
+    const mails: Array<{ to: string[]; subject: string; text: string; html?: string }> = [];
+    let refuse = false;
+    const fakeFetch = (async (_url: unknown, init?: { body?: string }) => { if (refuse) return { ok: false } as Response; mails.push(JSON.parse(init!.body!)); return { ok: true } as Response; }) as typeof fetch;
+    const mailed = await buildApp({ config: PRESETS.fastServe("bp", "Bailey & Patch", "EV"), db, logger: false, store: new PgEventStore(db, "bp", "EV"), catalog: new PgCatalogStore(db, "bp"), print: queue(), integrations: { publicUrl: "https://shop.example", mail: { apiKey: "re_key", from: "Shop <orders@shop.example>" }, fetch: fakeFetch } });
+    await mailed.listen({ port: 0, host: "127.0.0.1" });
+    try {
+      const root = `http://127.0.0.1:${(mailed.server.address() as { port: number }).port}`;
+      const send = (id: string, body: object, staff = cashier) => call(`/api/orders/${id}/receipt/email`, { body, staff, device: till.token, root });
+      expect((await call(`/api/orders/${o.orderId}/receipt`, { staff: mgr, device: till.token, root })).json.email).toEqual({ ready: true });
+      expect((await send(o.orderId, {})).json.error).toBe("email_required");
+      expect((await send(o.orderId, { to: "not an address" })).json.error).toBe("bad_email");
+      expect((await send(o.orderId, { to: "a@b.com, c@d.com" })).json.error).toBe("bad_email");
+      expect((await send(unpaid.orderId, { to: "amy@example.com" })).json.error).toBe("not_paid");
+      expect((await send("no-such-order", { to: "amy@example.com" })).status).toBe(404);
+      refuse = true;
+      expect((await send(o.orderId, { to: "amy@example.com" })).json.error).toBe("mail_refused");
+      refuse = false;
+      expect(mails).toHaveLength(0);
+      const ok = await send(o.orderId, { to: " Amy@Example.com " });
+      expect(ok.json).toEqual({ sent: "am***@example.com" });
+      expect(mails[0]!.to).toEqual(["amy@example.com"]);
+      expect(mails[0]!.subject).toContain("A141");
+      expect(mails[0]!.text).toContain("COFFEE");
+      expect(mails[0]!.html).toContain("<pre");
+      await send(o.orderId, { to: "amy@example.com" });
+      await send(o.orderId, { to: "amy@example.com" });
+      expect((await send(o.orderId, { to: "amy@example.com" })).status).toBe(429);
+      expect(mails).toHaveLength(3);
+      const log = (await db.query("SELECT detail FROM audit_log WHERE merchant_id='bp' AND action='receipt.emailed' AND detail->>'orderId'=$1", [o.orderId])).rows;
+      expect(log).toHaveLength(3);
+      // The address itself is never kept.
+      expect(JSON.stringify(log)).not.toContain("amy@");
+    } finally {
+      await mailed.close();
+    }
+  });
+
   it("prints a guest check for the bill or one check of a split, says it is not a receipt, and refuses what it does not know", async () => {
     const o = orderEvents([{ id: "kopi", name: "Coffee", qty: 2 }], { queue: "A150" });
     await push([...o.events, o.mk({ type: "SplitCreated", method: "even", checks: [{ id: "chk1", totalCents: 200 }, { id: "chk2", totalCents: 200 }] })]);
@@ -293,6 +337,28 @@ describe("restaurant tabs", () => {
     expect(texts.filter((t) => t.includes("NOTE UPDATED"))).toHaveLength(2);
     expect(texts.some((t) => t.includes("NOTE REMOVED"))).toBe(true);
     expect(texts.some((t) => t.includes("Allergy: nuts") && t.includes("Nasi Lemak") && !t.includes("NOTE UPDATED"))).toBe(true);
+  });
+
+  it("an item, some of an item, or the whole order cancelled after it was sent: the kitchen printer gets one slip each time", async () => {
+    const o = orderEvents([{ id: "nasi-lemak", name: "Nasi Lemak", qty: 3 }], { queue: "A215" });
+    await push([...o.events, o.mk({ type: "ItemAdded", lineId: "tea-c", productId: "teh", name: "Milk Tea", unitCents: 240, qty: 1 })], baseR);
+    const kitchen = async () => (await jobsFor(o.orderId)).filter((j) => j.doc_type === "kitchen");
+    const first = (await kitchen()).length;
+    const food = o.events.find((e) => e.type === "ItemAdded").lineId as string;
+    await push([o.mk({ type: "ItemQtySet", lineId: food, qty: 2 })], baseR);
+    expect(await kitchen()).toHaveLength(first + 1);
+    await push([o.mk({ type: "LineVoided", lineId: "tea-c", reason: "Changed mind", approvedBy: "m", approvedByName: "Mia" })], baseR);
+    expect(await kitchen()).toHaveLength(first + 2);
+    await push([o.mk({ type: "OrderVoided", reason: "Walked out", approvedBy: "m", approvedByName: "Mia" })], baseR);
+    expect(await kitchen()).toHaveLength(first + 3);
+    await push([o.mk({ type: "OrderNoted", note: "late" })], baseR);
+    expect(await kitchen()).toHaveLength(first + 3);
+    const { got, send } = capture();
+    await agent(send);
+    const texts = got.map((g) => g.text);
+    expect(texts.some((t) => t.includes("ITEM CANCELLED") && t.includes("1 x Nasi Lemak") && !t.includes("Milk Tea"))).toBe(true);
+    expect(texts.some((t) => t.includes("ITEM CANCELLED") && t.includes("1 x Milk Tea"))).toBe(true);
+    expect(texts.some((t) => t.includes("ORDER CANCELLED") && t.includes("2 x Nasi Lemak") && !t.includes("Milk Tea"))).toBe(true);
   });
 
   it("prints the receipt only once the tab is settled", async () => {
