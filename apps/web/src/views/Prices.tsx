@@ -286,6 +286,9 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
                 {p.systemManaged ? "Container" : isCombo(p.options) && p.setPackaging === "parts" ? "Packed: parts' own" : p.packagingProductId ? `Packed: ${catalog.products.find((x) => x.id === p.packagingProductId)?.name ?? "?"}${(p.containersPerUnit ?? 1) > 1 ? ` ×${p.containersPerUnit}` : ""}${isCombo(p.options) && p.setPackaging === "both" ? " + parts'" : ""}` : isCombo(p.options) && p.setPackaging === "both" ? "Packed: parts' own" : "Packaging"}
               </button>
               <button className="secondary sm" title="A copy of this item with everything (options, modifiers, photo, prices in every price list), except its barcode/SKU. You give the new name and price." onClick={() => void clone(p)}>Clone</button>
+              <button className={p.openPrice ? "primary sm" : "secondary sm"} aria-pressed={!!p.openPrice} title="Open price: the item has no price of its own, the cashier types one at each sale. Not sold online or at the kiosk." onClick={() => void send("POST", "products", { id: p.id, name: p.name, category: p.category, openPrice: !p.openPrice }, p.openPrice ? `${p.name} has its own price again.` : `${p.name} is now an open-price item: the cashier types its price at each sale.`)}>
+                {p.openPrice ? "Open price (typed at the till)" : "Open price"}
+              </button>
               <button className={p.byWeight ? "primary sm" : "secondary sm"} aria-pressed={!!p.byWeight} title="Sold by weight: its prices are per kg and the till weighs each sale. Not sold online or at the kiosk." onClick={() => void send("POST", "products", { id: p.id, name: p.name, category: p.category, byWeight: !p.byWeight }, p.byWeight ? `${p.name} is sold by the piece again.` : `${p.name} is now sold by weight: its prices are per kg.`)}>
                 {p.byWeight ? "By weight (per kg)" : "By weight"}
               </button>

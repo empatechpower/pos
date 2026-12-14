@@ -95,7 +95,7 @@ export class PgCatalogStore implements CatalogStore {
     const m = this.merchantId;
     const [meta, products, books, prices, channels, assigns, offs, catNames, zoneRows, zoneOutlets, zoneBooks, overrideRows, changeRows, promoRows, outletDates, taxGroupRows, taxRuleRows, optionPriceRows] = await Promise.all([
       q.query("SELECT version, default_pricebook_id FROM catalog_meta WHERE merchant_id=$1", [m]),
-      q.query("SELECT barcode,id,name,category,subcategory,sold_out,points_exempt,description,alt_name,options,image_version,bcrs,bcrs_units,names,builder,tax_inclusive,tax_group,stock,by_weight,packaging_product_id,containers_per_unit,system_managed,set_packaging,extract(epoch from sell_from)*1000 AS sell_from_ms,extract(epoch from sell_until)*1000 AS sell_until_ms FROM products WHERE merchant_id=$1 ORDER BY sort", [m]),
+      q.query("SELECT barcode,id,name,category,subcategory,sold_out,points_exempt,description,alt_name,options,image_version,bcrs,bcrs_units,names,builder,tax_inclusive,tax_group,stock,by_weight,packaging_product_id,containers_per_unit,system_managed,set_packaging,open_price,extract(epoch from sell_from)*1000 AS sell_from_ms,extract(epoch from sell_until)*1000 AS sell_until_ms FROM products WHERE merchant_id=$1 ORDER BY sort", [m]),
       q.query("SELECT id,name,missing FROM pricebooks WHERE merchant_id=$1 ORDER BY name", [m]),
       q.query("SELECT pricebook_id, product_id, price_cents, member_price_cents FROM pricebook_prices WHERE merchant_id=$1", [m]),
       q.query("SELECT id,name,kind,service_charge,active,commission_rate_pct FROM channels WHERE merchant_id=$1 ORDER BY sort", [m]),
@@ -172,6 +172,7 @@ export class PgCatalogStore implements CatalogStore {
           ...(p.by_weight ? { byWeight: true } : {}),
           ...(p.packaging_product_id ? { packagingProductId: p.packaging_product_id as string, ...(Number(p.containers_per_unit) > 1 ? { containersPerUnit: Number(p.containers_per_unit) } : {}) } : {}),
           ...(p.system_managed ? { systemManaged: true } : {}),
+          ...(p.open_price ? { openPrice: true } : {}),
           ...(setPackagingOf(p.set_packaging) !== "set" ? { setPackaging: setPackagingOf(p.set_packaging) } : {}),
           ...(p.sell_from_ms !== null && p.sell_from_ms !== undefined ? { sellFrom: Number(p.sell_from_ms) } : {}),
           ...(p.sell_until_ms !== null && p.sell_until_ms !== undefined ? { sellUntil: Number(p.sell_until_ms) } : {}),
@@ -584,7 +585,7 @@ export class PgCatalogStore implements CatalogStore {
     });
   }
 
-  upsertProduct(p: { id?: string; name: string; category: string; subcategory?: string | null; soldOut?: boolean; pointsExempt?: boolean; bcrs?: boolean; priceCents?: number; description?: string; altName?: string; names?: Record<string, string>; builder?: BuilderSpec | null; taxInclusive?: boolean | null; taxGroup?: string | null; stock?: ProductStock | null; options?: OptionGroup[]; byWeight?: boolean; bcrsUnits?: number; sellFrom?: number | null; sellUntil?: number | null; /** Take-away packaging: the container this item is packed in (null = none), how many go with one, and whether this product is itself a container. */ packagingProductId?: string | null; containersPerUnit?: number; systemManaged?: boolean; /** A set: its own container, its parts' containers, or both. */ setPackaging?: SetPackaging }) {
+  upsertProduct(p: { id?: string; name: string; category: string; subcategory?: string | null; soldOut?: boolean; pointsExempt?: boolean; bcrs?: boolean; priceCents?: number; description?: string; altName?: string; names?: Record<string, string>; builder?: BuilderSpec | null; taxInclusive?: boolean | null; taxGroup?: string | null; stock?: ProductStock | null; options?: OptionGroup[]; byWeight?: boolean; bcrsUnits?: number; sellFrom?: number | null; sellUntil?: number | null; /** Take-away packaging: the container this item is packed in (null = none), how many go with one, and whether this product is itself a container. */ packagingProductId?: string | null; containersPerUnit?: number; systemManaged?: boolean; /** A set: its own container, its parts' containers, or both. */ setPackaging?: SetPackaging; /** The cashier types the price at each sale. */ openPrice?: boolean }) {
     return this.change(async (c) => {
       const m = this.merchantId;
       const id = p.id ?? shortId("item");
@@ -622,12 +623,13 @@ export class PgCatalogStore implements CatalogStore {
            tax_inclusive = CASE WHEN $20 THEN EXCLUDED.tax_inclusive ELSE products.tax_inclusive END,
            tax_group   = CASE WHEN $22 THEN EXCLUDED.tax_group   ELSE products.tax_group   END,
            stock       = CASE WHEN $24 THEN EXCLUDED.stock       ELSE products.stock       END`,
-        [m, id, p.name, p.category, !!p.soldOut, !!p.pointsExempt, desc, alt, optsGiven && p.options!.length ? JSON.stringify(p.options) : null, descGiven, altGiven, optsGiven, !!(p.bcrs ?? autoBcrs), bcrsGiven, Object.keys(cleanNames).length ? JSON.stringify(cleanNames) : null, namesGiven, p.builder ? JSON.stringify(p.builder) : null, builderGiven, p.taxInclusive ?? null, taxGiven, (p.taxGroup ?? "").trim() || null, groupGiven, p.stock ? JSON.stringify(p.stock) : null, stockGiven],
+        [m, id, p.name, p.category, !!p.soldOut, !!p.pointsExempt, desc, alt, optsGiven && p.options?.length ? JSON.stringify(p.options) : null, descGiven, altGiven, optsGiven, !!(p.bcrs ?? autoBcrs), bcrsGiven, Object.keys(cleanNames).length ? JSON.stringify(cleanNames) : null, namesGiven, p.builder ? JSON.stringify(p.builder) : null, builderGiven, p.taxInclusive ?? null, taxGiven, (p.taxGroup ?? "").trim() || null, groupGiven, p.stock ? JSON.stringify(p.stock) : null, stockGiven],
       );
       // Subcategory: sent = set (blank or null puts the item straight under its category), not sent = left as it is.
       if (p.subcategory !== undefined) await c.query("UPDATE products SET subcategory=$3 WHERE merchant_id=$1 AND id=$2", [m, id, (p.subcategory ?? "").replace(/\s+/g, " ").trim().slice(0, 60) || null]);
       // Sold by weight: sent = set, not sent = left as it is.
       if (p.byWeight !== undefined) await c.query("UPDATE products SET by_weight=$3 WHERE merchant_id=$1 AND id=$2", [m, id, !!p.byWeight]);
+      if (p.openPrice !== undefined) await c.query("UPDATE products SET open_price=$3 WHERE merchant_id=$1 AND id=$2", [m, id, !!p.openPrice]);
       // Containers per item (a 6-pack = 6): sent = set, not sent = left as it is.
       if (p.bcrsUnits !== undefined) {
         if (!Number.isInteger(p.bcrsUnits) || p.bcrsUnits < 1 || p.bcrsUnits > 99) throw new ChangeError("containers per item must be a whole number from 1 to 99");

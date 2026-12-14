@@ -10,8 +10,22 @@ export interface DiscountPolicy {
   cashierMaxAmountCents: number;
   /** Changing a line's price by hand always needs a manager (the safe default). */
   overrideNeedsManager: boolean;
+  /** An open-price item: the highest price a cashier may type alone. Above it a manager approves. */
+  openPriceMaxCents: number;
   /** The shop's own list of reasons a discount can be given for (reason codes). Missing = the built-in list. "Other" is always offered after them. */
   reasons?: string[];
+  /** Reasons that are a set discount: the reason's name and the percentage it always takes off the bill (1 to 100), e.g. "EV10" = 10. A reason not named here asks for the amount. */
+  fixed?: Record<string, number>;
+}
+/** The set percentages, kept only for reasons on the list and only whole numbers from 1 to 100. */
+export function cleanFixed(v: unknown, reasons: readonly string[]): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!v || typeof v !== "object" || Array.isArray(v)) return out;
+  for (const [k, n] of Object.entries(v as Record<string, unknown>)) {
+    const name = reasons.find((r) => r.toLowerCase() === k.replace(/\s+/g, " ").trim().toLowerCase());
+    if (name && Number.isInteger(n) && (n as number) >= 1 && (n as number) <= 100) out[name] = n as number;
+  }
+  return out;
 }
 /** Up to 12 reasons, each a short line; blanks and repeats are dropped. Null when it is not a list of text. */
 export function cleanReasons(v: unknown): string[] | null {
@@ -21,13 +35,13 @@ export function cleanReasons(v: unknown): string[] | null {
   return out.slice(0, 12);
 }
 
-export const DEFAULT_POLICY: DiscountPolicy = { cashierMaxPercent: 10, cashierMaxAmountCents: 500, overrideNeedsManager: true };
+export const DEFAULT_POLICY: DiscountPolicy = { cashierMaxPercent: 10, cashierMaxAmountCents: 500, overrideNeedsManager: true, openPriceMaxCents: 5000 };
 
 export async function loadPolicy(db: Db | null, merchantId: string): Promise<DiscountPolicy> {
   const r = db ? (await db.query("SELECT value FROM merchant_settings WHERE merchant_id=$1 AND key='discounts'", [merchantId])).rows[0] : undefined;
   const v = r?.value ?? {};
   const int = (x: unknown, d: number, max: number) => (Number.isInteger(x) && (x as number) >= 0 ? Math.min(x as number, max) : d);
-  return { cashierMaxPercent: int(v.cashierMaxPercent, DEFAULT_POLICY.cashierMaxPercent, 100), cashierMaxAmountCents: int(v.cashierMaxAmountCents, DEFAULT_POLICY.cashierMaxAmountCents, 1_000_000), overrideNeedsManager: v.overrideNeedsManager === undefined ? DEFAULT_POLICY.overrideNeedsManager : !!v.overrideNeedsManager, ...(cleanReasons(v.reasons)?.length ? { reasons: cleanReasons(v.reasons)! } : {}) };
+  return { cashierMaxPercent: int(v.cashierMaxPercent, DEFAULT_POLICY.cashierMaxPercent, 100), cashierMaxAmountCents: int(v.cashierMaxAmountCents, DEFAULT_POLICY.cashierMaxAmountCents, 1_000_000), overrideNeedsManager: v.overrideNeedsManager === undefined ? DEFAULT_POLICY.overrideNeedsManager : !!v.overrideNeedsManager, openPriceMaxCents: int(v.openPriceMaxCents, DEFAULT_POLICY.openPriceMaxCents, 10_000_000), ...(cleanReasons(v.reasons)?.length ? { reasons: cleanReasons(v.reasons)!, ...(Object.keys(cleanFixed(v.fixed, cleanReasons(v.reasons)!)).length ? { fixed: cleanFixed(v.fixed, cleanReasons(v.reasons)!) } : {}) } : {}) };
 }
 
 /**
@@ -44,7 +58,12 @@ export function registerDiscountPolicy(app: FastifyInstance, d: { db: Db; mercha
     // The list of reasons: sent = replaced (an empty list goes back to the built-in one); not sent = left as it is.
     const reasons = b.reasons === undefined ? (await loadPolicy(db, merchantId)).reasons ?? [] : cleanReasons(b.reasons);
     if (!reasons) return reply.code(400).send({ error: "reasons is a list of short lines of text" });
-    const policy: DiscountPolicy = { cashierMaxPercent: pct, cashierMaxAmountCents: amt, overrideNeedsManager: b.overrideNeedsManager !== false, ...(reasons.length ? { reasons } : {}) };
+    // The set percentages go with the list: sent = replaced; not sent = kept for the reasons still on the list.
+    const fixed = cleanFixed(b.fixed === undefined ? (await loadPolicy(db, merchantId)).fixed : b.fixed, reasons);
+    // The open-price limit: sent = set; not sent = left as it is.
+    const open = b.openPriceMaxCents === undefined ? (await loadPolicy(db, merchantId)).openPriceMaxCents : Number(b.openPriceMaxCents);
+    if (!Number.isInteger(open) || open < 0 || open > 10_000_000) return reply.code(400).send({ error: "limits_not_allowed" });
+    const policy: DiscountPolicy = { cashierMaxPercent: pct, cashierMaxAmountCents: amt, overrideNeedsManager: b.overrideNeedsManager !== false, openPriceMaxCents: open, ...(reasons.length ? { reasons } : {}), ...(Object.keys(fixed).length ? { fixed } : {}) };
     await db.query("INSERT INTO merchant_settings (merchant_id, key, value) VALUES ($1,'discounts',$2::jsonb) ON CONFLICT (merchant_id, key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()", [merchantId, JSON.stringify(policy)]);
     await audit(db, merchantId, req.staff!.id, "settings.discounts", policy);
     return policy;

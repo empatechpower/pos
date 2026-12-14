@@ -4,6 +4,9 @@ import { getSyncStatus } from "../sync";
 import { askConfirm, askText } from "../proto/confirm";
 import { ProtoDialog, ProtoModal } from "../proto/ProtoDialog";
 import { lookOf } from "../looks";
+import { WaffleTill, WaffleDiscounts, type WaffleRow, WaffleRetrieve, WaffleMember } from "../till/WaffleTill";
+import { cachedPolicy, loadDiscountPolicy, needsApproval } from "../discountPolicy";
+import { WaffleOptions } from "../till/WaffleOptions";
 import QRCode from "qrcode";
 import { lineIdOfKey, nameOfKey, packCents, promoShares, qualifies, rekeyLine, rekeyPromos, ownPartsOf, ownUnits, promotionsForBasket, toOrderPromos, weighedPrice, confirmedPaid, formatMoney, formatQueueNumber, newId, nextQueueCounter, orderTotals, splitEqual, priceOrder, fulfilmentOf, checkStanding, paymentKey, paymentLabel, nextCourse, reduceOrder, COURSE_NAMES, menuFor, optionLines, findByBarcode, roundTotal, findOrderByCode, totalsLines, basePriceFor, RECORDED_TENDERS, recordedTender, comboSaving, isCombo, priceRange, resolveOptions, staffDiscountCents, feeCentsOf, type StaffDiscount, type BusinessConfig, type ChosenOption, type ChosenOptionInput, type Catalog, type MenuEntry, type PaymentMethod, type OrderState, type OrderEventBody, VOUCHER_MESSAGES } from "@pos/core";
 import { hasPerm, staffFetch, useStaff } from "../auth";
@@ -27,18 +30,19 @@ import { ActionStrip, type Action } from "../till/ActionStrip";
 import { DeliverySlipDialog, slipTitle, type Slip, type SlipPick } from "../till/DeliverySlipDialog";
 import { PayPanel, type Tender, type TenderOption } from "../till/PayPanel";
 import { ManageItem } from "../till/ManageItem";
-import { CancelOrderDialog, CustomerDialog, GiftCardDialog, DiningDialog, DoneDialog, ExtraItemDialog, FeeDialog, GuestsDialog, HeldDialog, QuantityDialog, TaxDialog, loadMember, BarcodeDialog, CouponDialog, HandoverDialog, InvoiceDialog, couponCents, type HandoverOrder, type MemberSummary, type TillCoupon , type TillVoucher } from "../till/Dialogs";
+import { CancelOrderDialog, OpenPriceDialog, CustomerDialog, GiftCardDialog, DiningDialog, DoneDialog, ExtraItemDialog, FeeDialog, GuestsDialog, HeldDialog, QuantityDialog, TaxDialog, loadMember, BarcodeDialog, CouponDialog, HandoverDialog, InvoiceDialog, couponCents, memberVoucherCoupon, type HandoverOrder, type MemberSummary, type TillCoupon , type TillVoucher } from "../till/Dialogs";
 import { TEXT_SCALE, loadPrefs, setLayout, usePrefs } from "../prefs";
 import { arrange, arrangeAll, loadTillSettings, openCustomAction, saveTill, useTillSettings, actionsPref, tendersPref, ACTION_POOL } from "../till/tillSettings";
 import { onRouteChange, queryParams } from "../nav";
 import { isTraining } from "../training";
+import { logCancelled } from "../cancelLog";
 import { loadFloor, saveFloor, tableNames, useFloor } from "../floor";
 import { TableMap } from "../till/TableMap";
 import { ChecksBoard, SplitDialog } from "../till/Split";
 import { askForBill, courseProgress, fireNextCourse, isSeatedOrder, mergeTables, tableInfo, transferTable, unmergeProblem, unmergeTables } from "../till/tableOps";
 import { RefundPanel } from "./RefundPanel";
 import { BuilderSheet } from "./BuilderSheet";
-import { tillMenuFor, groupedBuild, hasBuilder, priceBuild, upsellOffers, type BuildInput, type StoredBuild, type UpsellOffer } from "@pos/core";
+import { couponWorth, tillMenuFor, groupedBuild, hasBuilder, priceBuild, upsellOffers, type BuildInput, type StoredBuild, type UpsellOffer } from "@pos/core";
 import { simulatePayment, usePaySound } from "../paySound";
 
 const startOfDay = () => new Date().setHours(0, 0, 0, 0);
@@ -117,6 +121,11 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   const [balance, setBalance] = useState<number | null>(null);
   /** The member attached to this order (their points and last orders), and whether their points pay for part of it. */
   const [memberInfo, setMemberInfo] = useState<MemberSummary | null>(null);
+  /** Vouchers taken as part of the payment being made: each lowers what is left to pay, and all are recorded with the payment that completes the sale. Leaving the payment screen forgets them. */
+  const [preTenders, setPreTenders] = useState<Array<{ tender: string; tenderName: string; amountCents: number }>>([]);
+  /** W-Template: the cashier left the number pad for the usual member screen (search by name). */
+  const [memberByName, setMemberByName] = useState(false);
+  useEffect(() => { if (dialog !== "customer") setMemberByName(false); }, [dialog]);
   const [usePoints, setUsePoints] = useState(false);
   /** A promo code scanned or typed onto this order (Scan Coupon). */
   const [coupon, setCoupon] = useState<TillCoupon | null>(null);
@@ -267,6 +276,10 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   const promoByLine = new Map<string, number>();
   for (const [key, v] of Object.entries(promo.lines)) { const id = orderLineId(lineIdOfKey(key)); promoByLine.set(id, (promoByLine.get(id) ?? 0) + v.savingCents); }
   const promoSets = promo.applied.filter((a) => a.set && a.set.length > 0).map((a) => ({ name: a.name, lineIds: [...new Set([...a.set!.map((k) => orderLineId(lineIdOfKey(k))), ...bag.filter((b) => b.promoGift === a.promotionId).map((b) => b.sent?.lineId ?? b.key)])] })).filter((k) => k.lineIds.length > 1);
+  /** A member's voucher that is good for certain items only is worth at most what those items cost on this ticket. */
+  const rewardLimited = (c: TillCoupon): TillCoupon => (c.memberVoucher && (c.memberVoucher.productIds.length || c.memberVoucher.categories.length)
+    ? { ...c, value: couponWorth({ amountCents: c.value, productIds: c.memberVoucher.productIds, categories: c.memberVoucher.categories }, bag.map((b) => ({ productId: b.item.id, category: b.item.category, cents: effUnit(b) * b.qty }))).amountCents }
+    : c);
   const priceInput = {
     lines: bag.map((b) => ({ name: b.item.name, unitCents: effUnit(b), qty: b.qty, ...promoShares((k) => promo.lines[k]?.savingCents, b.key, { qty: b.qty, pack: packOf(b), options: optionsOf(b) }), pointsExempt: b.item.pointsExempt, bcrs: !!b.item.bcrs, bcrsUnits: b.item.bcrsUnits, taxInclusive: b.item.taxInclusive, taxGroup: b.item.taxGroup, options: optionsOf(b), pack: packOf(b), ...lineService(b) })),
     fulfilment,
@@ -277,7 +290,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     ...(taxOff ? { taxRemoved: true } : {}),
     points: pointsIn,
     // A coupon already on the order stays as it was applied; one just scanned is worked out on the items as they stand.
-    coupon: openedOrder?.coupon ? { amountCents: openedOrder.coupon.amountCents, minSpendCents: openedOrder.coupon.minSpendCents } : coupon ? { amountCents: couponCents(coupon, Math.max(0, bag.reduce((n, b) => n + effUnit(b) * b.qty + packCents({ qty: b.qty, pack: packOf(b), options: optionsOf(b) }), 0) - promo.savingCents)), minSpendCents: coupon.minSpendCents } : null,
+    coupon: openedOrder?.coupon ? { amountCents: openedOrder.coupon.amountCents, minSpendCents: openedOrder.coupon.minSpendCents } : coupon ? { amountCents: couponCents(rewardLimited(coupon), Math.max(0, bag.reduce((n, b) => n + effUnit(b) * b.qty + packCents({ qty: b.qty, pack: packOf(b), options: optionsOf(b) }), 0) - promo.savingCents)), minSpendCents: coupon.minSpendCents } : null,
     // An order already opened keeps the tax answer it was opened with, even if the outlet's setting has changed since.
     config: (openedTax === undefined || openedTax === config.pricing.gstOn) && (openedOrder?.serviceRate === undefined || openedOrder.serviceRate === config.pricing.serviceRate) ? config.pricing : { ...config.pricing, ...(openedTax !== undefined ? { gstOn: openedTax } : {}), ...(openedOrder?.serviceRate !== undefined ? { serviceRate: openedOrder.serviceRate } : {}) },
   };
@@ -343,6 +356,8 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     }
     const r = e ? resolveOptions(e.options, old.selection) : null;
     if (!e || !r?.ok) return;
+    // An open-price item keeps the price the cashier typed: it has no other.
+    if (e.openPrice) return setBag((cur) => cur.map((x) => (x.key === old.key ? { ...x, item: e, ...(back ? { channelId: undefined, channelName: undefined } : { channelId: chId, channelName: name }) } : x)));
     setBag((cur) => cur.map((x) => (x.key === old.key ? { ...x, item: e, options: r.options, ...unitOf(e, r.extraCents), override: undefined, ...(back ? { channelId: undefined, channelName: undefined } : { channelId: chId, channelName: name }) } : x)));
     if (old.override) notify("The price you set was taken off, because the channel changed.");
   };
@@ -398,7 +413,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       const item = sold.find((m) => m.id === productId);
       if (!item) { byHand.push(`${said}: not sold in ${ch.name}`); continue; }
       if (item.soldOut) { byHand.push(`${said}: ${item.name} is marked sold out`); continue; }
-      if (item.byWeight || hasBuilder(item.builder)) { byHand.push(`${said}: ${item.name} is ${item.byWeight ? "sold by weight" : "built to order"}`); continue; }
+      if (item.byWeight || item.openPrice || hasBuilder(item.builder)) { byHand.push(`${said}: ${item.name} is ${item.byWeight ? "sold by weight" : item.openPrice ? "priced at the till" : "built to order"}`); continue; }
       const r = resolveOptions(item.options, []);
       if (!r.ok) { byHand.push(`${said}: ${item.name} needs its options chosen`); continue; }
       const note = [...line.options, ...(line.note ? [line.note] : [])].join("; ").slice(0, 140);
@@ -562,7 +577,43 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   // An item with options (hot or cold, extras...) or a build-your-own item asks first; a plain one goes straight in.
   // An item sold by weight is weighed first (its price is per kg); anything else as before.
   const [weighing, setWeighing] = useState<MenuEntry | null>(null);
-  const addAsItIs = (item: MenuEntry) => { setPickStart(undefined); return item.byWeight ? setWeighing(item) : item.options?.length || hasBuilder(item.builder) ? setPicking(item) : addWith(item, []); };
+  // In the W-Template every item opens its dialog (quantity, item discount, note), as on Waffle; elsewhere a plain item goes straight on.
+  /** An open-price item waiting for the cashier to type its price. */
+  const [pricing, setPricing] = useState<MenuEntry | null>(null);
+  /** An open-price sale: its own line, at the price typed, recorded as a price set by hand. Above the shop's limit a manager approves it. */
+  const addOpenPrice = async (item: MenuEntry, cents: number, note: string) => {
+    if (splitLocked()) return notify(SPLIT_LOCKED);
+    // The price dialog closes first, so the manager's prompt is not hidden behind it.
+    setPricing(null);
+    const a = !hasPerm(staff, "discount.approve") && cents > cachedPolicy().openPriceMaxCents ? await askManager("discount.approve", "price", `${item.name} at ${formatMoney(cents)}`) : undefined;
+    if (a === null) return;
+    setBag((cur) => [...cur, { key: `${item.id}#p${newId()}`, item, qty: 1, selection: [], options: [], ...unitOf(item, 0), override: { unitCents: cents, reason: "Open price", ...(a ? { approver: a } : {}) }, ...(note ? { note } : {}) }]);
+    setPricing(null);
+  };
+  const addAsItIs = (item: MenuEntry) => { setPickStart(undefined); return item.openPrice ? setPricing(item) : item.byWeight ? setWeighing(item) : item.options?.length || hasBuilder(item.builder) || waffle ? setPicking(item) : addWith(item, []); };
+  /** The W-Template's dialog: the choices, how many, a discount on this item and a note, in one save. The price, the cashier's discount limit and the manager's approval are the till's own. */
+  const waffleAdd = async (item: MenuEntry, selection: ChosenOptionInput[], x: { qty: number; note: string; discount: { name: string; percent: number } | null }) => {
+    if (splitLocked()) return notify(SPLIT_LOCKED);
+    const r = resolveOptions(item.options, selection);
+    if (!r.ok) return;
+    let approver: { id: string; name: string } | undefined;
+    if (x.discount) {
+      const a = needsApproval(hasPerm(staff, "discount.approve"), cachedPolicy(), { kind: "percent", value: x.discount.percent }) ? await askManager("discount.approve", "discount", `${x.discount.name}: ${x.discount.percent}% off ${item.name}`) : undefined;
+      if (a === null) return;
+      approver = a;
+    }
+    // The choices print under the item in the order they were tapped (Waffle shows protein, side, garnish, then the base chosen last).
+    const tapped = (o: { group: string; name: string }) => { const i = selection.findIndex((s) => { const g = item.options?.find((q) => q.id === s.groupId); return g?.name === o.group && g.choices.find((c) => c.id === s.choiceId)?.name === o.name; }); return i < 0 ? 999 : i; };
+    const options = [...r.options].sort((a, b) => tapped(a) - tapped(b));
+    const key = `${item.id}#${r.key}`;
+    const discounts = x.discount ? [{ id: newId(), kind: "percent" as const, value: x.discount.percent, reason: x.discount.name, ...(approver ? { approver } : {}) }] : undefined;
+    setBag((cur) => {
+      const found = cur.find((l) => l.key === key);
+      const more = { ...(x.note ? { note: x.note } : {}), ...(discounts ? { discounts } : {}) };
+      return found ? cur.map((l) => (l === found ? { ...l, qty: l.qty + x.qty, ...more } : l)) : [...cur, { key, item, qty: x.qty, selection, options, ...unitOf(item, r.extraCents), ...more }];
+    });
+    setPicking(null);
+  };
   // An item that a combo offers itself for is first asked about ("Make it a meal?"); saying no adds the item as usual.
   const add = (item: MenuEntry) => { if (splitLocked()) return notify(SPLIT_LOCKED); const offers = upsellOffers(menu, item); return offers.length ? setMeal({ item, offers }) : addAsItIs(item); };
   /** A weighed item: its own line (weighings are never grouped, even at the same weight), quantity 1, at the weight times the price per kg. */
@@ -698,6 +749,10 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       for (const p of promosNow) if (p.voucher && !linked?.vouchersIssued?.some((v) => v.promotionId === p.promotionId)) await record(id, issueOffline({ promotionId: p.promotionId, name: p.name, voucher: p.voucher }, Date.now()) as unknown as OrderEventBody);
     }
     if (payment) {
+      // Vouchers taken first are recorded first, each under its own name; the payment that completes the sale is for what was left.
+      const pre = payment.checkId ? [] : preTenders;
+      for (const v of pre) await record(id, { type: "PaymentRecorded", paymentId: newId(), method: "other", tender: v.tender, tenderName: v.tenderName, amountCents: v.amountCents, confirmed: true });
+      if (pre.length && payment.amountCents === undefined) payment = { ...payment, amountCents: Math.max(0, due - pre.reduce((n, v) => n + v.amountCents, 0)) };
       const paymentId = newId();
       await record(id, { type: "PaymentRecorded", paymentId, method: payment.method, ...(payment.tender ? { tender: payment.tender } : {}), ...(payment.tenderName ? { tenderName: payment.tenderName } : {}), ...(payment.reference ? { reference: payment.reference } : {}), amountCents: payment.amountCents ?? due, confirmed: payment.confirmed, ...(payment.checkId ? { checkId: payment.checkId } : {}), ...(payment.tenderedCents ? { tenderedCents: payment.tenderedCents } : {}) });
       if (!payment.confirmed) {
@@ -712,7 +767,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     setOrderId(null);
     // The member belongs to the order that just went, not to whoever is served next.
     if (memberInfo) { setCustomerId(""); setUsePoints(false); }
-    if (paying) { setCoupon(null); setVouchers([]); pendingId.current = newId(); }
+    if (paying) { claimedReward.current = null; setCoupon(null); setVouchers([]); pendingId.current = newId(); }
     return { queue: queueNumber, orderId: id, lineIds };
   }
 
@@ -818,12 +873,12 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   /** Put what is on screen aside as a draft (a table's bill with unsent items stays with the table). */
   const parkCurrent = () => {
     if (!unsent) return false;
-    setHeld((h) => [...h, { id: newId(), savedAt: Date.now(), bag, billDiscounts, orderNote, channelId, spot, pax, customerId, ...(orderId ? { orderId } : {}), ...(fees.length ? { fees } : {}), ...(taxOff ? { taxOff } : {}) }]);
+    setHeld((h) => [...h, { id: newId(), savedAt: Date.now(), bag, billDiscounts, orderNote, channelId, spot, pax, customerId, ...(coupon && !claimedReward.current ? { coupon } : {}), ...(orderId ? { orderId } : {}), ...(fees.length ? { fees } : {}), ...(taxOff ? { taxOff } : {}) }]);
     return true;
   };
   const holdCurrent = () => {
     if (!bag.length) return;
-    if (parkCurrent()) notify("Order held. Find it under Held orders.");
+    if (parkCurrent()) notify(waffle ? "Order parked. Find it under Retrieve Orders." : "Order held. Find it under Held orders.");
     resetOrder();
   };
   const recall = (id: string) => {
@@ -832,7 +887,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     // Whatever is on screen is held first, so nothing is lost.
     const mine = unsent ? [{ id: newId(), savedAt: Date.now(), bag, billDiscounts, orderNote, channelId, spot, pax, customerId, ...(orderId ? { orderId } : {}), ...(fees.length ? { fees } : {}), ...(taxOff ? { taxOff } : {}) } as HeldOrder] : [];
     setHeld((cur) => [...cur.filter((x) => x.id !== id), ...mine]);
-    setBag(h.bag); setBillDiscounts(h.billDiscounts); setOrderNote(h.orderNote); setChosenChannel(h.channelId); setSpot(h.spot); setPax(h.pax); setCustomerId(h.customerId); setOrderId(h.orderId ?? null); setFees(h.fees ?? []); setTaxOff(h.taxOff ?? null); setPayView(false); setFlash(null); setView("order");
+    setBag(h.bag); setBillDiscounts(h.billDiscounts); setOrderNote(h.orderNote); setChosenChannel(h.channelId); setSpot(h.spot); setPax(h.pax); setCustomerId(h.customerId); setCoupon(h.coupon ?? null); setOrderId(h.orderId ?? null); setFees(h.fees ?? []); setTaxOff(h.taxOff ?? null); setPayView(false); setFlash(null); setView("order");
   };
   const heldTotal = (h: HeldOrder) => priceOrder({ lines: h.bag.map((b) => ({ name: b.item.name, unitCents: effUnit(b), qty: b.qty, pointsExempt: b.item.pointsExempt, bcrs: !!b.item.bcrs, bcrsUnits: b.item.bcrsUnits, taxInclusive: b.item.taxInclusive, taxGroup: b.item.taxGroup, options: optionsOf(b), pack: packOf(b) })), fulfilment: fulfilmentOf((channels.find((c) => c.id === h.channelId) ?? channel).kind), serviceCharge: (channels.find((c) => c.id === h.channelId) ?? channel).serviceCharge, config: config.pricing }).total;
   const cancelOrder = () => {
@@ -845,7 +900,17 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     if (bag.length) setCancelAsk(true);
   };
   /** "Cancel Order" in that dialog: a new order starts; on an order already sent, only its unsent items go. */
-  const doCancelOrder = () => (orderId ? setBag((cur) => cur.filter((l) => l.sent)) : resetOrder());
+  const doCancelOrder = (reason: string, note: string) => {
+    // What went, why and who: a ticket never sent leaves no order behind, so this record is its only trace (not in practice mode).
+    const gone = orderId ? bag.filter((l) => !l.sent) : bag;
+    if (gone.length && staff && !training) logCancelled({
+      reason, ...(note ? { note } : {}), byCode: staff.code, byName: staff.name, items: gone.reduce((n, l) => n + l.qty, 0),
+      totalCents: orderId ? gone.reduce((n, l) => n + effUnit(l) * l.qty, 0) : priced.total, orderType: channel.name, ...(spot ? { table: spot } : {}),
+      lines: gone.slice(0, 20).map((l) => `${l.qty}x ${l.item.name}`), ...(orderId ? { unsentOnly: true, orderId } : {}), at: Date.now(),
+    });
+    if (orderId) return setBag((cur) => cur.filter((l) => l.sent));
+    resetOrder(); if (waffle) setSpot("");
+  };
   /** Start a fresh order (the one on screen is parked if it has unsent items). */
   const newOrder = () => { parkCurrent(); resetOrder(); setView("order"); };
 
@@ -1044,13 +1109,13 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
 
   const allTenders: TenderOption[] = [
     { id: "cash", label: "Cash" },
-    { id: "credit", label: "Member credit", disabled: !!creditBlocked || paying, why: creditBlocked || undefined },
-    { id: "qr", label: "PayNow QR", disabled: !qrReady || qrBusy || !!payCheckId, why: payCheckId ? "A QR pays the whole bill: use Cash or credit on a check." : !qrReady ? "PayNow is not set up. A manager does it in Devices." : undefined },
+    { id: "credit", label: "Member credit", group: "integrated", disabled: !!creditBlocked || paying, why: creditBlocked || undefined },
+    { id: "qr", label: "PayNow QR", group: "integrated", disabled: !qrReady || qrBusy || !!payCheckId, why: payCheckId ? "A QR pays the whole bill: use Cash or credit on a check." : !qrReady ? "PayNow is not set up. A manager does it in Devices." : undefined },
     // Recorded tenders: taken on a card terminal or by hand, and confirmed by the cashier.
-    ...RECORDED_TENDERS.map((t) => ({ id: t.id as Tender, label: t.label, ...(t.optional ? { optional: true } : {}) })),
+    ...RECORDED_TENDERS.map((t) => ({ id: t.id as Tender, label: t.label, group: "custom" as const, ...(t.optional ? { optional: true } : {}) })),
     // The shop's own tenders (a delivery platform, a gift certificate): recorded under the shop's name for them.
-    ...(till.customTenders ?? []).map((t) => ({ id: t.id as Tender, label: t.name })),
-    ...(training ? [{ id: "mock" as Tender, label: "Card (practice)" }] : []),
+    ...(till.customTenders ?? []).map((t) => ({ id: t.id as Tender, label: t.name, group: t.voucher ? "voucher" as const : "custom" as const, ...(t.voucher && t.valueCents ? { valueCents: t.valueCents } : {}) })),
+    ...(training ? [{ id: "mock" as Tender, label: "Card (practice)", group: "integrated" as const }] : []),
   ];
   /** How a recorded tender is written on a payment: a built-in one by its id, the shop's own with its name too. */
   const recordedAs = (t: Tender): { method: PaymentMethod; tender: string; tenderName?: string } | null => {
@@ -1063,6 +1128,19 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   const tenders = arrangedTenders.length ? arrangedTenders : allTenders;
   /** The id a new order will get, fixed while it is being paid so a coupon, points and the order itself all name the same order. */
   const pendingId = useRef(newId());
+  /**
+   * A member's voucher already marked used for the order being paid. If that payment is given up and the voucher is taken off (or the
+   * member changes, or the ticket is cleared) before the order is paid, the voucher is handed back so the member does not lose it.
+   */
+  const claimedReward = useRef<{ memberId: string; voucherId: string; orderId: string } | null>(null);
+  useEffect(() => {
+    const c = claimedReward.current;
+    if (!c || coupon?.memberVoucher?.id === c.voucherId) return;
+    claimedReward.current = null;
+    void staffFetch(`/api/members/${c.memberId}/vouchers/${c.voucherId}/release`, { body: { orderId: c.orderId } });
+  }, [coupon]);
+  // A member's voucher belongs to that member: it leaves the order when the member does.
+  useEffect(() => { if (coupon?.memberVoucher && !customerId) setCoupon(null); }, [customerId]); // eslint-disable-line react-hooks/exhaustive-deps
   /**
    * Take an amount from a gift card. Gives null when it went through, else what to tell the cashier. The key is the order (or check) and the
    * amount, so pressing Done again for the same payment finds the first spend and never takes the money twice.
@@ -1079,22 +1157,48 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       : j.error === "card_inactive" ? "This gift card has been switched off. Ask a manager."
       : "The gift card could not be used. Check the connection and try again.";
   }
-  async function payDone(t: Tender, received: number, reference?: string) {
+  /** What is left to pay after the vouchers already taken on this payment screen. */
+  const dueLeft = Math.max(0, due - preTenders.reduce((n, v) => n + v.amountCents, 0));
+  useEffect(() => { if (!payView) setPreTenders([]); }, [payView]);
+  useEffect(() => { setPreTenders([]); }, [due]);
+  /** A voucher is taken as part of the payment: one worth less than what is left lowers it; one that covers the rest completes the sale (no change is given on a voucher). */
+  function takeVoucher(t: Tender, cents: number) {
+    const own = (till.customTenders ?? []).find((x) => x.id === t && x.voucher);
+    if (!own || cents <= 0) return;
+    if (payCheckId) return void payDone(t, cents);
+    if (cents >= dueLeft) return void payDone(t, dueLeft, undefined, true);
+    setPreTenders((cur) => [...cur, { tender: own.id, tenderName: own.name, amountCents: cents }]);
+    notify(`${own.name} taken: ${formatMoney(dueLeft - cents)} left to pay.`);
+  }
+  async function payDone(t: Tender, received: number, reference?: string, /** A voucher that covers the rest: recorded for what was left. */ covering = false) {
     // A gift card's code is kept the way the server keeps it (capitals, no spaces), however it was typed or scanned.
     if (t === "giftcard" && reference) reference = reference.toUpperCase().replace(/[\s-]/g, "");
     if (payCheckId) return void payCheck(t, received, reference);
     if (mustOpenShift) return notify("Open your shift first.");
+    // A voucher with a face value smaller than what is left: it is taken, and the rest is still to pay.
+    const voucher = (till.customTenders ?? []).find((x) => x.id === t && x.voucher);
+    const worth = voucher ? voucher.valueCents ?? received : 0;
+    if (!covering && worth > 0 && worth < dueLeft) return takeVoucher(t, worth);
+    if (preTenders.length && t !== "cash" && !recordedAs(t)) return notify("With a voucher on this bill, take the rest in cash or another recorded payment type.");
     // Rounding by tender (the outlet's choice, cash first): what is asked for is the rounded amount, and the difference is kept on the order.
     const step = config.pricing.tenderRounding?.[t] ?? 0;
-    const owed = step >= 2 ? roundTotal(due, { stepCents: step, mode: "nearest" }) : due;
-    const rounding = owed - due;
+    const owed = step >= 2 ? roundTotal(dueLeft, { stepCents: step, mode: "nearest" }) : dueLeft;
+    const rounding = owed - dueLeft;
     // Member credit is checked before the coupon or points are used, so a short balance takes nothing. (A failed spend is retried
     // against the same order id; points and the coupon are never taken twice. An abandoned QR cancels the order, which gives them back.)
     if (t === "credit" && training) return notify("Member credit is not charged in training mode.");
     if (t === "credit" && balance !== null && balance < due) return notify(`Not enough credit: ${formatMoney(balance)} available, ${formatMoney(due)} needed.`);
     // A coupon is counted as used for this order first. If the code is no longer good, nothing is recorded.
     // (In training mode nothing real is used up: a code, a voucher and points are only checked, never taken.)
-    if (coupon && !openedOrder?.coupon && priced.couponDiscount > 0 && !training) {
+    if (coupon?.memberVoucher && !openedOrder?.coupon && priced.couponDiscount > 0 && !training) {
+      // A member's own voucher: marked used for this order (once; pressing again is the same use). It needs the connection.
+      if (!isMember) { setCoupon(null); return notify("That voucher belongs to a member who is no longer on this order. It was taken off."); }
+      const oid = orderId ?? pendingId.current, mid = memberInfo!.member.id;
+      const r = await staffFetch(`/api/members/${mid}/vouchers/${coupon.memberVoucher.id}/use`, { body: { orderId: oid, itemsCents: priced.subtotal - priced.promoDiscount } });
+      if (!("res" in r)) return notify(r.offline ? "A member's voucher needs the connection. Take it off to pay now, or try again when the till is online." : r.problem);
+      if (!r.res.ok) { const j = (await r.res.json().catch(() => ({}))) as { message?: string }; setCoupon(null); return notify(`${j.message ?? "That voucher can no longer be used."} It was taken off the order.`); }
+      claimedReward.current = { memberId: mid, voucherId: coupon.memberVoucher.id, orderId: oid };
+    } else if (coupon && !openedOrder?.coupon && priced.couponDiscount > 0 && !training) {
       const r = await staffFetch("/api/promos/claim", { body: { code: coupon.code, orderId: orderId ?? pendingId.current, subtotalCents: priced.subtotal - priced.promoDiscount, memberId: isMember ? memberInfo!.member.id : null } });
       if (!("res" in r)) return notify(r.problem);
       if (!r.res.ok) { const j = (await r.res.json().catch(() => ({}))) as { message?: string }; setCoupon(null); return notify(`${j.message ?? "That coupon can no longer be used."} It was taken off the order.`); }
@@ -1227,6 +1331,47 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   );
   const strip = <ActionStrip actions={actions} everything={arrangeAll([...allActions].sort((a, b) => poolRank(a.id) - poolRank(b.id)), actionsPref(till))} pref={actionsPref(till)} canArrange={maySetUp} onArrange={(next) => void saveTill(till.thisTill?.actions ? { thisTill: { ...till.thisTill, actions: next } } : { actions: next })} payLabel={`Pay ${formatMoney(priced.total)}`} onPay={() => { setSheetOpen(false); if (linked?.split) setView("checks"); else setPayView(true); }} payDisabled={!bag.length} />;
 
+  const payPanelFor = (startTender?: Tender) => (payView && bag.length ? (
+          <PayPanel key={startTender ?? "cash"} startTender={startTender}
+            totalCents={payCheckId && checkDue ? checkDue.exactDueCents : dueLeft}
+            title={payCheckId && linked?.split ? `Check #${String(linked.split.checks.find((c) => c.id === payCheckId)?.no ?? 0).padStart(2, "0")}` : linked?.queueNumber ? `Order ${linked.queueNumber}` : nextQueue ? `Order ${nextQueue}` : channel.name}
+            venue={`${config.name}${dineIn && spot ? ` · ${spot}` : ""}`}
+            tenders={tenders} busy={paying || qrBusy} partial={!!payCheckId} rounding={config.pricing.tenderRounding} taken={payCheckId ? undefined : preTenders.map((v) => ({ label: v.tenderName, cents: v.amountCents }))}
+            onBack={async () => { if (preTenders.length && !payCheckId && !(await askConfirm({ title: "Go back to the order?", message: `This will remove existing payments made on this order (${preTenders.map((v) => v.tenderName).join(", ")}). Hand the vouchers back to the customer.`, ok: "Remove payments and go back", cancel: "Stay" }))) return; setPayView(false); if (payCheckId) { setPayCheckId(null); setView("checks"); } }}
+            onDone={(t, r, ref) => void payDone(t, r, ref)}
+            onSplit={!payCheckId && floor.splitBill && bag.length > 0 && !linked?.split ? () => setSplitOpen(true) : undefined}
+          />
+  ) : null);
+  const payPanel = payPanelFor();
+  const waffle = lookOf(prefs.look) === "orange-waffle";
+  // The W-Template's discount list (the shop's own reasons), and whether the usual discount screen was asked for from it ("Variable").
+  const [waffleReasons, setWaffleReasons] = useState<string[]>(() => cachedPolicy().reasons ?? []);
+  const [waffleFixed, setWaffleFixed] = useState<Record<string, number>>(() => cachedPolicy().fixed ?? {});
+  const [waffleVariable, setWaffleVariable] = useState(false);
+  useEffect(() => { if (waffle) void loadDiscountPolicy().then((p) => { setWaffleReasons(p.reasons ?? []); setWaffleFixed(p.fixed ?? {}); }); }, [waffle]);
+  // Waffle asks for the table on every order: a paid one leaves none behind for the next.
+  useEffect(() => { if (waffle && done) setSpot(""); }, [waffle, done]);
+  const wafflePercent = async (name: string, percent: number) => {
+    // One bill discount at a time, as in Waffle. Past the cashier's limit a manager allows it, exactly as on the usual screen.
+    const approver = needsApproval(hasPerm(staff, "discount.approve"), cachedPolicy(), { kind: "percent", value: percent }) ? await askManager("discount.approve", "discount", `${name}: ${percent}% off the bill`) : undefined;
+    if (approver === null) return;
+    setBillDiscounts((cur) => cur.filter((d) => d.existing));
+    applyChoice({ kind: "percent", value: percent, reason: name, ...(approver ? { approver } : {}) });
+  };
+  // The W-Template's rows: what comes off before the service charge, and what is added after it. The figures are the till's own.
+  const waffleOff: WaffleRow[] = !waffle ? [] : [
+    ...promo.applied.filter((x) => x.savingCents > 0).map((x) => ({ label: x.name, cents: x.savingCents })),
+    ...(priced.discountCents > 0 ? [{ label: billDiscounts.length === 1 && !bag.some((l) => l.discounts?.length) ? billDiscounts[0]!.reason || "Discount" : "Discounts", cents: priced.discountCents }] : []),
+    ...(priced.couponDiscount > 0 ? [{ label: coupon?.memberVoucher ? `Voucher · ${coupon.title}` : `Coupon${coupon ? ` ${coupon.code}` : ""}`, cents: priced.couponDiscount }] : []),
+    ...[...vouchers, ...(openedOrder?.vouchersRedeemed ?? [])].map((v) => ({ label: `Voucher ${v.code}`, cents: v.amountCents })),
+    ...(priced.pointsDiscount > 0 ? [{ label: `Points (${priced.pointsUsed})`, cents: priced.pointsDiscount }] : []),
+  ];
+  const waffleAdded: WaffleRow[] = !waffle ? [] : [
+    ...(priced.fee > 0 ? [{ label: "Service fee", cents: priced.fee }] : []),
+    ...(priced.gst > 0 ? [{ label: config.pricing.taxName ?? "GST", cents: priced.gst }] : []),
+    ...(priced.bcrs > 0 ? [{ label: "BCRS deposits", cents: priced.bcrs }] : []),
+    ...(priced.rounding ? [{ label: "Rounding", cents: priced.rounding }] : []),
+  ];
   return (
     <>
     {view !== "order" && header && <div className="proto protohead">{isValidElement(header) ? cloneElement(header as ReactElement<{ showOrder?: boolean }>, { showOrder: true }) : header}</div>}
@@ -1266,7 +1411,28 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
           />
         </div>
       ) : null}
-      {view === "order" && (
+      {view === "order" && waffle && (
+        <WaffleTill
+          menu={tillMenu} bag={bag} shop={config.name} online={online} staff={staff?.name ?? ""} flash={flash}
+          channels={channels.map((c) => ({ id: c.id, name: c.name }))} channelId={channelId}
+          onChannel={(id) => (id === channelId ? undefined : orderId ? notify("This order was already sent. The order type can no longer change.") : setChosenChannel(id))}
+          onAdd={(m) => (m.off ? notify(`${m.name} is switched off here.`) : m.soldOut ? notify("Sold out") : add(m))}
+          onLine={(k) => { if (splitLocked()) return notify(SPLIT_LOCKED); setLineKey(k); setDialog("line"); }}
+          onDiscount={() => (staff && bag.length ? setSheet({ scope: "bill" }) : notify(staff ? "Add an item first." : "Sign in to give a discount."))}
+          onCustomer={() => setDialog("customer")}
+          customer={customerId ? (memberInfo ? memberInfo.member.name?.split(" ")[0] || `···· ${(memberInfo.member.phone ?? "").slice(-4)}` : `···· ${customerId.slice(-4)}`) : null}
+          subtotal={priced.subtotal} off={waffleOff} added={waffleAdded} service={priced.service > 0 || (dineIn && channel.serviceCharge !== false && config.pricing.serviceOn !== false && config.pricing.serviceRate > 0) ? priced.service : null}
+          total={priced.total} due={payView && !payCheckId ? dueLeft : due} taken={preTenders.map((v) => ({ label: v.tenderName, cents: v.amountCents }))} onVoucher={(t, c) => takeVoucher(t, c)}
+          spot={spot} onSpot={setSpot} note={orderNote} onNote={setOrderNote}
+          held={held.length} onPark={() => { if (!bag.length) return notify("Order is empty"); holdCurrent(); if (!orderId) setSpot(""); }} onRetrieve={() => setDialog("held")}
+          onVoid={() => (bag.length ? cancelOrder() : notify("Order is empty"))}
+          onSend={prepay ? undefined : () => (bag.some((l) => !l.sent) ? void sendOrder() : notify(bag.length ? "Already sent to the kitchen." : "Order is empty"))}
+          onShift={mustOpenShift ? () => setDialog("shift") : undefined}
+          onCharge={() => { if (linked?.split) setView("checks"); else setPayView(true); }}
+          pay={payPanel ? (t) => payPanelFor(t) : null} tenders={tenders} busy={paying || qrBusy} cashStep={config.pricing.tenderRounding?.cash ?? 0} onCash={(c) => void payDone("cash", c)} onPayBack={() => { setPayView(false); if (payCheckId) { setPayCheckId(null); setView("checks"); } }}
+        />
+      )}
+      {view === "order" && !waffle && (
       <div className="proto">
       <div className={`app ${prefs.menuSide === "left" ? "menu-left" : ""}`}>
       {header}
@@ -1289,15 +1455,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
         </>}
       />
         {payView && bag.length ? (
-          <PayPanel
-            totalCents={payCheckId && checkDue ? checkDue.exactDueCents : due}
-            title={payCheckId && linked?.split ? `Check #${String(linked.split.checks.find((c) => c.id === payCheckId)?.no ?? 0).padStart(2, "0")}` : linked?.queueNumber ? `Order ${linked.queueNumber}` : nextQueue ? `Order ${nextQueue}` : channel.name}
-            venue={`${config.name}${dineIn && spot ? ` · ${spot}` : ""}`}
-            tenders={tenders} busy={paying || qrBusy} partial={!!payCheckId} rounding={config.pricing.tenderRounding}
-            onBack={() => { setPayView(false); if (payCheckId) { setPayCheckId(null); setView("checks"); } }}
-            onDone={(t, r, ref) => void payDone(t, r, ref)}
-            onSplit={!payCheckId && floor.splitBill && bag.length > 0 && !linked?.split ? () => setSplitOpen(true) : undefined}
-          />
+          payPanel
         ) : (
           <TillMenu
             editing={staff ? { layout: prefs.layout ?? till.layout, hasOwn: !!prefs.layout, canEditShop: maySetUp, startRequest: editLayoutAt, onSaveMine: (l) => setLayout(l), onResetMine: () => setLayout(null), onSaveShop: (l) => saveTill({ layout: l }), onManageItem: (m: MenuEntry) => setManaging(m) } : undefined}
@@ -1314,8 +1472,10 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       {dialog === "dining" && <DiningDialog channels={channels.map((c) => ({ id: c.id, name: c.name }))} current={channelId} onPick={(id) => setChosenChannel(id)} onClose={() => setDialog(null)} />}
       {dialog === "guests" && <GuestsDialog current={pax} onSave={(n) => { setPax(n); if (linked && n !== linked.pax) void record(linked.orderId, { type: "GuestsChanged", pax: n, ...(staff ? { byName: staff.name } : {}) }); }} onClose={() => setDialog(null)} />}
       {dialog === "qty" && <QuantityDialog current={pendingQty} onSave={setPendingQty} onClose={() => setDialog(null)} />}
-      {dialog === "held" && <HeldDialog held={held} onRecall={recall} onDrop={(id) => setHeld((h) => h.filter((x) => x.id !== id))} onClose={() => setDialog(null)} formatTotal={heldTotal} />}
-      {dialog === "customer" && <CustomerDialog current={customerId} info={memberInfo} usePoints={usePoints} pointsWorthCents={usePoints ? priced.pointsDiscount : priceOrder({ ...priceInput, points: memberInfo?.rewards.pointsEnabled ? { balance: memberInfo.member.points, requested: null } : null }).pointsDiscount} onUsePoints={setUsePoints} onSave={(id) => { setCustomerId(id); setUsePoints(false); }} onClose={() => setDialog(null)} />}
+      {dialog === "held" && waffle && <WaffleRetrieve held={held} total={heldTotal} channelName={(id) => channels.find((c) => c.id === id)?.name ?? ""} onRetrieve={recall} onClose={() => setDialog(null)} />}
+      {dialog === "held" && !waffle && <HeldDialog held={held} onRecall={recall} onDrop={(id) => setHeld((h) => h.filter((x) => x.id !== id))} onClose={() => setDialog(null)} formatTotal={heldTotal} />}
+      {dialog === "customer" && waffle && !customerId && !memberByName && <WaffleMember country={config.pricing.country} onFound={(id) => setCustomerId(id)} onOther={() => setMemberByName(true)} onClose={() => setDialog(null)} />}
+      {dialog === "customer" && !(waffle && !customerId && !memberByName) && <CustomerDialog reward={coupon?.memberVoucher?.id ?? null} rewardBlocked={!bag.length ? "Add items first, then redeem a voucher." : linked?.coupon || (coupon && !coupon.memberVoucher) ? "This order already has a coupon." : linked?.split ? "A split bill cannot take a voucher." : null} onReward={(v) => setCoupon(v ? memberVoucherCoupon(v) : null)} current={customerId} info={memberInfo} usePoints={usePoints} pointsWorthCents={usePoints ? priced.pointsDiscount : priceOrder({ ...priceInput, points: memberInfo?.rewards.pointsEnabled ? { balance: memberInfo.member.points, requested: null } : null }).pointsDiscount} onUsePoints={setUsePoints} onSave={(id) => { setCustomerId(id); setUsePoints(false); }} onClose={() => setDialog(null)} />}
       {dialog === "extra" && (
         <ExtraItemDialog onClose={() => setDialog(null)} onAdd={(name, cents, qty) => {
           const id = `extra:${newId()}`;
@@ -1343,6 +1503,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
           </div>
         </ProtoModal>
       )}
+      {pricing && <OpenPriceDialog item={pricing} onSave={(c, n) => void addOpenPrice(pricing, c, n)} onClose={() => setPricing(null)} />}
       {weighing && <WeighDialog item={weighing} perKgCents={unitOf(weighing, 0).unitCents} onWeighed={(g, manual) => { addWeighed(weighing, g, manual); setWeighing(null); }} onClose={() => setWeighing(null)} />}
       {dialog === "tax" && <TaxDialog name={config.pricing.taxName ?? "GST"} current={taxOff} onSet={(t) => setTaxOff(t && taxApprover ? { ...t, approver: taxApprover } : t)} onClose={() => setDialog(null)} />}
       {dialog === "fee" && <FeeDialog fees={fees} subtotalCents={unfeed.subtotal - unfeed.couponDiscount - unfeed.discountCents} onAdd={(kind, value, label) => setFees((cur) => [...cur, { id: newId(), kind, value, label }])} onRemove={(id) => setFees((cur) => cur.filter((f) => f.id !== id))} onClose={() => setDialog(null)} />}
@@ -1431,7 +1592,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
             {!line.sent && <button onClick={() => { setDialog(null); setNoteFor({ scope: "line", key: line.key }); }}>{line.note ? "Edit note" : "Add a note for the kitchen"}</button>}
             {staff && <button onClick={() => { setDialog(null); setSheet({ scope: "line", key: line.key }); }}>Discount or change the price</button>}
             {line.discounts?.map((d) => <button key={d.id} onClick={() => patch((x) => ({ ...x, discounts: (x.discounts ?? []).filter((y) => y.id !== d.id) }))}>Remove discount · {d.kind === "percent" ? `${d.value}%` : formatMoney(d.value)} ({d.reason})</button>)}
-            {line.override && <button onClick={() => patch((x) => ({ ...x, override: undefined }))}>Undo the price change</button>}
+            {line.override && !line.item.openPrice && <button onClick={() => patch((x) => ({ ...x, override: undefined }))}>Undo the price change</button>}
           </div>
           <div className="actions">
             {!line.sent && <button className="danger" onClick={() => { setBag((cur) => cur.filter((x) => x.key !== line.key)); setDialog(null); }}>Remove item</button>}
@@ -1555,7 +1716,8 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       {sheet && (() => {
         const line = sheet.scope === "line" ? bag.find((b) => b.key === sheet.key) : undefined;
         if (sheet.scope === "line" && !line) return null;
-        return <DiscountSheet target={line ? { scope: "line", name: line.item.name, unitCents: effUnit(line), qty: line.qty } : { scope: "bill", name: "bill", subtotalCents: priced.subtotal - priced.discountCents }} onApply={applyChoice} onClose={() => setSheet(null)} />;
+        if (waffle && sheet.scope === "bill" && !waffleVariable && waffleReasons.length) return <WaffleDiscounts reasons={waffleReasons} fixed={waffleFixed} onPercent={(n, p) => void wafflePercent(n, p)} onVariable={() => setWaffleVariable(true)} onClose={() => setSheet(null)} />;
+        return <DiscountSheet target={line ? { scope: "line", name: line.item.name, unitCents: effUnit(line), qty: line.qty } : { scope: "bill", name: "bill", subtotalCents: priced.subtotal - priced.discountCents }} onApply={(c) => { setWaffleVariable(false); applyChoice(c); }} onClose={() => { setWaffleVariable(false); setSheet(null); }} />;
       })()}
       {qrPay && (() => {
         const left = Math.max(0, Math.ceil((qrPay.expiresAt - clock) / 1000));
@@ -1576,7 +1738,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
                   <p className="muted">{qrPay.name}</p>
                   {/* A paired Soundbox shows the customer the same QR and says the amount when it is paid. PayNow never depends on it. */}
                   {qrPay.terminal && left > 0 && <p className={qrPay.terminal.shown ? "muted" : "error"} role="status">{qrPay.terminal.shown ? `Also showing on Soundbox "${qrPay.terminal.name}". It will say the amount when the payment arrives.` : `Soundbox "${qrPay.terminal.name}" is offline, so the QR is shown here only.`}</p>}
-                  {qrPay.ended && <p className="error" role="status">This payment was cancelled or ran out on the Soundbox. The order is still unpaid.</p>}
+                  {qrPay.ended && <p className="error" role="status">This payment did not go through{qrPay.terminal ? ": it was cancelled or ran out on the Soundbox" : ""}. The order is still unpaid and nothing on it has changed. Tap New QR to try again, or take the payment another way.</p>}
                   {left > 0 ? <img src={qrPay.img} alt="PayNow QR" width={260} height={260} /> : <p style={{ margin: "60px 0" }}><b>This QR has timed out.</b></p>}
                   <p className="muted">{left > 0 ? `Waiting for the bank · valid ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}` : late > 0 ? `Still checking for a payment for ${Math.floor(late / 60)}:${String(late % 60).padStart(2, "0")} more. If the customer has not paid, tap New QR.` : "No payment found. Tap New QR if the customer still wants to pay."}</p>
                   <div className="row" style={{ justifyContent: "center", gap: 8, flexWrap: "wrap" }}>
@@ -1584,6 +1746,8 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
                     <button className="primary sm" onClick={() => void closeQr("paynow")}>Confirm PayNow received</button>
                     <button className="secondary sm" onClick={() => void closeQr("cash")}>Paid in cash</button>
                     {paySound.simulator && left > 0 && <button className="secondary sm" onClick={() => void simulatePayment({ paymentId: qrPay.paymentId }).then((e) => { if (e) notify(e); })}>Simulate UOB payment</button>}
+                    {/* Demonstrations only (the same switch as the stand-in bank): the QR ends as a failed payment, to show the retry. */}
+                    {paySound.simulator && left > 0 && <button className="secondary sm" onClick={() => setQrPay((q) => (q ? { ...q, ended: true, expiresAt: Date.now() } : q))}>Simulate a failed payment</button>}
                     <button className="secondary sm" onClick={() => void closeQr("cancel")}>Cancel order</button>
                   </div>
                 </>
@@ -1618,7 +1782,18 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
             onClose={() => setPicking(null)} onAdd={(build, note) => { addBuilt(picking, build, note); setPicking(null); }} />
         </div>
       )}
-      {picking && !hasBuilder(picking.builder) && (
+      {picking && !hasBuilder(picking.builder) && waffle && (
+        <WaffleOptions
+          name={picking.name}
+          baseCents={picking.priceCents}
+          groups={picking.options ?? []}
+          start={pickStart}
+          discounts={Object.entries(waffleFixed).filter(([, p]) => p < 100).map(([name, percent]) => ({ name, percent }))}
+          onClose={() => setPicking(null)}
+          onAdd={(sel, extras) => void waffleAdd(picking, sel, extras)}
+        />
+      )}
+      {picking && !hasBuilder(picking.builder) && !waffle && (
         <TillOptions
           name={picking.name}
           description={picking.description}

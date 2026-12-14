@@ -56,6 +56,10 @@ describe("till settings and menu layouts", () => {
     const t = await put({ customTenders: [{ id: "ct-grab", name: "  GrabFood  " }, { id: "ct-panda", name: "foodpanda" }] });
     expect(t.json.customTenders).toEqual([{ id: "ct-grab", name: "GrabFood" }, { id: "ct-panda", name: "foodpanda" }]);
     expect((await put({ customTenders: [{ id: "ct-a", name: "Grab" }, { id: "ct-b", name: "grab" }] })).status).toBe(400); // two with one name
+    // A voucher taken as payment keeps its mark; anything else sent with it is dropped.
+    const v = await put({ customTenders: [{ id: "ct-cdc", name: "CDC", voucher: true, extra: 1 }, { id: "ct-grab", name: "GrabFood", voucher: "yes", valueCents: 200 }, { id: "ct-ev2", name: "EV$2", voucher: true, valueCents: 200 }, { id: "ct-bad", name: "Bad", voucher: true, valueCents: -5 }] });
+    expect(v.json.customTenders).toEqual([{ id: "ct-cdc", name: "CDC", voucher: true }, { id: "ct-grab", name: "GrabFood" }, { id: "ct-ev2", name: "EV$2", voucher: true, valueCents: 200 }, { id: "ct-bad", name: "Bad", voucher: true }]);
+    await put({ customTenders: [{ id: "ct-grab", name: "GrabFood" }, { id: "ct-panda", name: "foodpanda" }] });
     expect((await put({ customTenders: [{ id: "cash", name: "Cash again" }] })).status).toBe(400); // cannot stand in for a built-in tender
     // the payment options list can now hold all of them
     expect((await put({ tenders: { order: ["cash", "ct-grab", "ct-panda", "card"], hidden: [], shown: ["debit"] } })).json.tenders.order).toEqual(["cash", "ct-grab", "ct-panda", "card"]);

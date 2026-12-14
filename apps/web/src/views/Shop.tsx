@@ -741,7 +741,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
   // A signed-in member is shown, and charged, member prices where an item has one. The server prices the order the same way.
   const ctx = { outletId: info.outletId ?? info.outletName, channelId, member: !!member };
   // Items sold by weight are weighed at the till only: not offered here.
-  const menu = useMemo(() => menuFor(catalog, ctx).filter((m) => !m.byWeight), [catalog, info.outletId, info.outletName, channelId, !!member]);
+  const menu = useMemo(() => menuFor(catalog, ctx).filter((m) => !m.byWeight && !m.openPrice), [catalog, info.outletId, info.outletName, channelId, !!member]);
   // An item that a combo offers itself for is first asked about ("Make it a meal?"); saying no carries on as the customer meant.
   const choose = (m: MenuEntry, then: () => void) => { const offers = upsellOffers(menu, m); if (offers.length) setMeal({ item: m, offers, then }); else then(); };
   const byId = useMemo(() => new Map(menu.map((m) => [m.id, m])), [menu]);

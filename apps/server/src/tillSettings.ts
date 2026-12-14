@@ -29,7 +29,7 @@ export interface TillSettings {
   devices?: Record<string, TillOwnLists>;
 }
 export interface TillOwnLists { actions?: { order: string[]; hidden: string[] }; tenders?: { order: string[]; hidden: string[]; shown?: string[] } }
-export interface CustomTender { id: string; name: string }
+export interface CustomTender { id: string; name: string; /** A paper or app voucher taken as payment (CDC, a mall voucher): listed with the vouchers on the payment screen. */ voucher?: boolean; /** A voucher with a face value (a $2 voucher): what one of it pays. Missing = the cashier types the amount. */ valueCents?: number }
 export interface CustomAction { id: string; label: string; icon: string; color: string; url: string; where: "strip" | "dashboard" | "both" }
 
 const plain = (v: unknown, max: number) => (typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, max) : "");
@@ -40,7 +40,7 @@ export function cleanCustomTenders(v: unknown): CustomTender[] | null {
   for (const x of v as Array<Partial<CustomTender>>) {
     const name = plain(x?.name, 30);
     if (typeof x?.id !== "string" || !/^ct-[a-z0-9]{1,20}$/.test(x.id) || !name || out.some((o) => o.id === x.id || o.name.toLowerCase() === name.toLowerCase())) return null;
-    out.push({ id: x.id, name });
+    out.push({ id: x.id, name, ...(x.voucher === true ? { voucher: true, ...(Number.isInteger(x.valueCents) && x.valueCents! > 0 && x.valueCents! <= 1_000_000 ? { valueCents: x.valueCents } : {}) } : {}) });
   }
   return out;
 }

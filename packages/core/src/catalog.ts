@@ -81,6 +81,8 @@ export interface Product {
   setPackaging?: SetPackaging;
   /** A container: managed by the system, never on the selling screen or the online menu, never sold as a line of its own. */
   systemManaged?: boolean;
+  /** An open-price item: it has no price of its own, the cashier types one at each sale. Till only (never online or at a kiosk). */
+  openPrice?: boolean;
 }
 
 /** The dates an item is sold between at one outlet: the outlet's own when it has set them, otherwise the brand's. */
@@ -702,8 +704,8 @@ export interface UpsellOffer { combo: MenuEntry; groupId: string; choiceId: stri
  * always possible: the caller then adds the item as it would have. Nothing is offered for an item weighed or built to order, or for a
  * combo, a part or a price that cannot be sold here right now.
  */
-export function upsellOffers(menu: readonly MenuEntry[], item: Pick<MenuEntry, "id" | "priceCents" | "byWeight" | "builder" | "options">): UpsellOffer[] {
-  if (item.byWeight || hasBuilder(item.builder) || item.options?.some((g) => g.choices.some((c) => c.productId))) return [];
+export function upsellOffers(menu: readonly MenuEntry[], item: Pick<MenuEntry, "id" | "priceCents" | "byWeight" | "openPrice" | "builder" | "options">): UpsellOffer[] {
+  if (item.byWeight || item.openPrice || hasBuilder(item.builder) || item.options?.some((g) => g.choices.some((c) => c.productId))) return [];
   const out: UpsellOffer[] = [];
   for (const combo of menu) {
     if (combo.id === item.id || combo.soldOut || combo.byWeight || (combo.availability && combo.availability.state !== "ORDERABLE")) continue;

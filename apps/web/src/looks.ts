@@ -7,7 +7,7 @@ export type LookId = "standard" | "orange-waffle";
 export interface Look { id: LookId; name: string; note: string; /** Built and ready to choose. */ ready: boolean }
 export const LOOKS: Look[] = [
   { id: "standard", name: "Standard", note: "The shop's own look.", ready: true },
-  { id: "orange-waffle", name: "Orange Waffle", note: "A variation for staff used to that layout.", ready: false },
+  { id: "orange-waffle", name: "Orange Waffle", note: "The W-Template: one long menu, no prices on the cards, the ticket always in view.", ready: true },
 ];
 export const READY_LOOKS = LOOKS.filter((l) => l.ready);
 /** The look to draw: the person's choice when it is built, the standard one otherwise. */

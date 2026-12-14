@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { CANCEL_REASONS } from "../cancelLog";
 import { judgeOffline } from "../offlineVouchers";
 import { VOUCHER_MESSAGES, formatMoney } from "@pos/core";
 import { ProtoDialog } from "../proto/ProtoDialog";
@@ -63,12 +64,39 @@ export function HeldDialog({ held, onRecall, onDrop, onClose, formatTotal }: { h
   );
 }
 
+/** An open-price item ("Open Item"): the cashier types what this sale costs. The price is recorded as set by hand, with their name. */
+export function OpenPriceDialog({ item, onSave, onClose }: { item: { name: string }; onSave: (cents: number, note: string) => void; onClose: () => void }) {
+  const [value, setValue] = useState("");
+  const [note, setNote] = useState("");
+  const cents = Math.round(Number(value || 0) * 100);
+  const ok = /^\d{1,6}(\.\d{0,2})?$/.test(value) && cents > 0;
+  return (
+    <Proto title={item.name} onClose={onClose}>
+      <form onSubmit={(e) => { e.preventDefault(); if (ok) onSave(cents, note.trim()); }}>
+        <label className="field">Price<input autoFocus inputMode="decimal" aria-label="Price" placeholder="0.00" value={value} onChange={(e) => setValue(e.target.value.replace(/[^0-9.]/g, ""))} /></label>
+        <label className="field" style={{ marginTop: 10 }}>Note (what it is)<input value={note} maxLength={120} aria-label="Note" onChange={(e) => setNote(e.target.value)} /></label>
+        <p className="muted">The price is recorded with your name.</p>
+        <div className="actions"><button type="button" onClick={onClose}>Cancel</button><button className="primary" disabled={!ok}>{ok ? `Add · ${formatMoney(cents)}` : "Add"}</button></div>
+      </form>
+    </Proto>
+  );
+}
+
 /** Cancel current order? (prototype: newOrder). Also asks before taking unsent items off an order that was already sent. */
-export function CancelOrderDialog({ items, sent, onConfirm, onClose }: { items: number; /** The order was already sent: only its unsent items can go. */ sent: boolean; onConfirm: () => void; onClose: () => void }) {
+export function CancelOrderDialog({ items, sent, onConfirm, onClose }: { items: number; /** The order was already sent: only its unsent items can go. */ sent: boolean; /** Why, and anything typed with it: recorded with who did it (Kickoff C8.2). */ onConfirm: (reason: string, note: string) => void; onClose: () => void }) {
+  const [reason, setReason] = useState<string>("");
+  const [note, setNote] = useState("");
+  const ready = !!reason && (reason !== "Other" || note.trim().length >= 3);
   return (
     <Proto title={sent ? "Remove unsent items?" : "Cancel current order?"} onClose={onClose}>
       <p>{sent ? `${items} item${items === 1 ? " has" : "s have"} not been sent yet. Remove ${items === 1 ? "it" : "them"} from this order? What was already sent stays.` : `The current ticket has ${items} item${items === 1 ? "" : "s"}. Cancel it and start a new order?`}</p>
-      <div className="actions"><button onClick={onClose}>Keep order</button><button className="primary" onClick={() => { onConfirm(); onClose(); }}>{sent ? "Remove items" : "Cancel Order"}</button></div>
+      <h3>Reason</h3>
+      <div className="row" role="radiogroup" aria-label="Reason" style={{ flexWrap: "wrap", justifyContent: "flex-start", gap: 8 }}>
+        {CANCEL_REASONS.map((r) => <button key={r} role="radio" aria-checked={reason === r} className={reason === r ? "selected" : ""} onClick={() => setReason(r)}>{r}</button>)}
+      </div>
+      <label className="field" style={{ marginTop: 10 }}>{reason === "Other" ? "What happened (needed for Other)" : "Note (optional)"}<input value={note} maxLength={120} aria-label="Cancel note" onChange={(e) => setNote(e.target.value)} /></label>
+      <p className="muted">The reason is recorded with your name.</p>
+      <div className="actions"><button onClick={onClose}>Keep order</button><button className="primary" disabled={!ready} onClick={() => { onConfirm(reason, note.trim()); onClose(); }}>{sent ? "Remove items" : "Cancel Order"}</button></div>
     </Proto>
   );
 }
@@ -82,6 +110,8 @@ export interface MemberSummary {
   recent: Array<{ orderId: string; at: number; totalCents: number; status: string; items: string; where: string }>;
   /** Promotions limited per customer that this member has already used as often as allowed. */
   promoExhausted?: string[];
+  /** The vouchers they can still use. */
+  vouchers?: MemberVoucher[];
 }
 const isMemberId = (s: string) => /^[0-9a-f-]{36}$/i.test(s);
 export async function loadMember(id: string, /** The order on the till: it does not count against its own member's limits. */ orderId?: string): Promise<MemberSummary | null> {
@@ -97,7 +127,7 @@ const memberWhen = (ms: number) => new Date(ms).toLocaleDateString("en-GB", { da
  * The member on this order (handout 4.6): find one by name or phone, or add a new one, and attach them. Once attached the till shows their
  * credit, their points and their last orders, and the order becomes theirs: it earns points when paid and shows in their history.
  */
-export function CustomerDialog({ current, info, usePoints, pointsWorthCents, onUsePoints, onSave, onClose }: { current: string; info: MemberSummary | null; usePoints: boolean; /** What the points would take off this order. */ pointsWorthCents: number; onUsePoints: (on: boolean) => void; onSave: (id: string) => void; onClose: () => void }) {
+export function CustomerDialog({ current, info, usePoints, pointsWorthCents, onUsePoints, onSave, onClose, reward, rewardBlocked, onReward }: { /** The member's voucher on this order (its id), why one cannot be chosen right now, and choosing or removing one. */ reward?: string | null; rewardBlocked?: string | null; onReward?: (v: MemberVoucher | null) => void; current: string; info: MemberSummary | null; usePoints: boolean; /** What the points would take off this order. */ pointsWorthCents: number; onUsePoints: (on: boolean) => void; onSave: (id: string) => void; onClose: () => void }) {
   const [q, setQ] = useState("");
   const [found, setFound] = useState<Array<{ id: string; name: string | null; phone: string | null; points: number; creditCents: number }> | null>(null);
   const [adding, setAdding] = useState(false);
@@ -137,6 +167,23 @@ export function CustomerDialog({ current, info, usePoints, pointsWorthCents, onU
           <label className="row" style={{ cursor: "pointer" }}><span>Use points on this order{pointsWorthCents > 0 ? ` (${formatMoney(pointsWorthCents)} off)` : ""}</span><input type="checkbox" aria-label="Use points on this order" checked={usePoints} disabled={m.points < info.rewards.minPointsRedeem} onChange={(e) => onUsePoints(e.target.checked)} /></label>
         )}
         {info.rewards.pointsEnabled && m.points > 0 && m.points < info.rewards.minPointsRedeem && <p className="muted">Points can be used from {info.rewards.minPointsRedeem} points.</p>}
+        {onReward && (info.vouchers?.length ?? 0) > 0 && (
+          <>
+            <h3>Rewards</h3>
+            <div aria-label="Rewards">
+              {info.vouchers!.map((v) => {
+                const on = reward === v.id;
+                return (
+                  <div className="row" key={v.id}>
+                    <span>{v.title}{v.minSpendCents > 0 ? ` · min. ${formatMoney(v.minSpendCents)}` : ""}{v.expiresAt ? ` · expires ${creditDay(v.expiresAt)}` : ""}</span>
+                    <button className={on ? "selected" : ""} disabled={!on && !!rewardBlocked} title={!on && rewardBlocked ? rewardBlocked : undefined} onClick={() => onReward(on ? null : v)}>{on ? "Remove" : "Redeem"}</button>
+                  </div>
+                );
+              })}
+              {rewardBlocked && !reward && <p className="muted">{rewardBlocked}</p>}
+            </div>
+          </>
+        )}
         <h3>Last orders</h3>
         <div aria-label="Last orders">
           {info.recent.length === 0 && <p className="muted">No orders yet.</p>}
@@ -299,7 +346,10 @@ export function TaxDialog({ name, current, onSet, onClose }: { name: string; cur
 /** A promo code on the order as the till holds it (Scan Coupon). The amount follows the order as items change. */
 /** A bounce-back voucher on the ticket. */
 export interface TillVoucher { code: string; amountCents: number; title: string; promotionId?: string; supplierCents?: number; funderName?: string }
-export interface TillCoupon { code: string; title: string; kind: "percent" | "amount"; value: number; minSpendCents: number }
+export interface TillCoupon { code: string; title: string; kind: "percent" | "amount"; value: number; minSpendCents: number; /** Set when this is a member's own voucher (not a promo code): which one, and the items it is limited to, if any. */ memberVoucher?: { id: string; productIds: string[]; categories: string[] } }
+/** A voucher in a member's wallet, as the till lists it. */
+export interface MemberVoucher { id: string; title: string; amountCents: number; minSpendCents: number; expiresAt: number | null; productIds: string[]; categories: string[] }
+export const memberVoucherCoupon = (v: MemberVoucher): TillCoupon => ({ code: "REWARD", title: v.title, kind: "amount", value: v.amountCents, minSpendCents: v.minSpendCents, memberVoucher: { id: v.id, productIds: v.productIds, categories: v.categories } });
 /** What a code takes off an items subtotal: the same sum the server does. */
 export const couponCents = (c: Pick<TillCoupon, "kind" | "value">, subtotalCents: number): number => Math.max(0, Math.min(subtotalCents, c.kind === "percent" ? Math.floor((subtotalCents * c.value) / 100) : c.value));
 

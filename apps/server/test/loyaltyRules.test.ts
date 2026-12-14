@@ -263,6 +263,24 @@ describe("staff give a member a voucher by hand", () => {
     expect((await place([{ productId: "kaya-toast", qty: 1 }], u.token, { couponId: again.id })).status).toBe(200);
     expect((await staff(`/api/members/${u.member.id}/vouchers/${again.id}`, { method: "DELETE" })).status).toBe(404);
   });
+  it("a cashier spends a member's voucher at the till: once, for one order; a payment given up hands it back", async () => {
+    const u = await signIn("yui@example.com");
+    const made = await staff(`/api/members/${u.member.id}/vouchers`, { body: { title: "Event S$5", amountCents: 500, minSpendCents: 1000, note: "Event", idempotencyKey: "gv-4" } });
+    const v = made.json.vouchers.find((x: any) => x.title === "Event S$5");
+    const listed = async () => (await staff(`/api/members/${u.member.id}/summary`)).json.vouchers.filter((x: any) => x.id === v.id);
+    expect(await listed()).toMatchObject([{ amountCents: 500, minSpendCents: 1000 }]); // the till sees it on the member
+    const use = (orderId: string, itemsCents = 2000) => staff(`/api/members/${u.member.id}/vouchers/${v.id}/use`, { body: { orderId, itemsCents } });
+    expect((await use("till-o1", 900)).json.error).toBe("below_minimum");
+    expect((await use("till-o1")).json).toMatchObject({ ok: true, replayed: false, amountCents: 500 });
+    expect((await use("till-o1")).json.replayed).toBe(true); // pressing Done again is the same use
+    expect((await use("till-o2")).json.error).toBe("voucher_not_available"); // never on two orders
+    expect(await listed()).toHaveLength(0);
+    expect((await staff(`/api/members/${u.member.id}/vouchers/${v.id}/release`, { body: { orderId: "till-o2" } })).status).toBe(200); // another order's name frees nothing
+    expect(await listed()).toHaveLength(0);
+    expect((await staff(`/api/members/${u.member.id}/vouchers/${v.id}/release`, { body: { orderId: "till-o1" } })).status).toBe(200);
+    expect(await listed()).toHaveLength(1); // back with the member
+    expect((await use("till-o2")).json.ok).toBe(true);
+  });
 });
 
 describe("the platform's switch for a shop's rewards, while the server runs", () => {

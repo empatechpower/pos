@@ -60,14 +60,51 @@ describe("discount rules and approvals", () => {
     expect((await put({ reasons: "anything" })).status).toBe(400);
     expect((await put({ reasons: [] })).json.reasons).toBeUndefined(); // back to the built-in list
   });
+  it("a reason can be a set discount with its own percentage; the percentages follow the list", async () => {
+    const put = (body: object) => call("/api/settings/discounts", { bearer: tok.M1, method: "PUT", body: { cashierMaxPercent: 10, cashierMaxAmountCents: 500, ...body } });
+    const set = await put({ reasons: ["EV10", "Discount", "PARTY PACKAGE"], fixed: { ev10: 10, "PARTY PACKAGE": 100, Discount: 0, Gone: 20, EV10x: 5 } });
+    expect(set.json.fixed).toEqual({ EV10: 10, "PARTY PACKAGE": 100 }); // only reasons on the list, only 1 to 100; the name is the list's own spelling
+    expect((await call("/api/settings/discounts", { bearer: tok.C1 })).json.fixed).toEqual({ EV10: 10, "PARTY PACKAGE": 100 });
+    expect((await put({})).json.fixed).toEqual({ EV10: 10, "PARTY PACKAGE": 100 }); // changing the limits leaves them alone
+    expect((await put({ reasons: ["EV10", "Discount"] })).json.fixed).toEqual({ EV10: 10 }); // a reason taken off the list takes its percentage with it
+    expect((await put({ reasons: [] })).json.fixed).toBeUndefined();
+  });
+  it("a ticket cancelled before it was sent is recorded with its reason and who did it", async () => {
+    const send = (tickets: unknown, bearer = tok.C1) => call("/api/till/cancelled", { bearer, method: "POST", body: { tickets } });
+    expect((await send("no")).status).toBe(400);
+    const r = await send([{ reason: "Customer left", byCode: "C1", byName: "Cat Cashier", items: 2, totalCents: 1544, orderType: "Dine in", table: "Q", lines: ["1x Wing", "1x Lemon Tea"], at: 1 }, { reason: "", items: 1 }, { reason: "Other", note: "rang up twice", unsentOnly: true, orderId: "o-1", items: 1, totalCents: 350, orderType: "Dine in", lines: ["1x Tea"], at: 2 }]);
+    expect(r.json).toEqual({ ok: true, recorded: 2 }); // one with no reason is not a record
+    const rows = (await db.query("SELECT action, detail FROM audit_log WHERE merchant_id='bp' AND action IN ('order.cancelled_unsent','order.unsent_items_removed') ORDER BY id")).rows;
+    expect(rows.map((x) => x.action)).toEqual(["order.cancelled_unsent", "order.unsent_items_removed"]);
+    expect(rows[0].detail).toMatchObject({ reason: "Customer left", byName: "Cat Cashier", items: 2, totalCents: 1544, table: "Q", lines: ["1x Wing", "1x Lemon Tea"] });
+    expect(rows[1].detail).toMatchObject({ reason: "Other", note: "rang up twice", orderId: "o-1" });
+  });
 
   it("starts with sensible limits a cashier may use alone, and only a manager changes them", async () => {
-    expect((await call("/api/settings/discounts", { bearer: tok.C1 })).json).toEqual({ cashierMaxPercent: 10, cashierMaxAmountCents: 500, overrideNeedsManager: true });
+    expect((await call("/api/settings/discounts", { bearer: tok.C1 })).json).toEqual({ cashierMaxPercent: 10, cashierMaxAmountCents: 500, overrideNeedsManager: true, openPriceMaxCents: 5000 });
     expect((await call("/api/settings/discounts", { bearer: tok.C1, method: "PUT", body: { cashierMaxPercent: 50, cashierMaxAmountCents: 0 } })).status).toBe(403);
     expect((await call("/api/settings/discounts", { bearer: tok.M1, method: "PUT", body: { cashierMaxPercent: 101, cashierMaxAmountCents: 0 } })).status).toBe(400);
     const set = await call("/api/settings/discounts", { bearer: tok.M1, method: "PUT", body: { cashierMaxPercent: 15, cashierMaxAmountCents: 300, overrideNeedsManager: true } });
-    expect(set.json).toEqual({ cashierMaxPercent: 15, cashierMaxAmountCents: 300, overrideNeedsManager: true });
+    expect(set.json).toEqual({ cashierMaxPercent: 15, cashierMaxAmountCents: 300, overrideNeedsManager: true, openPriceMaxCents: 5000 });
     expect((await call("/api/settings/discounts", { bearer: tok.C1 })).json.cashierMaxPercent).toBe(15);
+  });
+
+  it("an open-price item: marked on the item, never orderable by a customer, and the cashier's limit is the shop's to set", async () => {
+    const mark = (on: boolean) => call("/api/catalog/products", { bearer: tok.M1, body: { id: "kaya-toast", name: "Kaya Toast", category: "Toast", openPrice: on } });
+    const product = async () => ((await call("/api/catalog")).json.products as any[]).find((x) => x.id === "kaya-toast");
+    expect((await mark(true)).status).toBe(200);
+    expect((await product()).openPrice).toBe(true);
+    const o = await call("/api/shop/orders", { body: { channelId: "take-away", items: [{ productId: "kaya-toast", qty: 1 }] } });
+    expect(o.status).toBeGreaterThanOrEqual(400);
+    expect(JSON.stringify(o.json)).toContain("unavailable");
+    expect((await mark(false)).status).toBe(200);
+    expect(await product()).not.toHaveProperty("openPrice");
+    // The limit: kept when not sent, set when sent, refused when it is not a whole number of cents.
+    const put = (body: object) => call("/api/settings/discounts", { bearer: tok.M1, method: "PUT", body: { cashierMaxPercent: 15, cashierMaxAmountCents: 300, ...body } });
+    expect((await put({ openPriceMaxCents: 2000 })).json.openPriceMaxCents).toBe(2000);
+    expect((await put({})).json.openPriceMaxCents).toBe(2000);
+    expect((await put({ openPriceMaxCents: -1 })).status).toBe(400);
+    expect((await put({ openPriceMaxCents: 5000 })).json.openPriceMaxCents).toBe(5000);
   });
 
   it("a cashier gets a manager's approval by typing the manager's code and PIN; wrong or non-manager PINs are refused", async () => {

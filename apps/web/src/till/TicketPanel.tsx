@@ -3,7 +3,7 @@ import { kg, COURSE_NAMES, formatMoney, optionLines, packEntries } from "@pos/co
 import { effUnit, optionsOf, packOf, type BagLine } from "./types";
 
 /** The details under a line: its choices, a price set by hand, discounts, and the kitchen note. */
-function details(l: BagLine): Array<{ text: string; amount?: string; strong?: boolean }> {
+export function lineDetails(l: BagLine): Array<{ text: string; amount?: string; strong?: boolean }> {
   const out: Array<{ text: string; amount?: string; strong?: boolean }> = [];
   if (l.weight) out.push({ text: `${l.qty > 1 ? `${l.qty} x ` : ""}${kg(l.weight.grams)} kg x ${formatMoney(l.item.priceCents)}/kg${l.weight.manual ? " (typed)" : ""}` });
   for (const o of l.options) out.push({ text: optionLines([o])[0]!, amount: o.priceCents * ((o.qty || 1) - (o.freeQty ?? 0)) > 0 ? `+${formatMoney(o.priceCents * ((o.qty || 1) - (o.freeQty ?? 0)))}` : undefined }); // units inside the free allowance cost nothing
@@ -17,7 +17,7 @@ function details(l: BagLine): Array<{ text: string; amount?: string; strong?: bo
 }
 
 function Line({ l, kitchen, collapsed, onToggle, onHold, onEdit, onQty, onRemove, bin, setBin, swipeRemoves }: { l: BagLine; /** Where a sent line is in the kitchen. */ kitchen?: "ready" | "served"; collapsed: boolean; onToggle: () => void; /** Press and hold: sell this line through the next dining channel. */ onHold?: () => void; onEdit: () => void; onQty: (d: number) => void; onRemove: () => void; bin: boolean; setBin: (open: boolean) => void; swipeRemoves: boolean }) {
-  const det = details(l);
+  const det = lineDetails(l);
   // What the prototype puts on the grey line under the details; ours adds "sent", the seat and "Held".
   const meta = [l.sent ? (kitchen === "served" ? "✓ served" : kitchen === "ready" ? "● ready to serve" : "✓ sent") : "", l.course ? COURSE_NAMES[l.course] ?? `Course ${l.course}` : "", l.seat ? `Seat ${l.seat}` : "", l.channelName ?? "", l.hold ? "Held" : ""].filter(Boolean);
   const more = det.length > 0 || meta.length > 0;

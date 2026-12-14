@@ -24,7 +24,7 @@ export interface TillSettings {
 /** The lists this till actually uses: its own when it has them, else the shop's. */
 export const actionsPref = (t: TillSettings): ArrangePref => t.thisTill?.actions ?? t.actions;
 export const tendersPref = (t: TillSettings): ArrangePref => t.thisTill?.tenders ?? t.tenders;
-export interface CustomTender { id: string; name: string }
+export interface CustomTender { id: string; name: string; /** A voucher taken as payment: listed with the vouchers on the payment screen. */ voucher?: boolean; /** A voucher with a face value: what one of it pays. Missing = the cashier types the amount. */ valueCents?: number }
 export interface CustomAction { id: string; label: string; icon: string; color: string; url: string; where: "strip" | "dashboard" | "both" }
 /** Open a custom button's web address in a new tab. Only web addresses open; the new page cannot reach back into the till. */
 export function openCustomAction(a: CustomAction): void { if (/^https?:\/\//i.test(a.url)) window.open(a.url, "_blank", "noopener,noreferrer"); }

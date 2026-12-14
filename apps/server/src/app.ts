@@ -1360,6 +1360,29 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     (await revokeAgent(db, merchantId, req.params.id, req.staff!.id)) ? { ok: true } : reply.code(404).send({ error: "agent_not_found" }));
 
   app.get("/api/audit", { preHandler: needs("audit.read") }, async () => ({ entries: await recentAudit(db, merchantId) }));
+  /**
+   * Tickets cancelled at a till before they were sent or paid (Kickoff C8.2: the reason and who did it are recorded). Such a ticket never
+   * became an order, so this is its only trace. A till reports them as they happen, or at its next sync after working offline.
+   */
+  app.post<{ Body: { tickets?: Array<Record<string, unknown>> } }>("/api/till/cancelled", { preHandler: needs("wallet.spend") }, async (req, reply) => {
+    const list = Array.isArray(req.body?.tickets) ? req.body!.tickets!.slice(0, 200) : null;
+    if (!list) return reply.code(400).send({ error: "tickets is a list" });
+    const text = (v: unknown, max: number) => String(v ?? "").replace(/\s+/g, " ").trim().slice(0, max);
+    let recorded = 0;
+    for (const t of list) {
+      const reason = text(t?.reason, 40);
+      if (!reason) continue;
+      const cents = Number(t?.totalCents), items = Number(t?.items), at = Number(t?.at);
+      await audit(db, merchantId, req.staff!.id, t?.unsentOnly ? "order.unsent_items_removed" : "order.cancelled_unsent", {
+        reason, ...(text(t?.note, 120) ? { note: text(t?.note, 120) } : {}), byCode: text(t?.byCode, 20), byName: text(t?.byName, 60),
+        items: Number.isSafeInteger(items) && items >= 0 ? items : 0, totalCents: Number.isSafeInteger(cents) && cents >= 0 ? cents : 0,
+        orderType: text(t?.orderType, 60), ...(text(t?.table, 30) ? { table: text(t?.table, 30) } : {}), ...(text(t?.orderId, 64) ? { orderId: text(t?.orderId, 64) } : {}),
+        lines: (Array.isArray(t?.lines) ? (t!.lines as unknown[]) : []).slice(0, 20).map((l) => text(l, 80)), at: Number.isFinite(at) ? at : null, device: req.device?.name ?? null,
+      });
+      recorded++;
+    }
+    return { ok: true, recorded };
+  });
 
   // ---- customer ordering and shop look ------------------------------------------------------
 
@@ -1849,7 +1872,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       await audit(db, merchantId, req.staff!.id, "catalog.outlet_dates", { productId: req.params.id, outlet: outletId, sellFrom: b.sellFrom ?? null, sellUntil: b.sellUntil ?? null });
       return { ok: true, version: r.version };
     });
-    app.post<{ Body: { id?: string; name?: string; category?: string; subcategory?: string | null; soldOut?: boolean; pointsExempt?: boolean; bcrs?: boolean; priceCents?: number; description?: string; altName?: string; names?: Record<string, string>; builder?: BuilderSpec | null; taxInclusive?: boolean | null; taxGroup?: string | null; stock?: ProductStock | null; options?: OptionGroup[]; byWeight?: boolean; bcrsUnits?: number; sellFrom?: number | null; sellUntil?: number | null; packagingProductId?: string | null; containersPerUnit?: number; systemManaged?: boolean; setPackaging?: "set" | "parts" | "both" } }>(
+    app.post<{ Body: { id?: string; name?: string; category?: string; subcategory?: string | null; soldOut?: boolean; pointsExempt?: boolean; bcrs?: boolean; priceCents?: number; description?: string; altName?: string; names?: Record<string, string>; builder?: BuilderSpec | null; taxInclusive?: boolean | null; taxGroup?: string | null; stock?: ProductStock | null; options?: OptionGroup[]; byWeight?: boolean; bcrsUnits?: number; sellFrom?: number | null; sellUntil?: number | null; packagingProductId?: string | null; containersPerUnit?: number; systemManaged?: boolean; setPackaging?: "set" | "parts" | "both"; openPrice?: boolean } }>(
       "/api/catalog/products",
       manage,
       async (req, reply) => {
@@ -1875,7 +1898,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
         if (b.taxGroup !== undefined && b.taxGroup !== null && (typeof b.taxGroup !== "string" || b.taxGroup.length > 40)) return bad(reply, "taxGroup must be a short name or null");
         if (b.builder !== undefined && b.builder !== null && (typeof b.builder !== "object" || Array.isArray(b.builder))) return bad(reply, "builder must be an object with groups or variants, or null to remove it");
         return changed(req, reply, "product", () =>
-          cat.upsertProduct({ id: b.id, name: b.name!.trim(), category: b.category!.trim(), ...(b.subcategory !== undefined ? { subcategory: b.subcategory } : {}), soldOut: b.soldOut, pointsExempt: b.pointsExempt, bcrs: b.bcrs, priceCents: b.priceCents, description: b.description, altName: b.altName, names: b.names, builder: b.builder, taxInclusive: b.taxInclusive, taxGroup: b.taxGroup, stock: b.stock, options: b.options, ...(typeof b.byWeight === "boolean" ? { byWeight: b.byWeight } : {}), ...(b.bcrsUnits !== undefined ? { bcrsUnits: b.bcrsUnits } : {}), ...(b.sellFrom === null || Number.isFinite(b.sellFrom) ? { sellFrom: b.sellFrom } : {}), ...(b.sellUntil === null || Number.isFinite(b.sellUntil) ? { sellUntil: b.sellUntil } : {}), ...(b.packagingProductId === null || typeof b.packagingProductId === "string" ? { packagingProductId: b.packagingProductId } : {}), ...(b.containersPerUnit !== undefined ? { containersPerUnit: b.containersPerUnit } : {}), ...(typeof b.systemManaged === "boolean" ? { systemManaged: b.systemManaged } : {}), ...(b.setPackaging !== undefined ? { setPackaging: b.setPackaging } : {}) }),
+          cat.upsertProduct({ id: b.id, name: b.name!.trim(), category: b.category!.trim(), ...(b.subcategory !== undefined ? { subcategory: b.subcategory } : {}), soldOut: b.soldOut, pointsExempt: b.pointsExempt, bcrs: b.bcrs, priceCents: b.priceCents, description: b.description, altName: b.altName, names: b.names, builder: b.builder, taxInclusive: b.taxInclusive, taxGroup: b.taxGroup, stock: b.stock, options: b.options, ...(typeof b.byWeight === "boolean" ? { byWeight: b.byWeight } : {}), ...(typeof b.openPrice === "boolean" ? { openPrice: b.openPrice } : {}), ...(b.bcrsUnits !== undefined ? { bcrsUnits: b.bcrsUnits } : {}), ...(b.sellFrom === null || Number.isFinite(b.sellFrom) ? { sellFrom: b.sellFrom } : {}), ...(b.sellUntil === null || Number.isFinite(b.sellUntil) ? { sellUntil: b.sellUntil } : {}), ...(b.packagingProductId === null || typeof b.packagingProductId === "string" ? { packagingProductId: b.packagingProductId } : {}), ...(b.containersPerUnit !== undefined ? { containersPerUnit: b.containersPerUnit } : {}), ...(typeof b.systemManaged === "boolean" ? { systemManaged: b.systemManaged } : {}), ...(b.setPackaging !== undefined ? { setPackaging: b.setPackaging } : {}) }),
         );
       },
     );
@@ -2430,6 +2453,35 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       await audit(db, merchantId, req.staff!.id, "member.voucher_removed", { memberId: req.params.id, title: gone.title, amountCents: gone.amountCents });
       return { ok: true, vouchers: await members.coupons(req.params.id) };
     });
+    /**
+     * A member's own voucher spent at the till: marked used for one order, once (a retry for the same order is the same use). Two orders can
+     * never use the same voucher. Cancelling the order frees it again (reverseForOrder). The minimum spend is on the items, as on the customer's page.
+     */
+    app.post<{ Params: { id: string; voucherId: string }; Body: { orderId?: string; itemsCents?: number } }>("/api/members/:id/vouchers/:voucherId/use", { preHandler: needs("wallet.spend") }, async (req, reply) => {
+      const orderId = String(req.body?.orderId ?? ""), items = req.body?.itemsCents;
+      if (!orderId || orderId.length > 64 || !Number.isSafeInteger(items) || (items as number) < 0) return reply.code(400).send({ error: "orderId and itemsCents are required" });
+      const m = /^[0-9a-f-]{36}$/i.test(req.params.id) ? await members.byId(req.params.id) : null;
+      if (!m) return reply.code(404).send({ error: "member_not_found" });
+      const had = await db.query("SELECT title, amount_cents FROM member_coupons WHERE id::text=$1 AND member_id=$2 AND merchant_id=$3 AND used_order_id=$4", [req.params.voucherId, m.id, merchantId, orderId]);
+      if (had.rows[0]) return { ok: true, replayed: true, title: had.rows[0].title as string, amountCents: Number(had.rows[0].amount_cents) };
+      const c = await members.coupon(m.id, req.params.voucherId);
+      if (!c) return reply.code(409).send({ error: "voucher_not_available", message: "That voucher has been used already or has expired." });
+      if ((items as number) < c.minSpendCents) return reply.code(409).send({ error: "below_minimum", message: `That voucher needs ${formatMoney(c.minSpendCents)} of items.` });
+      await members.linkOrder(orderId, m.id, 0);
+      if (!(await members.useCoupon(m.id, c.id, orderId))) return reply.code(409).send({ error: "voucher_not_available", message: "That voucher has just been used on another order." });
+      await audit(db, merchantId, req.staff!.id, "member.voucher_used", { memberId: m.id, orderId, title: c.title, amountCents: c.amountCents });
+      return { ok: true, replayed: false, title: c.title, amountCents: c.amountCents };
+    });
+    /** The payment was given up before the order was paid: the voucher goes back to the member. Never for an order that is paid. */
+    app.post<{ Params: { id: string; voucherId: string }; Body: { orderId?: string } }>("/api/members/:id/vouchers/:voucherId/release", { preHandler: needs("wallet.spend") }, async (req, reply) => {
+      const orderId = String(req.body?.orderId ?? "");
+      if (!orderId || orderId.length > 64 || !/^[0-9a-f-]{36}$/i.test(req.params.id)) return reply.code(400).send({ error: "orderId is required" });
+      const o = reduceOrder(orderId, await store.eventsForOrder(orderId));
+      if (o && (o.coupon || isFullyPaid(o, config)) && o.stage !== "cancelled" && !o.voided) return reply.code(409).send({ error: "order_has_it", message: "That order has already taken the voucher." });
+      await members.releaseCoupon(req.params.id, req.params.voucherId, orderId);
+      await audit(db, merchantId, req.staff!.id, "member.voucher_released", { memberId: req.params.id, orderId, voucherId: req.params.voucherId });
+      return { ok: true };
+    });
     app.get<{ Params: { id: string }; Querystring: { order?: string } }>("/api/members/:id/summary", { preHandler: needs("wallet.read") }, async (req, reply) => {
       const m = /^[0-9a-f-]{36}$/i.test(req.params.id) ? await members.byId(req.params.id) : null;
       if (!m) return reply.code(404).send({ error: "member_not_found" });
@@ -2444,6 +2496,8 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
         member: { id: m.id, name: m.name, phone: m.phone, email: m.email, points: m.pointsBalance, creditCents: await balanceOf(db, merchantId, m.id) },
         credit: await creditState(db, merchantId, m.id),
         rewards: { pointsEnabled: config.rewards.pointsEnabled, minPointsRedeem: config.pricing.minPointsRedeem },
+        // The vouchers they can still use, so the cashier can spend one on this order.
+        vouchers: (await members.coupons(m.id)).map((c) => ({ id: c.id, title: c.title, amountCents: c.amountCents, minSpendCents: c.minSpendCents, expiresAt: c.expiresAt ? c.expiresAt.getTime() : null, productIds: c.productIds, categories: c.categories })),
         recent,
         promoExhausted: await (async () => {
           // Promotions limited per customer that this member has used as often as allowed (the order on the till does not count against itself).

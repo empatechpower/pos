@@ -75,4 +75,6 @@ export interface HeldOrder {
   /** The open order this was taken from, when it is changes to a sent order. */
   orderId?: string;
   fees?: TillFee[];
+  /** A promo code or a member's voucher chosen for this order (nothing is used up until it is paid). */
+  coupon?: { code: string; title: string; kind: "percent" | "amount"; value: number; minSpendCents: number; memberVoucher?: { id: string; productIds: string[]; categories: string[] } };
 }
