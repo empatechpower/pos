@@ -108,6 +108,11 @@ const deviceToken = (req: FastifyRequest) => {
 export const maskEmail = (email: string): string => { const at = email.lastIndexOf("@"); return at < 1 ? "***" : `${email.slice(0, Math.min(2, at))}***${email.slice(at)}`; };
 
 export async function buildApp({ config, store, db, catalog, catalogAdmin, print, logger = true, trustProxy = false, integrations, now, alertMailbox, alertWatchMs, gmailPushTopic, gmailPushLog, mailboxCheckMs, imapFactory, env = process.env, platform, rewardsAllowed: rewardsAtStart = true, slipReader }: Deps) {
+  /** Each item's category by id, for receipts and reports: the menu's items, and the ones deleted from it since (past sales still carry them). */
+  const categoryPairs = async (): Promise<[string, string][]> => [
+    ...Object.entries((await catalogAdmin?.removedCategories().catch((): Record<string, string> => ({}))) ?? {}),
+    ...(await catalog.load()).products.map((p): [string, string] => [p.id, p.category]),
+  ];
   const app = Fastify({ logger, trustProxy });
   // Logo uploads arrive as raw image bytes.
   app.addContentTypeParser(["image/png", "image/jpeg", "image/webp"], { parseAs: "buffer", bodyLimit: 300 * 1024 + 1 }, (_req, body, done) => done(null, body));
@@ -236,7 +241,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     const service = profile?.customerService ?? env.CUSTOMER_SERVICE?.trim() ?? profile?.phone ?? undefined;
     if (service) ctx.customerService = service;
     // What each item is, for the line under its name: its category.
-    try { ctx.categoryOf = Object.fromEntries((await catalog.load()).products.map((p) => [p.id, p.category])); } catch { /* the receipt prints without it */ }
+    try { ctx.categoryOf = Object.fromEntries(await categoryPairs()); } catch { /* the receipt prints without it */ }
     const footer = (profile?.receiptFooter ?? "").split("\n").map((x) => x.trim()).filter(Boolean).slice(0, 4);
     if (footer.length) ctx.footer = footer;
     if (!db) return ctx;
@@ -268,7 +273,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   (app as unknown as { kds?: Kds | null }).kds = kds;
   async function kdsAfter(orderIds: string[]) {
     try {
-      const category = new Map((await catalog.load()).products.map((p) => [p.id, p.category]));
+      const category = new Map(await categoryPairs());
       for (const id of orderIds) {
         const order = reduceOrder(id, await store.eventsForOrder(id));
         if (order) await kds!.afterOrder(order, (await store.outletOfOrder?.(id)) ?? null, config, (pid) => category.get(pid) ?? "");
@@ -326,7 +331,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
         if (config.rewards.pointsEnabled) await members!.earnForOrder(id, pointsForPaid(config.rewards, paid));
         const card = config.rewards.stampCard;
         if (card.enabled) {
-          const cats = new Map((await catalog.load()).products.map((p) => [p.id, p.category]));
+          const cats = new Map(await categoryPairs());
           await members!.stampForOrder(id, stampsForOrder(card, paid, o.lines.filter((l) => !l.promoGift), (pid) => cats.get(pid)), card);
         }
       }
@@ -1029,7 +1034,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   const salesReport = async (fromDate?: string, toDate?: string, outlets: string[] | null = null) => {
     const { from, to, orders } = await ordersBetween(fromDate, toDate, false, outlets);
     const everyOne = (await ordersBetween(fromDate, toDate, true, outlets)).orders;
-    const cat = new Map((await catalog.load()).products.map((x) => [x.id, x.category]));
+    const cat = new Map(await categoryPairs());
     const days = new Map<string, { orders: number; cents: number }>();
     const hours = new Map<number, { orders: number; cents: number }>();
     const channels = new Map<string, { orders: number; cents: number }>();
@@ -1869,6 +1874,9 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       if (names !== undefined && (!names || typeof names !== "object" || Array.isArray(names))) return bad(reply, "names must be an object of language code to name");
       return changed(req, reply, "category", () => cat.renameCategory(from, to, names));
     });
+
+    /** Delete an item from the menu (catalog.ts, removeProduct): refused while a set meal, a container link or a promotion still needs it. */
+    app.delete<{ Params: { id: string } }>("/api/catalog/products/:id", manage, async (req, reply) => changed(req, reply, "product.remove", () => cat.removeProduct(req.params.id)));
 
     /** A copy of an item under a new name and price: everything else comes with it, except its barcode/SKU (catalog.ts, cloneProduct). */
     app.post<{ Params: { id: string }; Body: { name?: string; priceCents?: number } }>("/api/catalog/products/:id/clone", manage, async (req, reply) => {

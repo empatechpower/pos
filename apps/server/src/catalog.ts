@@ -780,6 +780,40 @@ export class PgCatalogStore implements CatalogStore {
    * promotions. The main price becomes `priceCents`; every other price list moves by the same amount, so a takeaway premium stays.
    */
   /**
+   * Delete an item from the menu, with its prices and settings in every price list. Orders already taken keep their own copy of the
+   * line, and a small record of the name and category stays behind for past reports. Refused while something else still needs the
+   * item: a set meal that has it as a part, an item packed in it, or a promotion that names it.
+   */
+  removeProduct(productId: string) {
+    return this.change(async (c) => {
+      const m = this.merchantId;
+      const row = (await c.query("SELECT name, category, system_managed FROM products WHERE merchant_id=$1 AND id=$2", [m, productId])).rows[0];
+      if (!row) throw new ChangeError("item not found");
+      const before = await this.read(c);
+      const sets = before.products.filter((p) => p.id !== productId && p.options?.some((g) => g.choices.some((ch) => ch.productId === productId)));
+      if (sets.length) throw new ChangeError(`${row.name} is part of ${sets.map((p) => p.name).join(", ")}: take it out of there first`);
+      const packed = before.products.filter((p) => p.id !== productId && p.packagingProductId === productId);
+      if (packed.length) throw new ChangeError(`${row.name} is the take-away container of ${packed.slice(0, 5).map((p) => p.name).join(", ")}${packed.length > 5 ? ` and ${packed.length - 5} more` : ""}: give those another container first`);
+      if ((await c.query("SELECT 1 FROM category_packaging WHERE merchant_id=$1 AND packaging_product_id=$2", [m, productId])).rowCount) throw new ChangeError(`${row.name} is a category's take-away container: change that category's container first`);
+      if ((before.promotions ?? []).some((x) => JSON.stringify(x).includes(JSON.stringify(productId)))) throw new ChangeError(`${row.name} is named in a promotion: take it out of the promotion first`);
+      for (const t of ["pricebook_prices", "pricebook_off", "pricebook_option_prices", "price_overrides", "price_changes", "product_outlet_dates", "outlet_menu_overrides", "product_images", "product_costs", "tax_rules"]) {
+        await c.query(`DELETE FROM ${t} WHERE merchant_id=$1 AND product_id=$2`, [m, productId]);
+      }
+      await c.query("DELETE FROM products WHERE merchant_id=$1 AND id=$2", [m, productId]);
+      await c.query(
+        "INSERT INTO removed_products (merchant_id,id,name,category) VALUES ($1,$2,$3,$4) ON CONFLICT (merchant_id,id) DO UPDATE SET name=EXCLUDED.name, category=EXCLUDED.category, removed_at=now()",
+        [m, productId, row.name, row.category]);
+      return { productId, name: row.name as string, category: row.category as string };
+    });
+  }
+
+  /** The category of every item deleted from the menu, by id: past sales still carry those ids. */
+  async removedCategories(): Promise<Record<string, string>> {
+    const r = await this.db.query("SELECT id, category FROM removed_products WHERE merchant_id=$1", [this.merchantId]);
+    return Object.fromEntries(r.rows.map((x) => [x.id as string, x.category as string]));
+  }
+
+  /**
    * One outlet's own sale dates for an item (ms; `until` excluded). They replace the brand's dates at that outlet. `null` for both puts the
    * outlet back to following the brand; a start with no end means sold there with no end.
    */

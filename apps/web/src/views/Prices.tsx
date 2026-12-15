@@ -306,6 +306,11 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
               <button className="secondary sm" onClick={() => void send("POST", "products", { id: p.id, name: p.name, category: p.category, pointsExempt: p.pointsExempt, soldOut: !p.soldOut }, p.soldOut ? "Back on sale." : "Marked sold out.")}>
                 {p.soldOut ? "Back on" : "Sold out"}
               </button>
+              <button className="secondary sm" style={{ color: "#b42318" }} title="Delete this item from the menu, with its prices in every price list. Orders already taken keep it, and past reports still show it." onClick={async () => {
+                if (await askConfirm({ title: `Delete ${p.name}?`, message: `${p.name} (${p.category}) comes off the menu everywhere, with its prices in every price list. Orders already taken keep it. This cannot be undone: to sell it again you would add it anew.`, ok: "Delete item", cancel: "Keep it" })) void send("DELETE", `products/${encodeURIComponent(p.id)}`, {}, `${p.name} is deleted from the menu.`);
+              }}>
+                Delete
+              </button>
             </div>
           );
         })}

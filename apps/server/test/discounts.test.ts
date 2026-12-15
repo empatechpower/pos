@@ -125,6 +125,21 @@ describe("discount rules and approvals", () => {
     expect((await call("/api/shop/orders", { body: { channelId: "take-away", items: [{ productId: "kaya-toast", qty: 1 }] } })).status).toBe(200);
   });
 
+  it("deleting an item: only someone who manages the menu may, it leaves the menu with its prices, and an item that does not exist is refused", async () => {
+    const add = await call("/api/catalog/products", { bearer: tok.M1, body: { name: "Rabbit", category: "Pet Grooming", priceCents: 0 } });
+    expect(add.status).toBe(200);
+    const id = ((await call("/api/catalog")).json.products as any[]).filter((x) => x.name === "Rabbit").at(-1).id as string;
+    expect((await call(`/api/catalog/products/${id}`, { bearer: tok.C1, method: "DELETE" })).status).toBe(403);
+    const gone = await call(`/api/catalog/products/${id}`, { bearer: tok.M1, method: "DELETE" });
+    expect(gone.status).toBe(200);
+    const after = (await call("/api/catalog")).json;
+    expect((after.products as any[]).some((x) => x.id === id)).toBe(false);
+    expect((after.pricebooks as any[]).some((b) => b.prices && id in b.prices)).toBe(false);
+    const again = await call(`/api/catalog/products/${id}`, { bearer: tok.M1, method: "DELETE" });
+    expect(again.status).toBe(400);
+    expect(JSON.stringify(again.json)).toContain("item not found");
+  });
+
   it("an open-price item: marked on the item, never orderable by a customer, and the cashier's limit is the shop's to set", async () => {
     const mark = (on: boolean) => call("/api/catalog/products", { bearer: tok.M1, body: { id: "kaya-toast", name: "Kaya Toast", category: "Toast", openPrice: on } });
     const product = async () => ((await call("/api/catalog")).json.products as any[]).find((x) => x.id === "kaya-toast");
