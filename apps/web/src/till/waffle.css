@@ -184,6 +184,7 @@
 .wt-heldcard .ln:first-of-type { margin-top: 6px; }
 .wt-heldcard .ln.note { color: #a05a00; font-style: italic; }
 .wt-panel .savebar:disabled { opacity: .45; cursor: default; }
+.wt-panel .savebar.grey { background: #c9c9c4; }
 
 /* Add Customer: the country code, the number typed, and a number pad. */
 .wt-memp { width: min(420px, 94vw); }

@@ -108,7 +108,7 @@ export function quoteOrder(catalog: Catalog, config: BusinessConfig, ctx: PriceC
     if (own && !otherMenus.has(own.id)) otherMenus.set(own.id, new Map(menuFor(catalog, { ...ctx, channelId: own.id }).map((x) => [x.id, x])));
     const m = (own ? otherMenus.get(own.id)! : menu).get(it.productId);
     // Sold by weight: weighed at the till only (nothing can be weighed online or at a kiosk). An open-price item is priced by the cashier.
-    if (!m || m.soldOut || m.byWeight || m.openPrice) return { ok: false, error: "unavailable", productId: it.productId };
+    if (!m || m.soldOut || m.byWeight || m.openPrice || m.notice) return { ok: false, error: "unavailable", productId: it.productId };
     let built: StoredBuild | undefined;
     let r: { ok: true; options: ChosenOption[]; extraCents: number; key: string };
     if (hasBuilder(m.builder)) {

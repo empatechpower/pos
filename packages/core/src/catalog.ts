@@ -63,6 +63,11 @@ export interface Product {
    * till). Not sold online or at the kiosk, where nothing can be weighed. See weight.ts.
    */
   byWeight?: boolean;
+  /**
+   * A notice-only item: it shows on the till, and tapping it shows this text and stops. It is never sold (no price is asked for, nothing
+   * goes on the order), and it is not shown online or at the kiosk. For a service the shop offers but does not ring up here yet.
+   */
+  notice?: string;
   /** Sold only from / until these moments (ms; until excluded): a seasonal item. Outside them it is not sold anywhere. */
   sellFrom?: number;
   sellUntil?: number;
@@ -709,11 +714,11 @@ export interface UpsellOffer { combo: MenuEntry; groupId: string; choiceId: stri
  * always possible: the caller then adds the item as it would have. Nothing is offered for an item weighed or built to order, or for a
  * combo, a part or a price that cannot be sold here right now.
  */
-export function upsellOffers(menu: readonly MenuEntry[], item: Pick<MenuEntry, "id" | "priceCents" | "byWeight" | "openPrice" | "builder" | "options">): UpsellOffer[] {
-  if (item.byWeight || item.openPrice || hasBuilder(item.builder) || item.options?.some((g) => g.choices.some((c) => c.productId))) return [];
+export function upsellOffers(menu: readonly MenuEntry[], item: Pick<MenuEntry, "id" | "priceCents" | "byWeight" | "openPrice" | "builder" | "options"> & { notice?: string }): UpsellOffer[] {
+  if (item.byWeight || item.openPrice || item.notice || hasBuilder(item.builder) || item.options?.some((g) => g.choices.some((c) => c.productId))) return [];
   const out: UpsellOffer[] = [];
   for (const combo of menu) {
-    if (combo.id === item.id || combo.soldOut || combo.byWeight || (combo.availability && combo.availability.state !== "ORDERABLE")) continue;
+    if (combo.id === item.id || combo.soldOut || combo.byWeight || combo.notice || (combo.availability && combo.availability.state !== "ORDERABLE")) continue;
     for (const g of combo.options ?? []) {
       if (!g.upsell || g.kind !== "single") continue;
       const c = g.choices.find((x) => x.productId === item.id && !x.soldOut);

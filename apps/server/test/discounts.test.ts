@@ -109,6 +109,22 @@ describe("discount rules and approvals", () => {
     expect((await call("/api/settings/discounts", { bearer: tok.C1 })).json.cashierMaxPercent).toBe(15);
   });
 
+  it("a notice-only item: its text is kept on the item, a customer can never order it, and clearing the text makes it ordinary again", async () => {
+    const mark = (notice: string | null) => call("/api/catalog/products", { bearer: tok.M1, body: { id: "kaya-toast", name: "Kaya Toast", category: "Toast", notice } });
+    const product = async () => ((await call("/api/catalog")).json.products as any[]).find((x) => x.id === "kaya-toast");
+    expect((await mark("  Ask the groomer:   no price here yet. ")).status).toBe(200);
+    expect((await product()).notice).toBe("Ask the groomer: no price here yet.");
+    const o = await call("/api/shop/orders", { body: { channelId: "take-away", items: [{ productId: "kaya-toast", qty: 1 }] } });
+    expect(o.status).toBeGreaterThanOrEqual(400);
+    expect(JSON.stringify(o.json)).toContain("unavailable");
+    // Saving something else about the item leaves the notice alone.
+    expect((await call("/api/catalog/products", { bearer: tok.M1, body: { id: "kaya-toast", name: "Kaya Toast", category: "Toast" } })).status).toBe(200);
+    expect((await product()).notice).toBe("Ask the groomer: no price here yet.");
+    expect((await mark(null)).status).toBe(200);
+    expect(await product()).not.toHaveProperty("notice");
+    expect((await call("/api/shop/orders", { body: { channelId: "take-away", items: [{ productId: "kaya-toast", qty: 1 }] } })).status).toBe(200);
+  });
+
   it("an open-price item: marked on the item, never orderable by a customer, and the cashier's limit is the shop's to set", async () => {
     const mark = (on: boolean) => call("/api/catalog/products", { bearer: tok.M1, body: { id: "kaya-toast", name: "Kaya Toast", category: "Toast", openPrice: on } });
     const product = async () => ((await call("/api/catalog")).json.products as any[]).find((x) => x.id === "kaya-toast");

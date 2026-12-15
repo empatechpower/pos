@@ -289,6 +289,17 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
               <button className={p.openPrice ? "primary sm" : "secondary sm"} aria-pressed={!!p.openPrice} title="Open price: the item has no price of its own, the cashier types one at each sale. Not sold online or at the kiosk." onClick={() => void send("POST", "products", { id: p.id, name: p.name, category: p.category, openPrice: !p.openPrice }, p.openPrice ? `${p.name} has its own price again.` : `${p.name} is now an open-price item: the cashier types its price at each sale.`)}>
                 {p.openPrice ? "Open price (typed at the till)" : "Open price"}
               </button>
+              <button className={p.notice ? "primary sm" : "secondary sm"} aria-pressed={!!p.notice} title="Notice only: the item shows on the till, and tapping it shows your text and stops. It is never sold, and it is not shown online or at the kiosk. For a service you offer but do not ring up here yet." onClick={async () => {
+                // Already notice only: the one question is whether to sell it as an ordinary item again (to change the text, do that, then set it anew).
+                if (p.notice) {
+                  if (await askConfirm({ title: `${p.name}: notice only`, message: `Its notice reads: "${p.notice}". Make it an ordinary item that can be sold again?`, ok: "Make it an ordinary item", cancel: "Keep the notice" })) void send("POST", "products", { id: p.id, name: p.name, category: p.category, notice: null }, `${p.name} is an ordinary item again.`);
+                  return;
+                }
+                const text = await askText({ title: `${p.name}: notice only`, message: "What the cashier reads when this item is tapped (up to 300 characters). The item will show on the till but will not be sold.", label: "Notice", ok: "Save" });
+                if (text) void send("POST", "products", { id: p.id, name: p.name, category: p.category, notice: text }, `${p.name} is now notice only: it shows its notice at the till and is not sold.`);
+              }}>
+                {p.notice ? "Notice only" : "Notice"}
+              </button>
               <button className={p.byWeight ? "primary sm" : "secondary sm"} aria-pressed={!!p.byWeight} title="Sold by weight: its prices are per kg and the till weighs each sale. Not sold online or at the kiosk." onClick={() => void send("POST", "products", { id: p.id, name: p.name, category: p.category, byWeight: !p.byWeight }, p.byWeight ? `${p.name} is sold by the piece again.` : `${p.name} is now sold by weight: its prices are per kg.`)}>
                 {p.byWeight ? "By weight (per kg)" : "By weight"}
               </button>

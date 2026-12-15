@@ -93,6 +93,8 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   const [cancelAsk, setCancelAsk] = useState(false);
   /** The W-Template look: the ticket line being changed in the item window (its key). */
   const [waffleLine, setWaffleLine] = useState<string | null>(null);
+  /** A notice-only item was tapped: its notice is on screen, and nothing goes on the order. */
+  const [noticeItem, setNoticeItem] = useState<MenuEntry | null>(null);
   /** The held order someone asked to discard: the reason is asked for first. */
   const [dropAsk, setDropAsk] = useState<string | null>(null);
   const [refundOpen, setRefundOpen] = useState(false);
@@ -485,6 +487,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       const r = resolveOptions(hit.options, found.variant);
       if (r.ok) { addWith(hit, found.variant); return `Added ${hit.name} (${r.options.filter((o) => o.variant).map((o) => o.name).join(" ")}).`; }
     }
+    if (hit.notice) { setDialog(null); setNoticeItem(hit); return ""; }
     if (hit.byWeight) { setDialog(null); setWeighing(hit); return ""; }
     if (hit.options?.length || hasBuilder(hit.builder)) { setDialog(null); setPicking(hit); return ""; }
     addWith(hit, []);
@@ -649,7 +652,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     const item = { id, name, category: "Extra", priceCents: cents, pricebookId: "" } as unknown as MenuEntry;
     setBag((cur) => [...cur, { key: `${id}#`, item, qty, selection: [], options: [], unitCents: cents, extra: true, override: { unitCents: cents, reason: "Open item", ...(a ? { approver: a } : {}) } }]);
   };
-  const addAsItIs = (item: MenuEntry) => { setPickStart(undefined); return item.openPrice ? setPricing(item) : item.byWeight ? setWeighing(item) : item.options?.length || hasBuilder(item.builder) || waffle ? setPicking(item) : addWith(item, []); };
+  const addAsItIs = (item: MenuEntry) => { setPickStart(undefined); if (item.notice) return setNoticeItem(item); return item.openPrice ? setPricing(item) : item.byWeight ? setWeighing(item) : item.options?.length || hasBuilder(item.builder) || waffle ? setPicking(item) : addWith(item, []); };
   /** The W-Template's dialog: the choices, how many, a discount on this item and a note, in one save. The price, the cashier's discount limit and the manager's approval are the till's own. */
   const waffleAdd = async (item: MenuEntry, selection: ChosenOptionInput[], x: { qty: number; note: string; discount: { name: string; percent: number } | null }) => {
     if (splitLocked()) return notify(SPLIT_LOCKED);
@@ -1921,6 +1924,25 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
             onClose={() => setPicking(null)} onAdd={(build, note) => { addBuilt(picking, build, note); setPicking(null); }} />
         </div>
       )}
+      {noticeItem && (waffle ? (
+        <div className="wt-ovl" role="dialog" aria-modal="true" aria-label={noticeItem.name}>
+          <div className="wt-panel">
+            <div className="body">
+              <button className="x" aria-label="Close" onClick={() => setNoticeItem(null)}>✕</button>
+              <div className="mtitle">{noticeItem.category} — {noticeItem.name}</div>
+              <p className="wt-say">{noticeItem.notice}</p>
+              <p className="wt-fine">This item is not sold at the till. Nothing was added to the order.</p>
+            </div>
+            <button className="savebar grey" onClick={() => setNoticeItem(null)}>Close</button>
+          </div>
+        </div>
+      ) : (
+        <ProtoModal title={`${noticeItem.category} — ${noticeItem.name}`} onClose={() => setNoticeItem(null)}>
+          <p>{noticeItem.notice}</p>
+          <p className="muted">This item is not sold at the till. Nothing was added to the order.</p>
+          <div className="actions"><button className="primary" onClick={() => setNoticeItem(null)}>Close</button></div>
+        </ProtoModal>
+      ))}
       {waffle && waffleLine && (() => {
         const l = bag.find((b) => b.key === waffleLine);
         if (!l) return null;
