@@ -15,6 +15,7 @@ import { DiscountPolicyPanel } from "./DiscountPolicyPanel";
 import { PaynowPanel } from "./PaynowPanel";
 import { isTraining } from "../training";
 import { getDeviceCode, setDeviceCode } from "../db";
+import { atBase } from "../base";
 import { setLayout } from "../prefs";
 import { READY_LOOKS, lookOf } from "../looks";
 import { loadFloor, saveFloor, useFloor, type FloorSettings } from "../floor";
@@ -138,7 +139,7 @@ function Terminals({ onMsg }: { onMsg: (m: string) => void }) {
   return (
     <>
       <h3>Soundbox</h3>
-      <p className="muted">A spare phone or tablet at the counter that shows the customer the PayNow QR and says the amount aloud when the money arrives. On that device, open <b>{location.origin}/soundbox</b>. It shows a QR and a six-digit code: scan the QR with this till's camera, or type the code here.</p>
+      <p className="muted">A spare phone or tablet at the counter that shows the customer the PayNow QR and says the amount aloud when the money arrives. On that device, open <b>{location.origin}{atBase("/soundbox")}</b>. It shows a QR and a six-digit code: scan the QR with this till's camera, or type the code here.</p>
       {list.map((t) => (
         <div className="settingsgroup" key={t.id}>
           <span><b>{t.name}</b> · {t.online ? "connected" : "not connected (PayNow QRs show on this till only)"}</span>

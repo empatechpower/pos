@@ -34,6 +34,7 @@ async function call(url: string, o: { method?: string; body?: object; staff?: st
 const config = PRESETS.fastServe("bp", "Bailey & Patch", "EV");
 beforeAll(async () => {
   ({ db, stop } = await startTestDb());
+  await db.query("ALTER TABLE ledger_entries DISABLE TRIGGER ledger_entries_append_only"); // these tests make entries older, which the shop can never do
   cat = new PgCatalogStore(db, "bp");
   await cat.ensureSeeded(seedCatalog());
   app = await buildApp({ config, db, logger: false, store: new PgEventStore(db, "bp", "EV"), catalog: cat, catalogAdmin: cat, trustProxy: true });

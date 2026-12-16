@@ -652,7 +652,7 @@ function TelegramPanel() {
   );
 }
 
-type Recon = { bonusCents?: number; openingCents: number; creditsCents: number; debitsCents: number; reversalsCents: number; adjustmentsCents: number; closingCents: number; wallets: number; entries: number; balanced: boolean; mismatchedWallets: Array<{ customerId: string; storedCents: number; rebuiltCents: number }> };
+type Recon = { pointsMismatched?: number; giftCardsMismatched?: number; bonusCents?: number; openingCents: number; creditsCents: number; debitsCents: number; reversalsCents: number; adjustmentsCents: number; closingCents: number; wallets: number; entries: number; balanced: boolean; mismatchedWallets: Array<{ customerId: string; storedCents: number; rebuiltCents: number }> };
 
 /** The credit books: opening + credits - debits + reversals must equal what the wallets hold now. */
 function Books() {
@@ -682,6 +682,9 @@ function Books() {
       <div className="sum-row grand"><span className="k">Closing (what members hold now)</span><span className="v">{formatMoney(r.closingCents)}</span></div>
       <p className="muted" style={{ fontSize: 13 }}>{r.wallets} wallets · {r.entries} entries. Opening + credits + debits + reversals = closing. Debits are shown as negative amounts.</p>
       {r.mismatchedWallets.length > 0 && <div className="flash warn">{r.mismatchedWallets.length} wallet(s) do not match their own entries.</div>}
+      {r.pointsMismatched !== undefined && <p className="muted" style={{ fontSize: 13 }}>Points and gift cards: {r.pointsMismatched + (r.giftCardsMismatched ?? 0) === 0 ? "every balance matches its own entries." : ""}</p>}
+      {(r.pointsMismatched ?? 0) > 0 && <div className="flash warn">{r.pointsMismatched} member(s) have a points balance that does not match its entries. Send this screen to the developer.</div>}
+      {(r.giftCardsMismatched ?? 0) > 0 && <div className="flash warn">{r.giftCardsMismatched} gift card(s) do not match their own entries. Send this screen to the developer.</div>}
       <button className="secondary sm" onClick={() => void load()}>Check again</button>
     </div>
   );

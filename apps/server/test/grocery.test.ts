@@ -37,7 +37,7 @@ const stock = async () => Object.fromEntries(((await call("/api/inventory", as(m
 let n = 0;
 const sell = async (productId: string, name: string, qty: number) => {
   const orderId = newId(); const e = (x: object) => ({ id: `g${++n}`, orderId, deviceId: till.id, ts: Date.now(), seq: n, ...x });
-  return call("/api/sync/push", { body: { events: [e({ type: "OrderOpened", fulfilment: "takeaway", channelId: "take-away", channelName: "Take away", serviceCharge: false, queueNumber: `G${n}` }), e({ type: "ItemAdded", lineId: `l${n}`, productId, name, unitCents: 1250, qty }), e({ type: "PaymentRecorded", paymentId: `p${n}`, method: "cash", amountCents: 1250 * qty, confirmed: true })] }, device: till.token });
+  return call("/api/sync/push", { body: { events: [e({ type: "OrderOpened", fulfilment: "takeaway", channelId: "take-away", channelName: "Take away", serviceCharge: false, queueNumber: `G${n}` }), e({ type: "ItemAdded", lineId: `l${n}`, productId, name, unitCents: 1300, qty }), e({ type: "PaymentRecorded", paymentId: `p${n}`, method: "cash", amountCents: 1300 * qty, confirmed: true })] }, device: till.token });
 };
 
 beforeAll(async () => {

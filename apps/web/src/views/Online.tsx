@@ -4,7 +4,7 @@ import { formatMoney, newId, lineChoiceLines, hasPack, packNotes, orderTotals, c
 import { staffFetch, useStaff } from "../auth";
 import { record, deviceId } from "../db";
 import { useOrders } from "../hooks";
-import { spend } from "../wallet";
+import { creditKey, spend } from "../wallet";
 import { PrintBadge, usePrintStatus } from "./PrintBadge";
 import { PendingSignIns } from "./PendingSignIns";
 import { OrderDetails } from "./OrderDetails";
@@ -59,15 +59,19 @@ export function Online({ config, online }: { config: BusinessConfig; online: boo
     if (typeof who === "string") { setBusy(null); return setMsg(who); }
     const customer = who.id;
     const paymentId = newId();
-    const r = await spend(customer, cents, `online:${paymentId}`, id, deviceId());
+    const r = await spend(customer, cents, creditKey(id, orders.find((o) => o.orderId === id)?.payments.length ?? 0), id, deviceId());
     setBusy(null);
     if (r.ok) {
       await record(id, { type: "PaymentRecorded", paymentId, method: "credit", amountCents: cents, confirmed: true });
       setMsg(`Paid with credit. Balance ${formatMoney(r.balanceCents)}.`);
-    } else if (r.reason === "insufficient_funds") setMsg(`Not enough credit: ${formatMoney(r.balanceCents)} available, ${formatMoney(cents)} needed.`);
+    } else if (r.reason === "already_taken" && r.sameMember && r.takenCents <= cents) {
+      await record(id, { type: "PaymentRecorded", paymentId, method: "credit", amountCents: r.takenCents, confirmed: true });
+      setMsg(`${formatMoney(r.takenCents)} of credit had already been taken for this order, so it was not taken again.`);
+    } else if (r.reason === "already_taken") setMsg(r.sameMember ? `${formatMoney(r.takenCents)} of credit was already taken for this order, more than is owed. Call a manager.` : `${formatMoney(r.takenCents)} was already taken from another member's credit for this order. Use that member to finish it.`);
+    else if (r.reason === "insufficient_funds") setMsg(`Not enough credit: ${formatMoney(r.balanceCents)} available, ${formatMoney(cents)} needed.`);
     else if (r.reason === "signin_required") setMsg("Sign in as staff to take credit.");
     else if (r.reason === "credit_frozen") setMsg("Member credit is frozen, so it can't be spent. Take cash instead.");
-    else setMsg("Could not take credit. The customer was not charged.");
+    else setMsg("No answer about the credit. Press the same button again: it will not be taken twice.");
   }
 
   // A plain function (not a component) so the input inside keeps focus while typing.

@@ -14,7 +14,9 @@ export interface LedgerEntry {
 
 export type LedgerResult =
   | { ok: true; entry: LedgerEntry; replayed: boolean; /** The bonus credit that came with this top-up, when the shop gives one. */ bonusCents?: number }
-  | { ok: false; reason: "insufficient_funds"; balanceCents: number };
+  | { ok: false; reason: "insufficient_funds"; balanceCents: number }
+  /** The key was used before for a different amount (kickoff spec D0.7: the same key with different content fails loudly). Nothing was moved now. */
+  | { ok: false; reason: "key_reused"; takenCents: number; balanceCents: number };
 
 interface PostInput {
   merchantId: string;
@@ -66,6 +68,10 @@ async function post(db: Db, i: PostInput): Promise<LedgerResult> {
     const balance = Number(w.rows[0].balance_cents);
 
     const dup = await client.query("SELECT * FROM ledger_entries WHERE wallet_id=$1 AND idempotency_key=$2", [walletId, i.idempotencyKey]);
+    if (dup.rowCount && Number(dup.rows[0].amount_cents) !== i.amountCents) {
+      await client.query("ROLLBACK");
+      return { ok: false, reason: "key_reused", takenCents: Math.abs(Number(dup.rows[0].amount_cents)), balanceCents: balance };
+    }
     if (dup.rowCount) {
       const had = await client.query("SELECT amount_cents FROM ledger_entries WHERE wallet_id=$1 AND idempotency_key=$2 AND kind='bonus'", [walletId, `bonus:${i.idempotencyKey}`]);
       await client.query("COMMIT");

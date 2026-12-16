@@ -14,7 +14,7 @@ import { hasPerm, staffFetch, useStaff } from "../auth";
 import { allEvents, deviceId, getDeviceCode, record, unsynced } from "../db";
 import { useOrders } from "../hooks";
 import { TillOptions } from "../till/TillOptions";
-import { getBalance, spend } from "../wallet";
+import { creditKey, getBalance, spend } from "../wallet";
 import { syncNow } from "../sync";
 import { shiftSettings, useShift, useShiftRequired } from "../shift";
 import { DrawerDialog } from "../till/DrawerDialog";
@@ -872,7 +872,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     // Vouchers already taken on the payment screen come off first: credit pays what is left.
     const before = preTenders.reduce((n, v) => n + v.amountCents, 0);
     const owed = Math.max(0, due - before);
-    const r = await spend(customerId, owed, `order:${oid}:${paidSoFar + before}`, oid, deviceId());
+    const r = await spend(customerId, owed, creditKey(oid, orders.find((o) => o.orderId === oid)?.payments.length ?? 0), oid, deviceId());
     payLock.current = false;
     setPaying(false);
     if (r.ok) {
@@ -880,6 +880,9 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       const placed = await place({ method: "credit", confirmed: true }, oid);
       setPayView(false);
       setDone({ orderId: placed?.orderId, queue: placed?.queue, change: 0, total: owed });
+    } else if (r.reason === "already_taken") {
+      const took = takenBefore(r, owed);
+      if (took) { await place({ method: "credit", confirmed: true, amountCents: took }, oid); setPayView(false); }
     } else if (r.reason === "insufficient_funds") {
       setBalance(r.balanceCents);
       notify(`Not enough credit: ${formatMoney(r.balanceCents)} available, ${formatMoney(owed)} needed.`);
@@ -888,18 +891,33 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     }
   }
 
-  /** Settle an open tab from credit. The payment id is the idempotency key. */
+  /**
+   * An earlier try did take credit for this payment, but its answer was lost. What it took is recorded on the order, never taken again.
+   * Returns the amount to record, or null when a person has to put it right first.
+   */
+  function takenBefore(r: { takenCents: number; sameMember: boolean }, owed: number): number | null {
+    const took = formatMoney(r.takenCents);
+    if (!r.sameMember) { notify(`${took} was already taken from another member's credit for this order. Choose that member again to finish it.`); return null; }
+    if (r.takenCents > owed) { notify(`${took} of credit was already taken for this order, more than it now costs. Put back what was removed and pay again, or call a manager.`); return null; }
+    notify(`${took} of credit had already been taken for this order, so it was not taken again. Still to pay: ${formatMoney(owed - r.takenCents)}.`);
+    return r.takenCents;
+  }
+
+  /** Settle an open tab from credit. */
   async function settleTabWithCredit(o: OrderState, amountCents: number) {
     if (!customerId || payLock.current) return;
     payLock.current = true;
     setPaying(true);
     const paymentId = newId();
-    const r = await spend(customerId, amountCents, `tab:${paymentId}`, o.orderId, deviceId());
+    const r = await spend(customerId, amountCents, creditKey(o.orderId, o.payments.length), o.orderId, deviceId());
     payLock.current = false;
     setPaying(false);
     if (r.ok) {
       setBalance(r.balanceCents);
       await record(o.orderId, { type: "PaymentRecorded", paymentId, method: "credit", amountCents, confirmed: true });
+    } else if (r.reason === "already_taken") {
+      const took = takenBefore(r, amountCents);
+      if (took) await record(o.orderId, { type: "PaymentRecorded", paymentId, method: "credit", amountCents: took, confirmed: true });
     } else if (r.reason === "insufficient_funds") {
       notify(`Not enough credit: ${formatMoney(r.balanceCents)} available.`);
     } else {
@@ -1172,7 +1190,12 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       if (settles && owed - exact !== checkDue.roundingCents) await record(linked.orderId, { type: "RoundingApplied", cents: owed - exact, tender: t, checkId: payCheckId, ...(staff ? { byName: staff.name } : {}) });
       if (t === "credit") {
         if (!customerId) return notify("Enter a customer to use credit.");
-        const r = await spend(customerId, owed, `check:${paymentId}`, linked.orderId, deviceId());
+        const r = await spend(customerId, owed, creditKey(linked.orderId, linked.payments.length, payCheckId), linked.orderId, deviceId());
+        if (!r.ok && r.reason === "already_taken") {
+          const took = takenBefore(r, owed);
+          if (took) { await record(linked.orderId, { type: "PaymentRecorded", paymentId, method: "credit", amountCents: took, confirmed: true, checkId: payCheckId }); setPayView(false); setPayCheckId(null); setView("checks"); }
+          return;
+        }
         if (!r.ok) return notify(r.reason === "insufficient_funds" ? `Not enough credit: ${formatMoney(r.balanceCents)} available.` : failText(r));
         setBalance(r.balanceCents);
         await record(linked.orderId, { type: "PaymentRecorded", paymentId, method: "credit", amountCents: owed, confirmed: true, checkId: payCheckId });
@@ -2015,7 +2038,7 @@ const failText = (r: { reason: string }) =>
       ? "This member's credit has expired, so it can't be spent. A top-up brings it back if it is within the reinstatement time. The customer was not charged."
     : r.reason === "not_allowed"
       ? "This account isn't allowed to take credit payments."
-      : "Could not reach the server. The customer was not charged.";
+      : "No answer from the server. Press pay again: if the credit was taken, it will not be taken twice.";
 
 function isSettled(o: OrderState, config: BusinessConfig) {
   const total = orderTotals(o, config).total;

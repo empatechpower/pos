@@ -45,6 +45,7 @@ const backdate = (sql: string, memberId: string, days: number) => db.query(sql, 
 
 beforeAll(async () => {
   ({ db, stop } = await startTestDb());
+  await db.query("ALTER TABLE points_entries DISABLE TRIGGER points_entries_append_only"); // these tests make entries older, which the shop can never do
   const cat = new PgCatalogStore(db, "bp");
   await cat.ensureSeeded(seedCatalog());
   app = await buildApp({ config, db, logger: false, store: new PgEventStore(db, "bp", "EV"), catalog: cat, catalogAdmin: cat, trustProxy: true });

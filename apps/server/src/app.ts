@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { formatMoney, cleanRewards, pointsForPaid, stampsForOrder, outletPricebookIds, mixProfit, outletCodeProblem, withTaxPack, isTaxCountry, TAX_PACKS, DEFAULT_COUNTRY, cleanTenderRounding, taxPackFor, type BuilderSpec, guestCheck, plainText, receipt, type OrderState, replacementSaleBodies, type PrintContext, commissionOf, tabPaymentReceipt, type ProductStock, validateProductStock, isTimeZone, validCoordinates, validateOutletOverride, validateWindows, type MenuWindows, confirmedPaid, hourly, isFullyPaid, productMix, summarize, menuFor, newId, orderTotals, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type ChannelKind, type OptionGroup, type OrderEvent, cleanPromotion, type Promotion, simulateReturn, simulationCode, returnSimulationDoc, promoSettlement } from "@pos/core";
 import { canDo, permissionsOf, PERMISSION_OPTIONS, loadRolePermissions, rolePermissions, saveRolePermissions, setRolePermissions, CASHIER_TOPUP_LIMIT_CENTS, audit, checkStaffPin, authenticate, authenticateAgent, can, createAgent, createConnectCode, redeemConnectCode, createStaff, listAgents, login, loginByPhone, logout, normalisePhone, setStaffPhone, recentAudit, revokeAgent, type Permission, type Role, type Staff, checkStaffBy, customRoles, setCustomRoles } from "./auth.js";
+import { moneyChecks } from "./moneyChecks.js";
 import type { CatalogStore, ChangeResult, PgCatalogStore } from "./catalog.js";
 import type { Db } from "./db/pool.js";
 import { retentionView, runMonthlyReview } from "./retention.js";
@@ -393,6 +394,9 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     }
   }
 
+  // What tills report about money is checked against the ledgers and the menu after it is stored (moneyChecks.ts).
+  const checks = db ? moneyChecks({ db, merchantId, store, configFor, defaultOutlet: config.outletName, catalog: () => catalog.load(), tell: tellManagers }) : null;
+
   /** Store events, tell live screens, queue whatever now needs printing. Used for tills and for customers' orders alike. */
   async function ingest(events: OrderEvent[], outletId?: string): Promise<StoredEvent[]> {
     // Tax can only be taken off an order where the country's tax pack allows it; anything else is dropped here, whatever the till sent.
@@ -499,6 +503,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       if (db) await audit(db, merchantId, null, "print.printed_offline", { device: req.device?.name ?? null, tickets: printed.length, noted: n });
     }
     const added = await ingest(events, req.device?.outletId);
+    void checks?.afterPush(events, added, req.device?.outletId).catch((err) => app.log.error({ err }, "could not check the money of a till's events"));
     return { accepted: events.length, stored: added.length, latestSeq: await store.latestSeq(req.device?.outletId) };
   });
 
@@ -1472,6 +1477,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   if (db && process.env.NODE_ENV !== "test") {
     const sweep = () => {
       void sweepLapsed(db, merchantId).then((r) => { if (r.wallets) app.log.info({ wallets: r.wallets, cents: r.cents }, "lapsed credit written off"); }).catch(() => undefined);
+      void checks?.sweepUnrecorded().catch((err) => app.log.error({ err }, "could not check credit taken against orders"));
       void members?.sweepExpiredPoints().then((r) => { if (r.members) app.log.info(r, "lapsed points written off"); }).catch(() => undefined);
       // The monthly review of stored documents (owner, 8 Dec 2026): it does its work on the first check of each month and nothing after.
       void runMonthlyReview(db, merchantId).then((r) => { if (r) app.log.info(r, "monthly storage review"); }).catch(() => undefined);
@@ -2317,6 +2323,9 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
        FROM wallets w LEFT JOIN ledger_entries e ON e.wallet_id=w.id WHERE w.merchant_id=$1 GROUP BY w.id HAVING w.balance_cents <> COALESCE(SUM(e.amount_cents),0)`,
       [merchantId],
     );
+    // Points and gift cards are proved the same way: each balance must equal the sum of its own entries.
+    const pts = await db.query("SELECT COUNT(*)::int AS n FROM (SELECT m.id FROM members m LEFT JOIN points_entries e ON e.member_id=m.id WHERE m.merchant_id=$1 GROUP BY m.id HAVING m.points_balance <> COALESCE(SUM(e.points),0)) x", [merchantId]);
+    const gifts = await db.query("SELECT COUNT(*)::int AS n FROM (SELECT g.id FROM gift_cards g LEFT JOIN gift_card_entries e ON e.card_id=g.id WHERE g.merchant_id=$1 GROUP BY g.id HAVING g.balance_cents <> COALESCE(SUM(e.amount_cents),0)) x", [merchantId]);
     const r = t.rows[0];
     const opening = Number(r.opening), credits = Number(r.credits), debits = Number(r.debits), reversals = Number(r.reversals), adjustments = Number(r.adjustments), bonuses = Number(r.bonuses), closing = Number(c.rows[0].closing);
     return {
@@ -2325,6 +2334,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       wallets: Number(c.rows[0].wallets), entries: Number(r.entries),
       // debits are stored negative, so the sum of the parts is the closing balance
       balanced: opening + credits + bonuses + debits + reversals + adjustments === closing && bad.rowCount === 0,
+      pointsMismatched: pts.rows[0].n as number, giftCardsMismatched: gifts.rows[0].n as number,
       mismatchedWallets: bad.rows.map((x) => ({ customerId: x.customer_id as string, storedCents: Number(x.stored), rebuiltCents: Number(x.rebuilt) })),
     };
   });
@@ -2436,6 +2446,11 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
         } finally {
           release();
         }
+      }
+      // A payment tried again for the same order but from another member: the first try may have gone through, so it is never taken from both.
+      if (path === "spend") {
+        const other = await db.query("SELECT e.amount_cents FROM ledger_entries e JOIN wallets w ON w.id=e.wallet_id WHERE w.merchant_id=$1 AND w.customer_id<>$2 AND e.idempotency_key=$3 AND e.kind='spend' LIMIT 1", [merchantId, b!.customerId, b!.idempotencyKey]);
+        if (other.rowCount) return reply.code(409).send({ ok: false, reason: "key_reused", otherMember: true, takenCents: Math.abs(Number(other.rows[0].amount_cents)), balanceCents: await balanceOf(db, merchantId, b!.customerId!) });
       }
       const r = await fn(db, {
         merchantId,

@@ -14,6 +14,7 @@ import { PromotionsPanel } from "./PromotionsPanel";
 import { hasPerm, authHeader, staffFetch, useStaff } from "../auth";
 import { markDeviceRejected } from "../device";
 import { priceRefusal, priceScopeNote, usePriceScope } from "../priceScope";
+import { atBase } from "../base";
 
 const KINDS: Array<[ChannelKind, string]> = [
   ["dine_in", "Dine in"],
@@ -504,7 +505,7 @@ export function Prices({ catalog, outletId }: { catalog: Catalog; outletId: stri
       </div>
 
       <h3>Shop look</h3>
-      <p className="muted">How the page customers order from looks. Share <b>{location.origin}/shop</b>, or add <b>?table=Table%205</b> for a table's QR code.</p>
+      <p className="muted">How the page customers order from looks. Share <b>{location.origin}{atBase("/shop")}</b>, or add <b>?table=Table%205</b> for a table's QR code.</p>
       {brand && (
         <div className="brandbox">
           <div className="row brand">

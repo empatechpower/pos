@@ -18,6 +18,17 @@ describe("handover money fixtures (kiosk and phone)", () => {
     expect(priceOrder({ lines: takeAway, fulfilment: "takeaway", config: prototype })).toMatchObject({ subtotal: 700, service: 0, bcrs: 10, total: 710 });
   });
 
+  it("the same bags with the deposit switched off on the Coke: 7.30 dine-in and 7.00 take away", () => {
+    const plain = { ...coke, bcrs: false };
+    expect(priceOrder({ lines: [kaya, coffee, plain], fulfilment: "dine_in", config: prototype })).toMatchObject({ bcrs: 0, total: 730 });
+    expect(priceOrder({ lines: [{ ...kaya, unitCents: 230 }, coffee, plain], fulfilment: "takeaway", config: prototype })).toMatchObject({ bcrs: 0, total: 700 });
+  });
+
+  it("the Waffle bill (kickoff spec C5): 28.10 less 10% is 25.29, 8% service after the discount is 2.02, total 27.31", () => {
+    const lines = [{ name: "Waffle order", unitCents: 2810, qty: 1 }];
+    expect(priceOrder({ lines, fulfilment: "dine_in", discountCents: 281, config: { ...DEFAULT_PRICING, serviceRate: 0.08, gstOn: false } })).toMatchObject({ subtotal: 2810, discountCents: 281, service: 202, total: 2731 });
+  });
+
   it("Kaya Toast x2, dine-in: 9.58", () => {
     expect(priceOrder({ lines: [{ ...kaya, qty: 2 }, coffee, coke], fulfilment: "dine_in", config: prototype }).total).toBe(958);
   });
