@@ -26,6 +26,7 @@ import type { EventStore } from "./store.js";
 import { loadOutletMenu, loadOutletScheduling, loadOutletWindows } from "./outletMenu.js";
 import { loadKiosk, loadSignin } from "./settings.js";
 import { listOutlets } from "./tenant.js";
+import { qlubOutlet, qlubRedirectUrl, qlubRedirects } from "./qlub.js";
 import { createHash, randomBytes } from "node:crypto";
 
 /** The server's own device id on events it creates for customers. */
@@ -279,6 +280,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     const phone = outlet.phone || env.OUTLET_PHONE?.trim() || undefined;
     const addr = outlet.address || env.OUTLET_ADDRESS?.trim() || undefined;
     const signin = await loadSignin(d.db, merchantId);
+    const paysOnline = !!(integ.yeahpay || integ.stripe) || (await qlubRedirects(d.db, integ, merchantId, outlet.id));
     return {
       name: d.config.name,
       outletId: outlet.id,
@@ -300,7 +302,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       // What this deployment can do beyond email sign-in and paying at the counter. The page enables only these.
       // Email sign-in is off: phone SMS is the identity channel (kiosk handover 4.3 and open decision 3). EMAIL_SIGNIN=on brings the email option back, for a demo.
       auth: { email: /^(1|true|yes|on)$/i.test(env.EMAIL_SIGNIN ?? ""), google: !!integ.google && !!d.members && signin.google, microsoft: !!integ.microsoft && !!d.members && signin.microsoft, phone: !!d.members && (openSignin ? { number: "", open: true } : smsTo ? { number: smsTo } : membersOnly ? { number: "", manual: true } : showCodes ? { number: "+65 8000 0000", simulated: true } : null) },
-      payments: { online: !!(integ.yeahpay || integ.stripe), methods: integ.yeahpay || integ.stripe ? ["card", "paynow"] : [], paynowQr: !!(await loadPaynow(d.db, merchantId, env)) },
+      payments: { online: paysOnline, methods: paysOnline ? ["card", "paynow"] : [], paynowQr: !!(await loadPaynow(d.db, merchantId, env)) },
       // The kiosk's operator settings, as the owner set them in Manager.
       kiosk: await loadKiosk(d.db, merchantId),
     };
@@ -1282,7 +1284,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       canCancel: cancellable(order),
       // Where this order is in line and about how long: only while it is waiting for or being made by the kitchen.
       queue: ["queued", "preparing"].includes(shopStatus(order, d.config)) ? queueView(await everyOrder(await outletOfOrder(order.orderId)), order, d.config, Date.now(), Number(process.env.QUEUE_FALLBACK_MINUTES) || undefined) : null,
-      canPayOnline: !!(integ.yeahpay || integ.stripe) && order.stage !== "cancelled" && order.stage !== "completed" && total - paid > 0,
+      canPayOnline: !!(integ.yeahpay || integ.stripe || (await qlubRedirects(d.db, integ, merchantId, await outletOfOrder(order.orderId)))) && order.stage !== "cancelled" && order.stage !== "completed" && total - paid > 0,
       // The shop's own PayNow QR (no card provider needed).
       canPayPaynow: !!(d.db && (await loadPaynow(d.db, merchantId, env))) && order.stage !== "cancelled" && order.stage !== "completed" && total - paid > 0,
     };
@@ -1327,7 +1329,8 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     if (!(await mayOpenOrder(req, req.params.id))) return reply.code(404).send({ error: "order_not_found" });
     const pn = d.db ? await loadPaynow(d.db, merchantId, env, await outletOfOrder(req.params.id)) : null;
     const wantsQr = req.body?.display === "qr" && req.body?.method === "paynow";
-    if (!integ.yeahpay && !integ.stripe && !(pn && wantsQr)) return reply.code(404).send({ error: "online_payment_not_available" });
+    const viaQlub = !wantsQr && (await qlubRedirects(d.db, integ, merchantId, await outletOfOrder(req.params.id)));
+    if (!integ.yeahpay && !integ.stripe && !viaQlub && !(pn && wantsQr)) return reply.code(404).send({ error: "online_payment_not_available" });
     const method = req.body?.method;
     if (method !== "card" && method !== "paynow") return reply.code(400).send({ error: "method must be card or paynow" });
     const order = reduceOrder(req.params.id, await d.store.eventsForOrder(req.params.id));
@@ -1341,6 +1344,12 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       if (q instanceof AmountNotAllowed) return reply.code(409).send({ error: "amount_not_allowed", minCents: q.minCents, maxCents: q.maxCents });
       return { url: q.payload, paymentId: q.paymentId, reference: q.reference, expiresAt: q.expiresAt };
     }
+    if (viaQlub) {
+      // This outlet sends its customers to Qlub's page (qlub.ts). What they pay is told to us by Qlub, never by the customer coming back.
+      const outletId = await outletOfOrder(order.orderId), o = (await listOutlets(d.db!, merchantId)).find((x) => x.id === outletId);
+      return { url: qlubRedirectUrl(integ, { country: o?.country ?? "SG", code: (await qlubOutlet(d.db!, merchantId, outletId)).code ?? outletId, orderId: order.orderId }) };
+    }
+    if (!integ.yeahpay && !integ.stripe) return reply.code(404).send({ error: "online_payment_not_available" });
     if (integ.yeahpay) {
       // YeahPay: the kiosk asks for a PayNow QR (display "qr"); the phone shop is sent to YeahPay's own checkout page, where the customer picks PayNow or a card.
       const display = req.body?.display === "qr" && method === "paynow" ? "qr" : "page";

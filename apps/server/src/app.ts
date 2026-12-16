@@ -25,6 +25,7 @@ import { VOUCHER_MESSAGES, adoptTillVoucher, issueVouchers, judgeVoucher, knownV
 import { applyOption, cleanSignin, loadKiosk, loadSignin, saveSignin, OPTION_KEYS, optionsOf, saveKiosk, saveSetting , validServiceRatePct } from "./settings.js";
 import { openShiftOf, registerShifts } from "./shifts.js";
 import { registerFloor } from "./floor.js";
+import { registerQlub } from "./qlub.js";
 import { moveGift, registerGiftCards } from "./giftcards.js";
 import { cleanLayout, registerTill } from "./tillSettings.js";
 import { registerMailboxes } from "./mailboxes.js";
@@ -1437,7 +1438,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   });
   registerShifts(app, { db, merchantId, store, config, needs });
   registerTimeclock(app, { db, merchantId, defaultOutletId: config.outletName, needs, needsDevice });
-  registerFloor(app, { db, merchantId, needs });
+  registerFloor(app, { db, merchantId, needs, payAtTable: () => !!integrations?.qlub });
   registerGiftCards(app, { db, merchantId, needs, outletOf: (req) => req.device?.outletId });
   registerTill(app, { db, merchantId, needs });
   registerMailboxes(app, { db, merchantId, needs, imapFactory, now, env });
@@ -2341,6 +2342,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   });
   // The merchant's own accounts with Google, Microsoft, YeahPay, Stripe and Resend, in place before the first request is answered.
   if (db && integrations) await registerProviderKeys(app, { db, merchantId, integ: integrations, env, needs, brandWide: async (req) => (await visibleOutletIds(db, merchantId, req.staff!)) === null });
+  if (db && integrations) registerQlub(app, { db, merchantId, integ: integrations, store, configFor, ingest, tellManagers, needs, now, brandWide: async (req) => (await visibleOutletIds(db, merchantId, req.staff!)) === null });
   /** Points, the stamp card and welcome gifts: the shop's own rules. `allowed` is the platform's switch for this merchant; with it off nothing can be turned on here. */
   app.get("/api/settings/rewards", { preHandler: needs("wallet.read") }, async () => ({ allowed: !!db && rewardsAllowed, rewards: config.rewards }));
   app.put<{ Body: Record<string, unknown> }>("/api/settings/rewards", { preHandler: needs("staff.manage") }, async (req, reply) => {

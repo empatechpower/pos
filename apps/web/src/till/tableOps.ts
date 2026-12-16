@@ -159,4 +159,11 @@ export const fireNextCourse = async (o: OrderState, byName?: string): Promise<bo
 
 export const askForBill = (o: OrderState, byName?: string) => record(o.orderId, { type: "BillRequested", ...(byName ? { byName } : {}) });
 
+/** Let the guests pay this bill from the table, or take that back. Null when done, otherwise why not. */
+export async function setBillReleased(o: OrderState, on: boolean, byName?: string): Promise<string | null> {
+  if (on && o.split) return "This bill is split into checks: take each payment at the till.";
+  await record(o.orderId, { type: on ? "BillReleased" : "BillLocked", ...(byName ? { byName } : {}) });
+  return null;
+}
+
 export const orderBrief = (o: OrderState, config: BusinessConfig): string => `${o.lines.filter((l) => l.qty > 0).reduce((n, l) => n + l.qty, 0)} items · ${formatMoney(orderTotals(o, config).total)}`;

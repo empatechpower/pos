@@ -70,6 +70,9 @@ export type OrderEventBody =
   | { type: "GuestsChanged"; pax: number; byName?: string }
   /** The guest check was printed or the bill was asked for. */
   | { type: "BillRequested"; byName?: string }
+  /** The waiter lets the guests pay this bill from the table (kickoff specification C4: nothing is paid at a table until staff release it), and takes that back. Anything added to the bill afterwards locks it again. */
+  | { type: "BillReleased"; byName?: string }
+  | { type: "BillLocked"; byName?: string }
   /** A paid table was wiped down and is free for the next guests. */
   | { type: "TableCleared"; byName?: string }
   /** This table was merged into another order: its lines now live there and it is closed. */
@@ -268,6 +271,8 @@ export interface OrderState {
   lastSentAt?: number;
   /** When the guest check was printed / the bill asked for. */
   billAskedAt?: number;
+  /** When staff released the bill for payment at the table. Unset while it is locked. */
+  releasedAt?: number;
   /** When staff marked the paid table as cleared. */
   clearedAt?: number;
   /** Set when this table was merged into another order. */
@@ -321,11 +326,13 @@ export function reduceOrder(orderId: string, events: readonly OrderEvent[]): Ord
       case "ItemAdded": {
         if (state.lines.some((l) => l.lineId === e.lineId)) break;
         state.lines.push({ lineId: e.lineId, productId: e.productId, name: e.name, ...(typeof e.sku === "string" && e.sku ? { sku: e.sku.slice(0, 40) } : {}), ...(e.channelId && typeof e.serviceCharge === "boolean" ? { serviceCharge: e.serviceCharge } : {}), unitCents: e.unitCents, qty: e.qty, bcrs: e.bcrs, ...(e.bcrs && containersPer(e.bcrsUnits) > 1 ? { bcrsUnits: containersPer(e.bcrsUnits) } : {}), ...(typeof e.promoGift === "string" && e.promoGift ? { promoGift: e.promoGift } : {}), pointsExempt: e.pointsExempt, ...(e.taxInclusive !== undefined ? { taxInclusive: e.taxInclusive } : {}), ...(e.taxGroup ? { taxGroup: e.taxGroup } : {}), ...(e.build ? { build: e.build } : {}), ...(e.course ? { course: e.course } : {}), ...(e.seat ? { seat: e.seat } : {}), ...(e.carried ? { carried: true } : {}), ...(e.channelId ? { channelId: e.channelId, ...(e.channelName ? { channelName: e.channelName } : {}) } : {}), ...(e.hold ? { held: true } : {}), ...(cleanWeight(e.weight) ? { weight: cleanWeight(e.weight)! } : {}), ...(cleanPack(e.pack) ? { pack: cleanPack(e.pack)! } : {}), options: e.options?.some((o) => o.pack) ? e.options.map(({ pack, ...o }) => { const c = cleanPack(pack); return c ? { ...o, pack: c } : o; }) : e.options });
+        delete state.releasedAt; // the bill changed: staff release it again
         if (!e.carried && !e.hold) { state.lastSentAt = e.ts; state.lines[state.lines.length - 1]!.sentAt = e.ts; }
         break;
       }
       case "ItemQtySet": {
         const l = state.lines.find((x) => x.lineId === e.lineId);
+        if (l && e.qty > l.qty) delete state.releasedAt;
         if (l) l.qty = Math.max(0, e.qty);
         break;
       }
@@ -447,6 +454,12 @@ export function reduceOrder(orderId: string, events: readonly OrderEvent[]): Ord
       case "BillRequested":
         state.billAskedAt = e.ts;
         break;
+      case "BillReleased":
+        if (!state.split) state.releasedAt = e.ts; // a bill split into checks is settled check by check at the till
+        break;
+      case "BillLocked":
+        delete state.releasedAt;
+        break;
       case "TableCleared":
         state.clearedAt = e.ts;
         break;
@@ -486,6 +499,7 @@ export function reduceOrder(orderId: string, events: readonly OrderEvent[]): Ord
       }
       case "SplitCreated":
         if (state.split || !e.checks?.length) break;
+        delete state.releasedAt;
         state.split = { method: e.method, at: e.ts, checks: e.checks.map((c, i) => ({ id: c.id, no: i + 1, totalCents: Math.max(0, Math.round(c.totalCents)), ...(c.seat ? { seat: c.seat } : {}), ...(c.shares ? { shares: c.shares } : {}) })) };
         break;
       case "SplitCleared":

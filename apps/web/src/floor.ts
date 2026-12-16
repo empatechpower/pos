@@ -10,6 +10,8 @@ export interface FloorSettings {
   splitBill: boolean;
   courses: boolean;
   overdueMinutes: number;
+  /** Guests here can pay at the table from their phone, once staff release the bill. Said by the server; not set here. */
+  payAtTable?: boolean;
 }
 export const DEFAULT_FLOOR: FloorSettings = {
   sections: [

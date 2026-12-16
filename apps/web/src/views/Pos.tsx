@@ -40,7 +40,7 @@ import { logCancelled } from "../cancelLog";
 import { loadFloor, saveFloor, tableNames, useFloor } from "../floor";
 import { TableMap } from "../till/TableMap";
 import { ChecksBoard, SplitDialog } from "../till/Split";
-import { askForBill, courseProgress, fireNextCourse, isSeatedOrder, mergeTables, tableInfo, transferTable, unmergeProblem, unmergeTables } from "../till/tableOps";
+import { askForBill, courseProgress, fireNextCourse, isSeatedOrder, mergeTables, setBillReleased, tableInfo, transferTable, unmergeProblem, unmergeTables } from "../till/tableOps";
 import { RefundPanel } from "./RefundPanel";
 import { BuilderSheet } from "./BuilderSheet";
 import { couponWorth, tillMenuFor, groupedBuild, hasBuilder, priceBuild, upsellOffers, type BuildInput, type StoredBuild, type UpsellOffer } from "@pos/core";
@@ -1118,6 +1118,16 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     notify(code === "no_printer_for_this" ? "No receipt printer is set up. Ask a manager." : code === "order_not_found" ? "The server does not have this order yet. Wait for it to sync, then try again." : "Could not print the check.");
   }
 
+  /** Let the guests pay this bill from the table on their own phone, or lock it again. Adding anything to the bill locks it by itself. */
+  async function releaseBill(o: OrderState, on: boolean) {
+    if (training) return notify("Guests cannot pay in training mode.");
+    if (on && o.orderId === linked?.orderId && bag.some((l) => !l.sent)) return notify("Send the new items first, then release the bill.");
+    const bad = await setBillReleased(o, on, staff?.name);
+    if (bad) return notify(bad);
+    notify(on ? `${o.spot ?? "The bill"}: the guests can scan the table's QR and pay now.${online ? "" : " No connection: it starts once this till is back online."}` : `${o.spot ?? "The bill"} is locked. The guests can no longer pay at the table.`);
+    await syncNow();
+  }
+
   /** Every check of a split bill, one after the other. */
   async function printAllChecks() {
     for (const c of linked?.split?.checks ?? []) await printGuestCheck(c.id);
@@ -1392,6 +1402,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     { id: "note", label: "Order Note", icon: "✎", onClick: () => setNoteFor({ scope: "order" }), disabled: !bag.length },
     { id: "guests", label: "Guest Count", icon: "👥", onClick: () => setDialog("guests"), disabled: !dineIn },
     ...(tableService && linked ? [{ id: "bill", label: "Guest Check", icon: "🧾", onClick: () => void printGuestCheck() }] : []),
+    ...(tableService && linked && linked.source !== "online" && floor.payAtTable && isSeatedOrder(linked, config) ? [{ id: "release", label: linked.releasedAt ? "Lock Bill" : "Release Bill", icon: linked.releasedAt ? "🔒" : "📱", onClick: () => void releaseBill(linked, !linked.releasedAt), disabled: !staff || !!linked.split, title: !staff ? "Sign in first" : linked.split ? "This bill is split into checks: take each payment at the till" : undefined }] : []),
     { id: "held", label: "Held Orders", icon: "☰", onClick: () => setDialog("held"), badge: held.length || undefined },
     { id: "member", label: "Loyalty", icon: "★", onClick: () => setDialog("customer") },
     { id: "barcode", label: "Enter Barcode", icon: "▥", onClick: () => setDialog("barcode"), disabled: !!linked?.split },
@@ -1408,7 +1419,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   // The manager's choice of which buttons show, and in what order (the pool's natural order is the starting point).
   const poolRank = (id: string) => { const i = ACTION_POOL.findIndex((x) => x.id === id); return i < 0 ? 999 : i; }; // the shop's own buttons come after the built-in ones until arranged
   // Retail has no tables or kitchen: those buttons are left off whatever the lists say.
-  const RETAIL_OFF = new Set(["send", "tables", "fire", "guests", "bill", "tabs", "dining"]);
+  const RETAIL_OFF = new Set(["send", "tables", "fire", "guests", "bill", "release", "tabs", "dining"]);
   const actions = arrange([...allActions].filter((a) => !retail || !RETAIL_OFF.has(a.id)).sort((a, b) => poolRank(a.id) - poolRank(b.id)), actionsPref(till));
 
   const row = (k: string, v: string, neg = false) => <div className="row"><span>{k}</span><span>{neg ? "−" : ""}{v}</span></div>;
@@ -1533,6 +1544,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
             }}
             onFire={async (o) => { if (await fireNextCourse(o, staff?.name)) notify("Course fired."); }}
             onBill={async (o) => { await askForBill(o, staff?.name); notify("Guest check requested."); }}
+            onRelease={floor.payAtTable ? releaseBill : undefined}
             onBack={() => setView("order")}
             staffName={staff?.name} canArrange={maySetUp} onSaveFloor={saveFloor}
           />

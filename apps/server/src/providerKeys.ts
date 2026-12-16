@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { audit, type Permission } from "./auth.js";
 import type { Db } from "./db/pool.js";
-import { YEAHPAY_LIVE, YEAHPAY_TEST, redirectUri, type Integrations } from "./integrations.js";
+import { QLUB_LIVE, QLUB_TEST, YEAHPAY_LIVE, YEAHPAY_TEST, redirectUri, type Integrations } from "./integrations.js";
 import { seal, secretKey, unseal } from "./secrets.js";
 
 /**
@@ -12,7 +12,7 @@ import { seal, secretKey, unseal } from "./secrets.js";
  * each one is set, and the parts that are not secret (an app id, a sender address). What is saved here takes the place of the
  * server's own setting for that service; removing it brings the server's own back.
  */
-export type Provider = "google" | "microsoft" | "yeahpay" | "stripe" | "mail";
+export type Provider = "google" | "microsoft" | "yeahpay" | "stripe" | "qlub" | "mail";
 
 interface Field { key: string; label: string; secret: boolean; optional?: boolean; choices?: readonly string[] }
 export const PROVIDER_FIELDS: Record<Provider, { title: string; fields: Field[] }> = {
@@ -20,6 +20,7 @@ export const PROVIDER_FIELDS: Record<Provider, { title: string; fields: Field[] 
   microsoft: { title: "Microsoft sign-in", fields: [{ key: "clientId", label: "Application (client) ID", secret: false }, { key: "clientSecret", label: "Client secret", secret: true }] },
   yeahpay: { title: "YeahPay (PayNow and cards online)", fields: [{ key: "appId", label: "App ID", secret: false }, { key: "merchantId", label: "Merchant ID", secret: false }, { key: "apiKey", label: "API key", secret: true }, { key: "mode", label: "Live or test", secret: false, optional: true, choices: ["live", "test"] }] },
   stripe: { title: "Stripe (cards online)", fields: [{ key: "secretKey", label: "Secret key", secret: true }, { key: "webhookSecret", label: "Webhook signing secret", secret: true }] },
+  qlub: { title: "Qlub (pay at the table)", fields: [{ key: "apiKey", label: "API key", secret: true }, { key: "signingSecret", label: "Signing secret", secret: true }, { key: "redirectKey", label: "Redirect key (only for QR ordering)", secret: true, optional: true }, { key: "mode", label: "Live or test", secret: false, optional: true, choices: ["live", "test"] }] },
   mail: { title: "Email (Resend)", fields: [{ key: "from", label: "Sender address", secret: false }, { key: "apiKey", label: "API key", secret: true }] },
 };
 export const PROVIDERS = Object.keys(PROVIDER_FIELDS) as Provider[];
@@ -55,6 +56,7 @@ const shape = (p: Provider, v: Record<string, string>): Partial<Integrations> =>
     case "microsoft": return { microsoft: { clientId: v.clientId!, clientSecret: v.clientSecret! } };
     case "yeahpay": return { yeahpay: { appId: v.appId!, apiKey: v.apiKey!, merchantId: v.merchantId!, baseUrl: v.mode === "test" ? YEAHPAY_TEST : YEAHPAY_LIVE } };
     case "stripe": return { stripe: { secretKey: v.secretKey!, webhookSecret: v.webhookSecret! } };
+    case "qlub": return { qlub: { apiKey: v.apiKey!, signingSecret: v.signingSecret!, ...(v.redirectKey ? { redirectKey: v.redirectKey } : {}), baseUrl: v.mode === "test" ? QLUB_TEST : QLUB_LIVE } };
     case "mail": return { mail: { apiKey: v.apiKey!, from: v.from! } };
   }
 };
@@ -97,7 +99,7 @@ export function registerProviderKeys(app: FastifyInstance, d: { db: Db; merchant
     return {
       canSave: !!secretKey(env),
       // The addresses to give each service when registering with it.
-      addresses: { google: redirectUri(integ, "google"), microsoft: redirectUri(integ, "microsoft"), yeahpay: `${integ.publicUrl}/api/shop/yeahpay/notify`, stripe: `${integ.publicUrl}/api/shop/stripe/webhook` },
+      addresses: { google: redirectUri(integ, "google"), microsoft: redirectUri(integ, "microsoft"), yeahpay: `${integ.publicUrl}/api/shop/yeahpay/notify`, stripe: `${integ.publicUrl}/api/shop/stripe/webhook`, qlub: `${integ.publicUrl}/api/partner/qlub/v1` },
       providers: PROVIDERS.map((p) => ({
         id: p, title: PROVIDER_FIELDS[p].title, fields: PROVIDER_FIELDS[p].fields.map((f) => ({ key: f.key, label: f.label, secret: f.secret, ...(f.optional ? { optional: true } : {}), ...(f.choices ? { choices: f.choices } : {}) })),
         // "own": the merchant's own, saved here. "server": the server's own setting is in use. "none": not set up.

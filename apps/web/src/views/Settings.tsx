@@ -491,6 +491,7 @@ function ProvidersCard() {
     const j = (await x.res.json().catch(() => null)) as (View & { message?: string }) | null;
     if (!x.res.ok) return setMsg(x.res.status === 403 ? "Only the brand owner can change these." : `Not saved: ${j?.message ?? "check the boxes"}`);
     setV(j); setOpen(null); setForm({});
+    window.dispatchEvent(new Event("pos:providers")); // the Qlub card shows once its keys are saved
     setMsg(method === "PUT" ? `${p.title}: saved and in use from now.` : `${p.title}: this shop's own keys were removed.`);
   };
   const said = (p: P) => p.unreadable ? "Saved, but the server can no longer read it (its secrets key changed). Type the keys in again." : p.state === "own" ? `This shop's own, saved ${p.savedAt ? new Date(p.savedAt).toLocaleDateString() : ""}${Object.values(p.shown ?? {}).length ? ` (${Object.values(p.shown ?? {}).join(", ")})` : ""}` : p.state === "server" ? "Using the one set on the server" : "Not set up";
@@ -527,6 +528,49 @@ function ProvidersCard() {
               </div>
             </div>
           )}
+        </div>
+      ))}
+    </section>
+  );
+}
+
+/**
+ * Qlub, outlet by outlet: guests pay at the table from their phone, or online customers are sent to Qlub's page. Both off until switched on.
+ * Shows only once the Qlub keys are saved above.
+ */
+function QlubCard() {
+  type Row = { id: string; name: string; payAtTable: boolean; redirect: boolean; code?: string };
+  type View = { ready: boolean; redirectReady: boolean; address: string; outlets: Row[] };
+  const [v, setV] = useState<View | null>(null);
+  const [codes, setCodes] = useState<Record<string, string>>({});
+  const [msg, setMsg] = useState("");
+  const load = () => void staffFetch("/api/settings/qlub").then(async (x) => { if ("res" in x && x.res.ok) setV((await x.res.json()) as View); });
+  useEffect(() => { load(); window.addEventListener("pos:providers", load); return () => window.removeEventListener("pos:providers", load); }, []);
+  if (!v?.ready) return null;
+  const save = async (o: Row, patch: Partial<Row>) => {
+    const x = await staffFetch(`/api/settings/qlub/${encodeURIComponent(o.id)}`, { method: "PUT", body: patch });
+    if (!("res" in x)) return setMsg("Could not reach the server. Nothing was saved.");
+    const j = (await x.res.json().catch(() => null)) as (View & { message?: string }) | null;
+    if (!x.res.ok) return setMsg(`Not saved: ${j?.message ?? "please try again"}`);
+    setV(j); setMsg(`${o.name}: saved.`);
+    if (patch.payAtTable !== undefined) void loadFloor();
+  };
+  return (
+    <section className="e2e-card" style={{ marginTop: 16 }}>
+      <h3>Qlub</h3>
+      <p className="muted">Pay at Table: staff key in the order and press Release Bill, then the guests scan the table's Qlub QR and pay. QR ordering: customers who order on your own page pay on Qlub's page. Qlub's table IDs must be the same as your table names.</p>
+      {msg && <p className="flash" role="status">{msg}</p>}
+      {v.outlets.map((o) => (
+        <div key={o.id} className="row" style={{ padding: "8px 0", borderTop: "1px solid var(--line, #e5e7eb)", gap: 16, flexWrap: "wrap", alignItems: "center" }}>
+          <b style={{ minWidth: 120 }}>{o.name}</b>
+          <label className="row" style={{ gap: 6, alignItems: "center" }}><input type="checkbox" aria-label={`${o.name}: Pay at Table`} checked={o.payAtTable} onChange={(e) => void save(o, { payAtTable: e.target.checked })} />Pay at Table</label>
+          <label className="row" style={{ gap: 6, alignItems: "center" }} title={v.redirectReady ? undefined : "Add Qlub's redirect key under Connected services first"}><input type="checkbox" aria-label={`${o.name}: QR ordering`} checked={o.redirect} disabled={!v.redirectReady && !o.redirect} onChange={(e) => void save(o, { redirect: e.target.checked })} />QR ordering</label>
+          <label className="field">Qlub restaurant code
+            <span className="row" style={{ gap: 6 }}>
+              <input aria-label={`${o.name}: Qlub restaurant code`} placeholder={o.id} autoComplete="off" spellCheck={false} value={codes[o.id] ?? o.code ?? ""} onChange={(e) => setCodes({ ...codes, [o.id]: e.target.value })} />
+              <button className="secondary sm" disabled={(codes[o.id] ?? o.code ?? "").trim() === (o.code ?? "")} onClick={() => void save(o, { code: (codes[o.id] ?? "").trim() })}>Save</button>
+            </span>
+          </label>
         </div>
       ))}
     </section>
@@ -881,6 +925,7 @@ export function Settings({ catalog }: { catalog?: Catalog | null } = {}) {
             {staff.role === "owner" && <RewardsCard />}
             {staff.role === "owner" && <SigninCard />}
             {staff.role === "owner" && <ProvidersCard />}
+            {staff.role === "owner" && <QlubCard />}
             <StationsEditor stations={till.stations ?? []} categories={categories} onSave={(s) => void save({ stations: s })} />
             <KdsTimersEditor timers={till.kds ?? DEFAULT_KDS} stations={till.stations ?? []} onSave={(kds) => void save({ kds })} onStations={(s) => void save({ stations: s })} />
             <Arrange title={scope === "till" ? "Payment options · this till" : "Payment options · every till"} help="Which ways to pay show on the payment panel, and in what order." pool={[...TENDER_POOL, ...(till.customTenders ?? []).map((t) => ({ id: t.id, label: t.name, note: "Your own payment type" }))]} pref={scope === "till" ? tendersPref(till) : till.tenders} onChange={(p) => void save(scope === "till" ? { thisTill: { ...(till.thisTill ?? {}), tenders: p } } : { tenders: p })} />

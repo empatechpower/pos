@@ -15,6 +15,8 @@ export interface Integrations {
   stripe?: { secretKey: string; webhookSecret: string };
   /** YeahPay (Singapore acquirer): PayNow QR and hosted card checkout. Preferred over Stripe when both are set. */
   yeahpay?: { appId: string; apiKey: string; merchantId: string; baseUrl: string };
+  /** Qlub (qlub.ts): the key and the signing secret of its calls to us, and, for QR redirection, the key its payment page is opened with. */
+  qlub?: { apiKey: string; signingSecret: string; redirectKey?: string; baseUrl: string };
   /** The Telegram bot staff use to manage prices. The webhook secret proves a message really came from Telegram. */
   telegram?: { token: string; webhookSecret: string; adminIds?: string[]; managerIds?: string[] };
   /** Email through Resend's web API (HTTPS, so it works where SMTP ports are blocked). */
@@ -25,6 +27,9 @@ export interface Integrations {
 
 export const YEAHPAY_LIVE = "https://open-api.yeahpay.sg/acceptance/acceptance-open-api";
 export const YEAHPAY_TEST = "https://t-acquire-business.lepass.cn/gw/abroad-business-acceptance-open-api";
+
+export const QLUB_LIVE = "https://api.qlub.cloud";
+export const QLUB_TEST = "https://api-staging.qlub.cloud";
 
 export function loadIntegrations(env: NodeJS.ProcessEnv): Integrations {
   const pair = (id?: string, secret?: string) => (id && secret ? { clientId: id, clientSecret: secret } : undefined);

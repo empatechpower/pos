@@ -18,7 +18,7 @@ export function TableMap(p: {
   /** Undo a merge into this order (a manager allows it). Gives the reason when it cannot be done, null when done or cancelled. */
   onUnmerge?: (into: OrderState, fromId: string) => Promise<string | null>;
   staffName?: string;
-  onFire: (o: OrderState) => Promise<void>; onBill: (o: OrderState) => Promise<void>; onBack: () => void;
+  onFire: (o: OrderState) => Promise<void>; onBill: (o: OrderState) => Promise<void>; /** Only where guests can pay at the table: release the bill for that, or lock it again. */ onRelease?: (o: OrderState, on: boolean) => Promise<void>; onBack: () => void;
   /** Managers can arrange the floor: drag tables, change their shape, add and remove them. */
   canArrange?: boolean; onSaveFloor?: (patch: Partial<FloorSettings>) => Promise<string | null>;
 }) {
@@ -83,7 +83,7 @@ export function TableMap(p: {
   const marks = (i: TableInfo) => `${i.state === "overdue" || i.level ? "overdue" : ""} ${i.state === "bill" ? "st-bill" : ""}`;
   const picking = (i: TableInfo) => (!pick ? "" : i.order?.orderId === pick.from.orderId ? "picksrc" : (pick.kind === "transfer" ? i.state === "available" : !!i.order) ? "pickok" : "pickno");
   const dur = (at: number | undefined) => { const m = Math.max(0, Math.floor((now - (at ?? now)) / 60000)); return m >= 60 ? `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")}` : `${m}m`; };
-  const stateLine = (i: TableInfo) => i.state === "paid" ? <small>Paid · to clear</small> : i.order || i.draft ? <><small>Seated {dur(i.seatedAt)}</small>{i.order && i.state !== "bill" && <small>Sent {dur(i.lastSentAt)} ago</small>}{i.state === "bill" && <small>Bill asked</small>}</> : <small>Available</small>;
+  const stateLine = (i: TableInfo) => i.state === "paid" ? <small>Paid · to clear</small> : i.order || i.draft ? <><small>Seated {dur(i.seatedAt)}</small>{i.order && i.state !== "bill" && <small>Sent {dur(i.lastSentAt)} ago</small>}{i.state === "bill" && !i.order?.releasedAt && <small>Bill asked</small>}{i.order?.releasedAt && <small>Can pay now</small>}</> : <small>Available</small>;
   const floorCell = (t: FloorTable & { x: number; y: number; shape: string }) => {
     const i = info(t.name);
     const h = press(i);
@@ -163,7 +163,7 @@ export function TableMap(p: {
               {floorTables.length === 0 && <p className="muted" style={{ padding: "1em" }}>No tables in this section.</p>}
               {floorTables.map((t) => { const i = info(t.name); return (
                 <button key={t.id} className={`frow ${picking(i)}`} data-tname={t.name} {...press(i)}>
-                  <strong>{t.name}</strong><span className={`fstate stxt-${st(i)}`}>{i.state === "bill" ? "Bill asked" : LABEL[st(i)]}</span>
+                  <strong>{t.name}</strong><span className={`fstate stxt-${st(i)}`}>{i.order?.releasedAt ? "Can pay now" : i.state === "bill" ? "Bill asked" : LABEL[st(i)]}</span>
                   <span>{i.order || i.draft ? `Seated ${dur(i.seatedAt)}` : ""}</span><span>{i.order && i.state !== "paid" ? `Sent ${dur(i.lastSentAt)} ago` : ""}</span><span>{i.totalCents !== undefined ? formatMoney(i.totalCents) : ""}</span>
                 </button>
               ); })}
@@ -201,6 +201,7 @@ export function TableMap(p: {
             ))}
             {p.courses && courseProgress(menu.order) && <button onClick={() => { const o = menu.order!; setMenu(null); void p.onFire(o); }}>Fire Course ({courseProgress(menu.order)!.index} of {courseProgress(menu.order)!.of})</button>}
             <button onClick={() => { const o = menu.order!; setMenu(null); void p.onBill(o); }}>Print guest check</button>
+            {p.onRelease && <button onClick={() => { const o = menu.order!; setMenu(null); void p.onRelease!(o, !o.releasedAt); }}>{menu.order.releasedAt ? "Lock bill again" : "Release bill for payment"}</button>}
             <button onClick={() => setMenu(null)}>Cancel</button>
           </div>
         </ProtoModal>

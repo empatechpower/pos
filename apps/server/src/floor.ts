@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { audit, type Permission } from "./auth.js";
 import type { Db } from "./db/pool.js";
+import { qlubOutlet } from "./qlub.js";
 
 /**
  * The shop floor: sections with their tables, and the switches for table service.
@@ -81,16 +82,18 @@ export function cleanFloor(b: Partial<FloorSettings>, cur: FloorSettings): Floor
   return { sections, splitBill: b.splitBill === undefined ? cur.splitBill : !!b.splitBill, courses: b.courses === undefined ? cur.courses : !!b.courses, overdueMinutes: overdue };
 }
 
-export function registerFloor(app: FastifyInstance, d: { db: Db; merchantId: string; needs: (p: Permission) => (req: FastifyRequest, reply: FastifyReply) => Promise<unknown> }) {
+export function registerFloor(app: FastifyInstance, d: { db: Db; merchantId: string; /** Is the pay-at-table service connected at all? */ payAtTable?: () => boolean; needs: (p: Permission) => (req: FastifyRequest, reply: FastifyReply) => Promise<unknown> }) {
   const { db, merchantId, needs } = d;
+  /** The floor as a till gets it: with whether guests here can pay at the table, so it shows the button that releases a bill. */
+  const forTill = async (f: FloorSettings, outletId?: string | null) => ({ ...f, payAtTable: !!d.payAtTable?.() && (await qlubOutlet(db, merchantId, outletId)).payAtTable });
   // The floor is the outlet's own: a till reads and saves the floor of the outlet it is enrolled at.
-  app.get("/api/settings/floor", { preHandler: needs("wallet.read") }, async (req) => loadFloor(db, merchantId, req.device?.outletId));
+  app.get("/api/settings/floor", { preHandler: needs("wallet.read") }, async (req) => forTill(await loadFloor(db, merchantId, req.device?.outletId), req.device?.outletId));
   app.put<{ Body: Partial<FloorSettings> }>("/api/settings/floor", { preHandler: needs("device.manage") }, async (req, reply) => {
     const outletId = req.device?.outletId ?? null;
     const next = cleanFloor(req.body ?? {}, await loadFloor(db, merchantId, outletId));
     if (!next) return reply.code(400).send({ error: "floor_not_allowed" });
     await db.query("INSERT INTO merchant_settings (merchant_id, key, value) VALUES ($1,$3,$2::jsonb) ON CONFLICT (merchant_id, key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()", [merchantId, JSON.stringify(next), floorKey(outletId)]);
     await audit(db, merchantId, req.staff!.id, "settings.floor", { outletId, sections: next.sections.length, tables: next.sections.reduce((n, s) => n + s.tables.length, 0) });
-    return next;
+    return forTill(next, outletId);
   });
 }

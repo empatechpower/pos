@@ -141,6 +141,12 @@ export function App() {
     };
   }, []);
 
+  // The W-Template look follows its person onto every staff page: the look is written on the page body (windows drawn outside the
+  // page frame read it there), and the pages get the prototype's white bar with a back arrow in place of the standard headers.
+  // (Before the pages that return early below: a hook after them leaves the page blank when a till goes from set-up or signed-out to signed-in.)
+  const waffleLook = !!staff && staffScreen && !["kitchen", "clock", "pair", "tg"].includes(route) && lookOf(prefs.look) === "orange-waffle";
+  useEffect(() => { if (!waffleLook) return; document.body.dataset.look = "orange-waffle"; return () => { delete document.body.dataset.look; }; }, [waffleLook]);
+
   // The customer ordering page is public: no enrolment, no sign-in, none of the staff chrome.
   if (route === "shop") return <ErrorBoundary><Shop /></ErrorBoundary>;
   // The page a customer's phone opens from the kiosk's QR code: public, like the shop.
@@ -174,10 +180,6 @@ export function App() {
   const hasTables = !!config && config.paymentTiming === "postpay" && config.serviceMode !== "retail" && !!catalog?.channels.some((c) => c.active && c.kind === "dine_in"); // a retail outlet has no tables
   // The staff screens outside the till. The customer-facing ones (shop, kiosk, queue, display) keep the shop's own look.
   const backOffice = route === "manager" || route === "prices" || route === "pricebook" || route === "printers" || route === "devices" || route === "online" || route === "credit" || route === "tabs";
-  // The W-Template look follows its person onto every staff page: the look is written on the page body (windows drawn outside the
-  // page frame read it there), and the pages get the prototype's white bar with a back arrow in place of the standard headers.
-  const waffleLook = !!staff && staffScreen && (route as string) !== "kitchen" && lookOf(prefs.look) === "orange-waffle";
-  useEffect(() => { if (!waffleLook) return; document.body.dataset.look = "orange-waffle"; return () => { delete document.body.dataset.look; }; }, [waffleLook]);
   const waffleBar = waffleLook && route !== "pos" && route !== "login";
   const shellStyle = { ...(staff ? theme.style : {}), ...(tillStyle ? { "--t-scale": TEXT_SCALE[prefs.textSize] } : {}) } as React.CSSProperties;
   return (
