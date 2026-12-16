@@ -71,7 +71,7 @@ export function Kiosk() {
 
   useEffect(() => {
     const o = linkOutlet();
-    Promise.all([fetch(`/api/shop/info${o ? `?outlet=${encodeURIComponent(o)}` : ""}`), fetch(`/api/shop/menu${o ? `?outlet=${encodeURIComponent(o)}` : ""}`), fetch("/api/config")])
+    Promise.all([fetch(`/api/shop/info${o ? `?outlet=${encodeURIComponent(o)}` : ""}`), fetch(`/api/shop/menu${o ? `?outlet=${encodeURIComponent(o)}` : ""}`), fetch(`/api/config?outlet=${encodeURIComponent(o ?? "")}`)])
       .then(async ([i, c, k]) => {
         if (!i.ok || !c.ok || !k.ok) throw new Error("bad response");
         setInfo((await i.json()) as Info);

@@ -107,13 +107,13 @@ describe("the bill", () => {
   it("is listed only once released, and locked again when something is added", async () => {
     const id = await order("Table 2", false);
     expect((await list("Table 2")).json).toEqual({ data: [] });
-    expect((await read(id)).json.error).toBe("PAYMENT_NOT_RELEASED");
+    expect((await read(id)).json).toMatchObject({ payable: false, not_payable_reason: "PAYMENT_NOT_RELEASED" });
     expect((await pay(id, "early", 5)).json.error).toBe("PAYMENT_NOT_RELEASED");
     await push(id, { type: "BillReleased" });
     expect((await list("table 2")).json.data).toMatchObject([{ order_id: id, order_number: "A001", table_id: "Table 2", order_status: "open", payment_status: "unpaid", currency: "SGD", closed_at: null }]);
     await push(id, item("Tea", 200));
     expect((await list("Table 2")).json.data).toEqual([]);
-    expect((await read(id)).status).toBe(409);
+    expect((await read(id)).json.payable).toBe(false);
     await push(id, { type: "BillReleased" });
     await push(id, { type: "BillLocked" });
     expect((await state(id)).releasedAt).toBeUndefined();

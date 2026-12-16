@@ -56,7 +56,7 @@ const shape = (p: Provider, v: Record<string, string>): Partial<Integrations> =>
     case "microsoft": return { microsoft: { clientId: v.clientId!, clientSecret: v.clientSecret! } };
     case "yeahpay": return { yeahpay: { appId: v.appId!, apiKey: v.apiKey!, merchantId: v.merchantId!, baseUrl: v.mode === "test" ? YEAHPAY_TEST : YEAHPAY_LIVE } };
     case "stripe": return { stripe: { secretKey: v.secretKey!, webhookSecret: v.webhookSecret! } };
-    case "qlub": return { qlub: { apiKey: v.apiKey!, signingSecret: v.signingSecret!, ...(v.redirectKey ? { redirectKey: v.redirectKey } : {}), baseUrl: v.mode === "test" ? QLUB_TEST : QLUB_LIVE } };
+    case "qlub": return { qlub: { apiKey: v.apiKey!, signingSecret: v.signingSecret!, ...(v.redirectKey ? { redirectKey: v.redirectKey } : {}), baseUrl: v.mode === "test" ? QLUB_TEST : QLUB_LIVE, ...(v.mode === "test" ? { test: true } : {}) } };
     case "mail": return { mail: { apiKey: v.apiKey!, from: v.from! } };
   }
 };

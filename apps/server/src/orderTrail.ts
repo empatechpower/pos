@@ -30,7 +30,7 @@ export function eventTrail(events: readonly OrderEvent[], deviceName: (id: strin
       case "ItemAdded": add("item", `Added ${x.qty} × ${x.name}${x.channelName ? ` (${x.channelName})` : ""}${x.hold ? " · held" : ""}`); break;
       case "OwnContainersSet": add("item", x.units > 0 ? `Bring your own container · ${x.units} unit${x.units === 1 ? "" : "s"}` : "Bring your own container cancelled", x.byName ?? dev); break;
       case "ItemQtySet": add("item", x.qty === 0 ? "Removed an item" : `Changed an item's quantity to ${x.qty}`); break;
-      case "PaymentRecorded": add("payment", `Payment ${formatMoney(x.amountCents)} by ${recordedTender(x.tender)?.label.toLowerCase() ?? (x.tenderName ? String(x.tenderName) : undefined) ?? METHOD[x.method] ?? x.method}${x.reference ? ` · ref ${x.reference}` : ""}${x.confirmed ? "" : " (waiting for confirmation)"}${x.note ? ` · ${x.note}` : ""}`); break;
+      case "PaymentRecorded": add("payment", `Payment ${formatMoney(x.amountCents)} by ${recordedTender(x.tender)?.label.toLowerCase() ?? (x.tenderName ? String(x.tenderName) : undefined) ?? METHOD[x.method] ?? x.method}${x.reference ? ` · ref ${x.reference}` : ""}${x.confirmed ? "" : " (waiting for confirmation)"}${x.note ? ` · ${x.note}` : ""}${x.tipCents > 0 ? ` · tip ${formatMoney(x.tipCents)}, not part of the bill` : ""}`); break;
       case "PaymentConfirmed": add("payment", "Payment confirmed"); break;
       case "RefundRecorded": add("refund", `Refunded ${formatMoney(x.amountCents)} ${METHOD[x.method] ?? x.method} · ${x.reason}`, `${x.approvedByName} (approved)`); break;
       case "LineVoided": add("void", `Item voided · ${x.reason}`, `${x.byName ?? dev}${x.approvedByName ? `, approved by ${x.approvedByName}` : ""}`); break;
@@ -54,7 +54,9 @@ export function eventTrail(events: readonly OrderEvent[], deviceName: (id: strin
       case "OrderTakenOver": add("takeover", `Took over from ${x.from}`, x.byName ?? dev); break;
       case "OrderHandedOver": add("handover", `Handed to ${x.to}${x.ref ? ` (${x.ref})` : ""}`, x.byName ?? dev); break;
       case "OrderNoted": add("note", x.note ? `Order note: ${x.note}` : "Order note removed", x.byName ?? dev); break;
-      case "StageSet": add("stage", x.stage === "cancelled" ? "Order cancelled" : `Marked ${x.stage}`); break;
+      case "StageSet": add("stage", x.stage === "cancelled" ? (x.reason === "unpaid" ? "Cancelled by the system: not paid online in time" : "Order cancelled") : `Marked ${x.stage}`); break;
+      case "OnlinePaymentStarted": add("payment", "Customer sent to the payment page", "Customer"); break;
+      case "OnlinePaymentEnded": if (x.byName) add("payment", "Customer will pay at the counter", x.byName); break;
       case "OrderAccepted": add("stage", "Order accepted"); break;
       case "OrderFired": add("stage", "Sent to the kitchen"); break;
       case "TableChanged": add("table", `Moved to ${x.to}`); break;

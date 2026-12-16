@@ -10,7 +10,7 @@ import type { Db } from "../src/db/pool.js";
  */
 let db: Db;
 let stop: () => Promise<void>;
-beforeAll(async () => { ({ db, stop } = await startTestDb()); });
+beforeAll(async () => { ({ db, stop } = await startTestDb()); }, 120_000);
 afterAll(async () => { await stop(); });
 
 const slip = (merchant: string, id: string, at: string) => db.query("INSERT INTO delivery_slips (id, merchant_id, source, read, created_at) VALUES ($1,$2,'pos','{}'::jsonb,$3)", [id, merchant, at]);

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { formatMoney, roundTotal, type MenuEntry } from "@pos/core";
+import { awaitingOnlinePayment, formatMoney, roundTotal, type BusinessConfig, type MenuEntry } from "@pos/core";
 import { apiUrl } from "../base";
 import { effUnit, heldSince, type BagLine, type HeldOrder } from "./types";
 import { useOrders, useSyncStatus } from "../hooks";
@@ -21,6 +21,7 @@ import "./waffle.css";
  */
 export interface WaffleRow { label: string; cents: number }
 export interface WaffleTillProps {
+  config: BusinessConfig;
   menu: MenuEntry[];
   bag: BagLine[];
   channels: Array<{ id: string; name: string }>;
@@ -107,7 +108,7 @@ export function WaffleTill(p: WaffleTillProps) {
   const sync = useSyncStatus();
   // An order from the customer's own phone that nobody has accepted yet. It must not be missed (Kickoff C11): a notice at the bottom left that never covers the ticket (handover §3), a tone that
   // repeats until someone looks, and a mark on the top bar that stays for as long as the order waits.
-  const waiting = useOrders().filter((o) => o.source === "online" && !o.acceptedAt && o.stage !== "cancelled").sort((a, b) => a.openedAt - b.openedAt);
+  const waiting = useOrders().filter((o) => o.source === "online" && !o.acceptedAt && o.stage !== "cancelled" && !awaitingOnlinePayment(o, p.config)).sort((a, b) => a.openedAt - b.openedAt);
   const [seen, setSeen] = useState<string[]>([]);
   const fresh = waiting.filter((o) => !seen.includes(o.orderId));
   const ring = fresh.length > 0;

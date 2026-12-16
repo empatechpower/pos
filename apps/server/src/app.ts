@@ -188,7 +188,9 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   });
 
   /** A till asks with its device token and gets its own outlet's rules (tax differs by outlet); anyone else gets the brand's. */
-  app.get("/api/config", async (req) => {
+  app.get<{ Querystring: { outlet?: string } }>("/api/config", async (req) => {
+    // A customer's page names the outlet it orders from (empty = the main one), so its prices follow that outlet's tax and service charge.
+    if (typeof req.query.outlet === "string") return configFor(req.query.outlet || config.outletName);
     const token = deviceToken(req);
     const device = db && token ? await authenticateDevice(db, token).catch(() => null) : null;
     return device && device.merchantId === merchantId ? configFor(device.outletId) : config;

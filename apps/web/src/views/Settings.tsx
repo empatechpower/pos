@@ -540,7 +540,7 @@ function ProvidersCard() {
  * Shows only once the Qlub keys are saved above.
  */
 function QlubCard() {
-  type Row = { id: string; name: string; payAtTable: boolean; redirect: boolean; code?: string };
+  type Row = { id: string; name: string; payAtTable: boolean; redirect: boolean; code?: string; payMinutes: number };
   type View = { ready: boolean; redirectReady: boolean; address: string; outlets: Row[] };
   const [v, setV] = useState<View | null>(null);
   const [codes, setCodes] = useState<Record<string, string>>({});
@@ -559,7 +559,7 @@ function QlubCard() {
   return (
     <section className="e2e-card" style={{ marginTop: 16 }}>
       <h3>Qlub</h3>
-      <p className="muted">Pay at Table: staff key in the order and press Release Bill, then the guests scan the table's Qlub QR and pay. QR ordering: customers who order on your own page pay on Qlub's page. Qlub's table IDs must be the same as your table names.</p>
+      <p className="muted">Pay at Table: staff key in the order and press Release Bill, then the guests scan the table's Qlub QR and pay. QR ordering: customers who order on your own page pay on Qlub's page. An order that is not paid in time is cancelled by itself and never reaches the kitchen. Qlub's table IDs must be the same as your table names.</p>
       {msg && <p className="flash" role="status">{msg}</p>}
       {v.outlets.map((o) => (
         <div key={o.id} className="row" style={{ padding: "8px 0", borderTop: "1px solid var(--line, #e5e7eb)", gap: 16, flexWrap: "wrap", alignItems: "center" }}>
@@ -572,6 +572,13 @@ function QlubCard() {
               <button className="secondary sm" disabled={(codes[o.id] ?? o.code ?? "").trim() === (o.code ?? "")} onClick={() => void save(o, { code: (codes[o.id] ?? "").trim() })}>Save</button>
             </span>
           </label>
+          {o.redirect && (
+            <label className="field" title="An online order that is not paid in this time is cancelled. The kitchen never gets it.">Time to pay online
+              <select aria-label={`${o.name}: time to pay online`} value={o.payMinutes} onChange={(e) => void save(o, { payMinutes: Number(e.target.value) })}>
+                {[...new Set([5, 10, 15, 20, 30, 60, 120, o.payMinutes])].sort((a, b) => a - b).map((m) => <option key={m} value={m}>{m} minutes</option>)}
+              </select>
+            </label>
+          )}
         </div>
       ))}
     </section>

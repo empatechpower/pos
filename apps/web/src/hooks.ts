@@ -1,5 +1,5 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { reduceAll, type BusinessConfig, type Catalog, type OrderState } from "@pos/core";
+import { awaitingOnlinePayment, reduceAll, type BusinessConfig, type Catalog, type OrderState } from "@pos/core";
 import { hasPerm, staffFetch, useStaff } from "./auth";
 import { allEvents, pendingCount, subscribe } from "./db";
 import { cachedCatalog, cachedConfig, cachedOutletMenu, getSyncStatus, refreshReference, subscribeSync, type TillOutletMenu } from "./sync";
@@ -94,6 +94,6 @@ export function useFailedPrintJobs(): number {
 }
 
 /** How many customer orders are waiting for staff to accept them, for the red count on the Online link. */
-export function useNewOnlineOrders(): number {
-  return useOrders().filter((o) => o.source === "online" && !o.acceptedAt && o.stage !== "cancelled").length;
+export function useNewOnlineOrders(config: BusinessConfig | null): number {
+  return useOrders().filter((o) => o.source === "online" && !o.acceptedAt && o.stage !== "cancelled" && !(config && awaitingOnlinePayment(o, config))).length;
 }

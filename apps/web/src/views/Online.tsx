@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { askConfirm } from "../proto/confirm";
-import { formatMoney, newId, lineChoiceLines, hasPack, packNotes, orderTotals, confirmedPaid, type BusinessConfig } from "@pos/core";
+import { awaitingOnlinePayment, formatMoney, newId, lineChoiceLines, hasPack, packNotes, orderTotals, confirmedPaid, type BusinessConfig } from "@pos/core";
 import { staffFetch, useStaff } from "../auth";
 import { record, deviceId } from "../db";
 import { useOrders } from "../hooks";
@@ -20,9 +20,11 @@ export function Online({ config, online }: { config: BusinessConfig; online: boo
   const [busy, setBusy] = useState<string | null>(null);
   const [detail, setDetail] = useState<string | null>(null);
 
-  const fresh = orders.filter((o) => !o.acceptedAt && o.stage !== "cancelled").sort((a, b) => a.openedAt - b.openedAt);
+  // On a payment page and not paid yet: shown apart, so nobody takes it for a new order. It moves to New by itself once paid, and is cancelled if it never is.
+  const paying = orders.filter((o) => awaitingOnlinePayment(o, config)).sort((a, b) => a.openedAt - b.openedAt), held = new Set(paying.map((o) => o.orderId));
+  const fresh = orders.filter((o) => !held.has(o.orderId) && !o.acceptedAt && o.stage !== "cancelled").sort((a, b) => a.openedAt - b.openedAt);
   // Newest first: the order that just came in is the one staff look for.
-  const active = orders.filter((o) => o.acceptedAt && o.stage !== "completed" && o.stage !== "cancelled").sort((a, b) => b.openedAt - a.openedAt);
+  const active = orders.filter((o) => !held.has(o.orderId) && o.acceptedAt && o.stage !== "completed" && o.stage !== "cancelled").sort((a, b) => b.openedAt - a.openedAt);
 
   const printState = usePrintStatus([...fresh, ...active].map((o) => o.orderId), !!staff);
 
@@ -119,6 +121,28 @@ export function Online({ config, online }: { config: BusinessConfig; online: boo
       {fresh.map((o) => row(o, true))}
     </>
   );
+  const payingList = paying.length > 0 && (
+    <>
+      <h3>Waiting for payment ({paying.length})</h3>
+      <p className="muted">These customers are paying online. The kitchen does not have these orders. Each one moves to New once it is paid, or is cancelled by itself if it is not paid in time.</p>
+      {paying.map((o) => {
+        const t = orderTotals(o, config).total, got = confirmedPaid(o);
+        return (
+          <div className="tab online" key={o.orderId}>
+            <div>
+              <b>{o.queueNumber}</b> <span className="muted">· {o.channelName}{o.spot ? ` · ${o.spot}` : ""} · {timeOf(o.openedAt)} · {formatMoney(t)}</span>
+              <div><strong>{got > 0 ? `${formatMoney(t - got)} not paid` : "Not paid"}</strong> <span className="muted">· {o.payOnline!.until > Date.now() ? `pay by ${timeOf(o.payOnline!.until)}` : got > 0 ? "time is over: take the rest at the counter, or turn it down and refund" : "time is over, being cancelled"}</span></div>
+              <div className="muted">{o.lines.filter((l) => l.qty > 0).map((l) => `${l.qty} × ${l.name}`).join(", ")}</div>
+            </div>
+            <div className="tabr">
+              <button className="secondary sm" title="The customer will not pay online: handle it as an ordinary order" onClick={() => void record(o.orderId, { type: "OnlinePaymentEnded", byName: staff?.name ?? "Staff" })}>Pay at the counter instead</button>
+              <button className="secondary sm" onClick={() => void reject(o.orderId, o.queueNumber)}>Turn down</button>
+            </div>
+          </div>
+        );
+      })}
+    </>
+  );
   const acceptedList = (
     <>
       <h3>Accepted ({active.length})</h3>
@@ -136,6 +160,7 @@ export function Online({ config, online }: { config: BusinessConfig; online: boo
       {fresh.length > 0 && newList}
       {acceptedList}
       {fresh.length === 0 && newList}
+      {payingList}
     </div>
   );
 }

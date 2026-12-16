@@ -1,6 +1,6 @@
 import { savedTables } from "./floor.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { couponLines, hasPack, withoutPacks, packNotes, packCents, placeQuote, stampCardByItem, type ChosenOptionInput, applyOutletMenu, applyStockToMenu, orderConsumption, shortfalls, availabilityOf, menuFor, priceBuild, hasBuilder, type BuildInput, type StoredBuild, isValidSlot, pickupSlots, localParts, lastBoundaryAt, menuState, cleanNote, collectionNumber, confirmedPaid, newId, optionLines, orderTotals, totalsLines, queueView, quoteOrder, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type OrderEvent, type OrderState } from "@pos/core";
+import { awaitingOnlinePayment, couponLines, hasPack, withoutPacks, packNotes, packCents, placeQuote, stampCardByItem, type ChosenOptionInput, applyOutletMenu, applyStockToMenu, orderConsumption, shortfalls, availabilityOf, menuFor, priceBuild, hasBuilder, type BuildInput, type StoredBuild, isValidSlot, pickupSlots, localParts, lastBoundaryAt, menuState, cleanNote, collectionNumber, confirmedPaid, newId, optionLines, orderTotals, totalsLines, queueView, quoteOrder, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type OrderEvent, type OrderState } from "@pos/core";
 import { audit, type Permission } from "./auth.js";
 import type { BrandStore } from "./brand.js";
 import type { CatalogStore, PgCatalogStore } from "./catalog.js";
@@ -26,7 +26,7 @@ import type { EventStore } from "./store.js";
 import { loadOutletMenu, loadOutletScheduling, loadOutletWindows } from "./outletMenu.js";
 import { loadKiosk, loadSignin } from "./settings.js";
 import { listOutlets } from "./tenant.js";
-import { qlubOutlet, qlubRedirectUrl, qlubRedirects } from "./qlub.js";
+import { qlubOutlet, qlubPaymentStarted, qlubRedirectUrl, qlubRedirects } from "./qlub.js";
 import { createHash, randomBytes } from "node:crypto";
 
 /** The server's own device id on events it creates for customers. */
@@ -218,6 +218,8 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
   };
   /** The outlet an existing order belongs to. */
   const outletOfOrder = async (orderId: string) => (await d.store.outletOfOrder?.(orderId)) ?? d.config.outletName;
+  /** An order is worked out by the rules of the outlet it was placed at (its tax and service charge), as that outlet's till does. */
+  const rulesOf = async (orderId: string) => cfgOf(await outletOfOrder(orderId));
   /** The outlets a customer can order from, with what they need before choosing: contact, hours, how long an order takes, a directions link. Public. */
   app.get("/api/shop/stores", async (req, reply) => {
     if (limited(readLimit, req, reply)) return;
@@ -644,7 +646,8 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       for (const { orderId, at } of await members.orderIds(m.id, 20)) {
         const o = reduceOrder(orderId, await d.store.eventsForOrder(orderId));
         if (!o) continue;
-        out.push({ orderId, at, queueNumber: o.queueNumber, status: shopStatus(o, d.config), channelName: o.channelName, spot: o.spot, itemCount: o.lines.reduce((n, l) => n + Math.max(0, l.qty), 0), totalCents: orderTotals(o, d.config).total });
+        const rules = await rulesOf(orderId);
+        out.push({ orderId, at, queueNumber: o.queueNumber, status: shopStatus(o, rules), channelName: o.channelName, spot: o.spot, itemCount: o.lines.reduce((n, l) => n + Math.max(0, l.qty), 0), totalCents: orderTotals(o, rules).total });
       }
       return { orders: out };
     });
@@ -658,6 +661,8 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     spot?: string;
     /** The total the customer was shown. If prices moved since, they are told before anything is placed. */
     expectedTotalCents?: number;
+    /** The customer pays on a payment page right after placing it: the order is kept apart from the first moment. */
+    payOnline?: boolean;
     /** Points to spend: a number, or "max". Needs a signed-in member. */
     usePoints?: number | "max";
     /** A coupon from the member's wallet. Needs a signed-in member. */
@@ -861,7 +866,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
         // An attempt that never finished. If its order exists, hand that back; if not, undo any debit and start over with a new order id.
         if ((await d.store.eventsForOrder(ex.order_id)).length > 0) {
           const o = reduceOrder(ex.order_id, await d.store.eventsForOrder(ex.order_id))!;
-          const result = { orderId: o.orderId, queueNumber: o.queueNumber, totalCents: orderTotals(o, d.config).total, recovered: true };
+          const result = { orderId: o.orderId, queueNumber: o.queueNumber, totalCents: orderTotals(o, await rulesOf(o.orderId)).total, recovered: true };
           await d.db.query("UPDATE purchase_requests SET state='done', result=$3 WHERE merchant_id=$1 AND idem_key=$2", [merchantId, key, JSON.stringify(result)]);
           return result;
         }
@@ -950,6 +955,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       // Paid with the member's credit: the order is paid and accepted at once, so it goes straight to the kitchen.
       // Nothing left to pay (a voucher, points or a coupon covered all of it): the order is accepted at once too, never left waiting for a payment that cannot come.
       ...(nothingDue ? [mk({ type: "OrderAccepted" })] : []),
+      ...(b.payOnline === true && !nothingDue && !creditCents && !tabCtx && (await qlubRedirects(d.db, integ, merchantId, outlet.id)) ? [mk(await qlubPaymentStarted(d.db, merchantId, outlet.id, ts))] : []),
       ...(creditCents > 0 ? [mk({ type: "OrderAccepted" }), mk({ type: "PaymentRecorded", paymentId: `credit:${orderId}`, method: "credit", amountCents: creditCents, confirmed: true })] : []),
     ];
     try {
@@ -1260,13 +1266,14 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     if (!(await mayOpenOrder(req, req.params.id))) return reply.code(404).send({ error: "order_not_found" });
     const order = reduceOrder(req.params.id, await d.store.eventsForOrder(req.params.id));
     if (!order || order.source !== "online") return reply.code(404).send({ error: "order_not_found" });
-    const priced = orderTotals(order, d.config);
+    const rules = await rulesOf(order.orderId);
+    const priced = orderTotals(order, rules);
     const total = priced.total;
     const paid = order.payments.filter((p) => p.confirmed).reduce((n, p) => n + p.amountCents, 0);
     return {
       orderId: order.orderId,
       queueNumber: order.queueNumber,
-      status: shopStatus(order, d.config),
+      status: shopStatus(order, rules),
       scheduledFor: order.scheduledFor,
       // The menu's state at this order's outlet rides on the poll, so a screen that is already polling learns the menu moved.
       ...(await (async () => { const m = await menuOf(await outletOfOrder(order.orderId)); return { menuVersion: m.menuVersion, menuState: m.menuState }; })()),
@@ -1282,8 +1289,13 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       paidCents: paid,
       pointsRedeemed: order.pointsRedeemed ?? 0,
       canCancel: cancellable(order),
+      // Being paid on a payment page: the shop gets the order once it is paid, and it is cancelled if it is not paid by this time.
+      payBy: awaitingOnlinePayment(order, rules) ? order.payOnline!.until : null,
+      cancelledUnpaid: !!order.cancelledUnpaid,
+      // Turned down after it was paid with Qlub: the shop gives the money back in Qlub, so it is not "refunded" until that has been recorded.
+      refundDue: order.stage === "cancelled" && order.payments.some((p) => p.confirmed && p.paymentId.startsWith("qlub:")) && confirmedPaid(order) > 0,
       // Where this order is in line and about how long: only while it is waiting for or being made by the kitchen.
-      queue: ["queued", "preparing"].includes(shopStatus(order, d.config)) ? queueView(await everyOrder(await outletOfOrder(order.orderId)), order, d.config, Date.now(), Number(process.env.QUEUE_FALLBACK_MINUTES) || undefined) : null,
+      queue: ["queued", "preparing"].includes(shopStatus(order, rules)) ? queueView(await everyOrder(await outletOfOrder(order.orderId)), order, rules, Date.now(), Number(process.env.QUEUE_FALLBACK_MINUTES) || undefined) : null,
       canPayOnline: !!(integ.yeahpay || integ.stripe || (await qlubRedirects(d.db, integ, merchantId, await outletOfOrder(order.orderId)))) && order.stage !== "cancelled" && order.stage !== "completed" && total - paid > 0,
       // The shop's own PayNow QR (no card provider needed).
       canPayPaynow: !!(d.db && (await loadPaynow(d.db, merchantId, env))) && order.stage !== "cancelled" && order.stage !== "completed" && total - paid > 0,
@@ -1336,7 +1348,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     const order = reduceOrder(req.params.id, await d.store.eventsForOrder(req.params.id));
     if (!order || order.source !== "online") return reply.code(404).send({ error: "order_not_found" });
     if (order.stage === "cancelled" || order.stage === "completed") return reply.code(409).send({ error: "order_closed" });
-    const due = orderTotals(order, d.config).total - confirmedPaid(order);
+    const due = orderTotals(order, await rulesOf(order.orderId)).total - confirmedPaid(order);
     if (due <= 0) return reply.code(409).send({ error: "already_paid" });
     if (pn && wantsQr && d.db) {
       // The shop's own PayNow: a dynamic QR for exactly what is owed, valid for a few minutes. The kiosk turns `url` (the QR text) into the picture.
@@ -1347,6 +1359,8 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     if (viaQlub) {
       // This outlet sends its customers to Qlub's page (qlub.ts). What they pay is told to us by Qlub, never by the customer coming back.
       const outletId = await outletOfOrder(order.orderId), o = (await listOutlets(d.db!, merchantId)).find((x) => x.id === outletId);
+      const at = (d.now ?? Date.now)();
+      await d.ingest([{ id: newId(), orderId: order.orderId, deviceId: SHOP_DEVICE, ts: at, seq: at, ...(await qlubPaymentStarted(d.db!, merchantId, outletId!, at)) } as unknown as OrderEvent], outletId);
       return { url: qlubRedirectUrl(integ, { country: o?.country ?? "SG", code: (await qlubOutlet(d.db!, merchantId, outletId)).code ?? outletId, orderId: order.orderId }) };
     }
     if (!integ.yeahpay && !integ.stripe) return reply.code(404).send({ error: "online_payment_not_available" });
@@ -1372,7 +1386,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     const order = events.length ? reduceOrder(orderId, events) : null;
     if (!order || order.stage === "cancelled") return false;
     if (order.payments.some((p) => p.paymentId === paymentId)) return true;
-    if (orderTotals(order, d.config).total - confirmedPaid(order) !== amountCents) return false;
+    if (orderTotals(order, await rulesOf(order.orderId)).total - confirmedPaid(order) !== amountCents) return false;
     await d.ingest([{ id: `paynow-${paymentId}`, orderId, deviceId: SHOP_DEVICE, ts: (d.now ?? Date.now)(), seq: Date.now(), type: "PaymentRecorded", paymentId, method: "paynow", amountCents, confirmed: true, byName: "PayNow (automatic)", ...(matchedBy ? { note: matchedBy === "reference" ? "matched by the order's reference" : "matched by amount (no reference in the bank's alert)" } : {}) } as unknown as OrderEvent], await outletOfOrder(orderId));
     return true;
   };
@@ -1496,7 +1510,8 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     const st = await expectationStatus(d.db, merchantId, req.params.id, async (oid) => {
       if (oid.startsWith(STANDALONE_ORDER)) return false;
       const o = reduceOrder(oid, await d.store.eventsForOrder(oid));
-      return !!o && orderTotals(o, d.config).total > 0 && confirmedPaid(o) >= orderTotals(o, d.config).total;
+      const total = o ? orderTotals(o, await rulesOf(oid)).total : 0;
+      return !!o && total > 0 && confirmedPaid(o) >= total;
     }, (d.now ?? Date.now)());
     if (!st) return reply.code(404).send({ error: "not_found" });
     return { state: st.state, expiresAt: st.expiresAt, ...(st.paidAt ? { paidAt: st.paidAt } : {}) };
@@ -1522,7 +1537,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
         const orderId = n.attach || orderIdFromRef(n.thirdOrderId ?? "");
         const events = orderId ? await d.store.eventsForOrder(orderId) : [];
         const order = events.length ? reduceOrder(orderId, events) : null;
-        const due = order ? orderTotals(order, d.config).total - confirmedPaid(order) : 0;
+        const due = order ? orderTotals(order, await rulesOf(order.orderId)).total - confirmedPaid(order) : 0;
         const paid = Number(n.amount);
         const method = /paynow/i.test(n.payWay ?? "") ? "paynow" : "card";
         if (order?.payments.some((p) => p.paymentId === `yeahpay:${n.leshuaOrderId}`)) return reply.type("text/plain").send("success");
@@ -1549,7 +1564,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       const obj = ev.data?.object;
       if ((ev.type === "checkout.session.completed" || ev.type === "checkout.session.async_payment_succeeded") && obj?.id && obj.payment_status === "paid" && obj.client_reference_id) {
         const order = reduceOrder(obj.client_reference_id, await d.store.eventsForOrder(obj.client_reference_id));
-        const due = order ? orderTotals(order, d.config).total - confirmedPaid(order) : 0;
+        const due = order ? orderTotals(order, await rulesOf(order.orderId)).total - confirmedPaid(order) : 0;
         const method = obj.metadata?.method === "paynow" ? "paynow" : "card";
         if (order?.payments.some((p) => p.paymentId === `stripe:${obj.id}`)) return { received: true }; // already recorded; Stripe repeats itself
         if (!order || order.source !== "online" || order.stage === "cancelled" || obj.currency !== "sgd" || obj.amount_total !== due) {

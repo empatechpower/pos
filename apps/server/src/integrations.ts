@@ -16,7 +16,7 @@ export interface Integrations {
   /** YeahPay (Singapore acquirer): PayNow QR and hosted card checkout. Preferred over Stripe when both are set. */
   yeahpay?: { appId: string; apiKey: string; merchantId: string; baseUrl: string };
   /** Qlub (qlub.ts): the key and the signing secret of its calls to us, and, for QR redirection, the key its payment page is opened with. */
-  qlub?: { apiKey: string; signingSecret: string; redirectKey?: string; baseUrl: string };
+  qlub?: { apiKey: string; signingSecret: string; redirectKey?: string; baseUrl: string; /** Saved as test keys: Qlub's team can make practice bills (qlub.ts). Never on a live shop. */ test?: boolean };
   /** The Telegram bot staff use to manage prices. The webhook secret proves a message really came from Telegram. */
   telegram?: { token: string; webhookSecret: string; adminIds?: string[]; managerIds?: string[] };
   /** Email through Resend's web API (HTTPS, so it works where SMTP ports are blocked). */

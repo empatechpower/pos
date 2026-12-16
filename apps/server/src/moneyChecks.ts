@@ -66,7 +66,9 @@ export function moneyChecks(d: MoneyCheckDeps) {
     if (!added.length) return;
     const items = added.map((a) => a.event).filter((e): e is OrderEvent & { type: "ItemAdded" } => e.type === "ItemAdded");
     const paid = new Set(added.filter((a) => a.event.type === "PaymentRecorded" || a.event.type === "PaymentConfirmed").map((a) => a.event.orderId));
-    if (!items.length && !paid.size) return;
+    // Something already part paid was made cheaper or called off: what the guest paid may now be too much.
+    const lowered = new Set(added.filter((a) => ["DiscountApplied", "LineVoided", "ItemQtySet", "LinePriceOverridden", "PromotionsApplied", "VoucherRedeemed", "CouponApplied", "TaxRemovalSet", "StageSet"].includes(a.event.type)).map((a) => a.event.orderId));
+    if (!items.length && !paid.size && !lowered.size) return;
     const catalog = items.length ? await d.catalog() : null;
     const nameOf = async (orderId: string) => reduceOrder(orderId, await d.store.eventsForOrder(orderId));
 
@@ -81,6 +83,13 @@ export function moneyChecks(d: MoneyCheckDeps) {
       const news = lines.filter((l) => Date.now() - (toldLow.get(l.productId) ?? 0) > 86_400_000);
       for (const l of news) toldLow.set(l.productId, Date.now());
       await raise("below_menu_price", orderId, outletId, { lines }, !news.length ? null : `Order ${o?.queueNumber ?? orderId.slice(0, 8)}: ${news.map((l) => `${l.name} was sold at ${formatMoney(l.soldCents)}, below its lowest menu price of ${formatMoney(l.lowestCents)}`).join("; ")}. The till may have had an old menu: please check. More sales of it today are only listed in the audit log.`);
+    }
+
+    for (const orderId of lowered) {
+      const o = await nameOf(orderId), qlub = o?.payments.filter((p) => p.confirmed && p.paymentId.startsWith("qlub:")) ?? [];
+      if (!o || o.voided || !qlub.length) continue;
+      const total = o.stage === "cancelled" ? 0 : orderTotals(o, d.configFor(outletId ?? d.defaultOutlet)).total, got = confirmedPaid(o);
+      if (got > total + SLACK_CENTS) await raise("overpaid", orderId, outletId, { totalCents: total, paidCents: got }, `Order ${o.queueNumber ?? orderId.slice(0, 8)} was ${o.stage === "cancelled" ? "cancelled" : `lowered to ${formatMoney(total)}`} after ${formatMoney(got)} had been paid. Please refund ${formatMoney(got - total)} to the guest in Qlub (payment ${qlub.map((p) => p.paymentId.slice(5)).join(", ")}).`);
     }
 
     for (const orderId of paid) {

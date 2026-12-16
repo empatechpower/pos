@@ -73,6 +73,10 @@ export type OrderEventBody =
   /** The waiter lets the guests pay this bill from the table (kickoff specification C4: nothing is paid at a table until staff release it), and takes that back. Anything added to the bill afterwards locks it again. */
   | { type: "BillReleased"; byName?: string }
   | { type: "BillLocked"; byName?: string }
+  /** The customer was sent to a payment page for their own order. Until it is paid the order is kept from the kitchen, and after `until` the server cancels it. */
+  | { type: "OnlinePaymentStarted"; provider: string; until: number }
+  /** Paid, or staff agreed the customer pays at the counter instead: an ordinary order from here on. */
+  | { type: "OnlinePaymentEnded"; byName?: string }
   /** A paid table was wiped down and is free for the next guests. */
   | { type: "TableCleared"; byName?: string }
   /** This table was merged into another order: its lines now live there and it is closed. */
@@ -86,9 +90,9 @@ export type OrderEventBody =
   /** The bill was split into checks. Each check has a fixed total (they add up to the order total) and, by item or seat, the units it carries. */
   | { type: "SplitCreated"; method: "even" | "manual" | "item" | "seat"; checks: Array<{ id: string; totalCents: Cents; seat?: number; shares?: Array<{ lineId: string; qty: number }> }>; byName?: string }
   | { type: "SplitCleared"; byName?: string }
-  | { type: "PaymentRecorded"; paymentId: string; method: PaymentMethod; /** The named tender it was taken as (tenders.ts: card, debit, check, gift card...), when the till only recorded it. */ tender?: string; /** The shop's own name for it, when it is one of its custom tenders (a delivery platform, a gift certificate). */ tenderName?: string; /** The trace or reference number the cashier copied from the card terminal or the customer's payment screen, for a payment the till only recorded. */ reference?: string; amountCents: Cents; /** false = awaiting gateway confirmation */ confirmed: boolean; /** The cashier's shift this was taken in (the drawer it belongs to). */ shiftId?: string; /** The check of a split bill this payment settles. */ checkId?: string; /** Who took it (the signed-in person at the till, or "PayNow (automatic)"). Reports by staff read this. */ byName?: string; /** A short note on how it was taken (for a PayNow payment: whether the bank's alert was matched by the order's reference or only by the amount). */ note?: string; /** Cash handed over, when it was more than the payment (so the receipt can show the change). */ tenderedCents?: Cents }
+  | { type: "PaymentRecorded"; paymentId: string; method: PaymentMethod; /** A tip the guest gave on top through a payment partner: shown in the order's history, never part of the bill. */ tipCents?: Cents; /** The named tender it was taken as (tenders.ts: card, debit, check, gift card...), when the till only recorded it. */ tender?: string; /** The shop's own name for it, when it is one of its custom tenders (a delivery platform, a gift certificate). */ tenderName?: string; /** The trace or reference number the cashier copied from the card terminal or the customer's payment screen, for a payment the till only recorded. */ reference?: string; amountCents: Cents; /** false = awaiting gateway confirmation */ confirmed: boolean; /** The cashier's shift this was taken in (the drawer it belongs to). */ shiftId?: string; /** The check of a split bill this payment settles. */ checkId?: string; /** Who took it (the signed-in person at the till, or "PayNow (automatic)"). Reports by staff read this. */ byName?: string; /** A short note on how it was taken (for a PayNow payment: whether the bank's alert was matched by the order's reference or only by the amount). */ note?: string; /** Cash handed over, when it was more than the payment (so the receipt can show the change). */ tenderedCents?: Cents }
   | { type: "PaymentConfirmed"; paymentId: string }
-  | { type: "StageSet"; stage: Exclude<OrderStage, "open"> }
+  | { type: "StageSet"; stage: Exclude<OrderStage, "open">; /** why the system cancelled it by itself */ reason?: "unpaid" }
   /** The customer moved to another table after ordering: the same order, same status, now at `to`. The old table and the time are kept. */
   | { type: "TableChanged"; from?: string; to: string }
   /** The commission the channel's platform actually took on this order (its own promotions can differ from the contract rate). The latest one wins. */
@@ -273,6 +277,10 @@ export interface OrderState {
   billAskedAt?: number;
   /** When staff released the bill for payment at the table. Unset while it is locked. */
   releasedAt?: number;
+  /** Being paid on a payment page (see awaitingOnlinePayment for whether it still is). */
+  payOnline?: { provider: string; at: number; until: number };
+  /** Cancelled by the system because the online payment never came. */
+  cancelledUnpaid?: boolean;
   /** When staff marked the paid table as cleared. */
   clearedAt?: number;
   /** Set when this table was merged into another order. */
@@ -400,7 +408,7 @@ export function reduceOrder(orderId: string, events: readonly OrderEvent[]): Ord
       }
       case "TaxRemovalSet":
         if (e.removed) state.taxRemoved = { reason: String(e.reason ?? "").slice(0, 120), ...(e.byName ? { byName: e.byName } : {}), ...(e.approvedByName ? { approvedByName: e.approvedByName } : {}), at: e.ts };
-        else delete state.taxRemoved;
+        else { delete state.taxRemoved; delete state.releasedAt; }
         break;
       case "VoucherIssued":
         if (typeof e.code !== "string" || !Number.isInteger(e.amountCents) || e.amountCents <= 0 || state.vouchersIssued?.some((v) => v.code === e.code)) break;
@@ -420,11 +428,13 @@ export function reduceOrder(orderId: string, events: readonly OrderEvent[]): Ord
       }
       case "DiscountRemoved":
         if (state.discounts) state.discounts = state.discounts.filter((d) => d.id !== e.discountId);
+        delete state.releasedAt; // more is owed: staff release the bill again
         break;
       case "LinePriceOverridden": {
         const l = state.lines.find((x) => x.lineId === e.lineId);
         if (!l || e.unitCents < 0) break;
         l.listUnitCents ??= l.unitCents;
+        if (e.unitCents > l.unitCents) delete state.releasedAt;
         l.unitCents = Math.round(e.unitCents);
         l.override = { reason: e.reason.slice(0, 120), ...(e.byName ? { byName: e.byName } : {}), ...(e.approvedByName ? { approvedByName: e.approvedByName } : {}), at: e.ts };
         break;
@@ -438,6 +448,7 @@ export function reduceOrder(orderId: string, events: readonly OrderEvent[]): Ord
         break;
       case "FeeApplied":
         if (state.fees?.some((f) => f.id === e.feeId) || !(e.value > 0) || (e.kind === "percent" && e.value > 100)) break;
+        delete state.releasedAt;
         (state.fees ??= []).push({ id: e.feeId, kind: e.kind, value: e.kind === "percent" ? e.value : Math.round(e.value), label: String(e.label ?? "Service fee").slice(0, 40) });
         break;
       case "FeeRemoved":
@@ -459,6 +470,12 @@ export function reduceOrder(orderId: string, events: readonly OrderEvent[]): Ord
         break;
       case "BillLocked":
         delete state.releasedAt;
+        break;
+      case "OnlinePaymentStarted":
+        if (Number.isFinite(e.until)) state.payOnline = { provider: String(e.provider ?? "").slice(0, 20), at: e.ts, until: e.until };
+        break;
+      case "OnlinePaymentEnded":
+        delete state.payOnline;
         break;
       case "TableCleared":
         state.clearedAt = e.ts;
@@ -559,6 +576,7 @@ export function reduceOrder(orderId: string, events: readonly OrderEvent[]): Ord
         break;
       case "StageSet":
         state.stage = e.stage;
+        if (e.stage === "cancelled" && e.reason === "unpaid") state.cancelledUnpaid = true;
         // The whole order marked ready (or handed over) covers every line the kitchen had by then; a course fired later starts afresh.
         if (e.stage === "ready" || e.stage === "completed") for (const l of state.lines) if (l.qty > 0 && lineFired(state, l)) { l.readyAt ??= e.ts; if (e.stage === "completed") l.servedAt ??= e.ts; }
         if (e.stage === "ready") state.readyAt ??= e.ts;
@@ -628,6 +646,18 @@ export function isFullyPaid(state: OrderState, config: BusinessConfig | undefine
   return confirmedPaid(state) >= orderTotals(state, config).total;
 }
 
+/** Whether the bill was covered at some point, even if money was given back since. */
+export function everFullyPaid(state: OrderState, config: BusinessConfig): boolean {
+  const total = orderTotals(state, config).total;
+  let sum = 0;
+  if (total <= 0) return state.lines.length > 0;
+  return state.payments.some((p) => p.confirmed && (sum += p.amountCents) >= total);
+}
+
+/** A customer's own order that was sent to a payment page and has not been paid: not for the kitchen yet, and not a new order for staff. */
+export const awaitingOnlinePayment = (state: OrderState, config: BusinessConfig): boolean =>
+  state.source === "online" && !!state.payOnline && state.stage !== "cancelled" && state.stage !== "completed" && !state.voided && !everFullyPaid(state, config);
+
 /**
  * When may the kitchen see an order? This is where payment timing changes behaviour:
  *  prepay   -> only once paid;  postpay/deferred -> as soon as there are items.
@@ -637,6 +667,8 @@ export function visibleToKitchen(state: OrderState, config: BusinessConfig): boo
   if (state.stage === "cancelled" || state.lines.length === 0) return false;
   // A scheduled order is confirmed but not fired: the kitchen does not see it until the server releases it (its slot less the prep time).
   if (state.fireAt !== undefined && state.firedAt === undefined) return false;
+  // One being paid on a payment page is held until the payment arrives, even if staff accepted it.
+  if (awaitingOnlinePayment(state, config)) return false;
   // A customer's own order is held until staff accept it, so a stranger cannot send tickets to the kitchen.
   if (state.source === "online" && !state.acceptedAt) return false;
   if (config.paymentTiming === "prepay" && !state.onTab) return isFullyPaid(state, config);

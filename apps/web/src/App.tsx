@@ -108,8 +108,8 @@ export function App() {
   const theme = useStaffTheme(!!staff);
   const device = useDevice();
   const failedJobs = useFailedPrintJobs();
-  const newOnline = useNewOnlineOrders();
   const { config, catalog: brandCatalog, outletMenu } = useReference();
+  const newOnline = useNewOnlineOrders(config);
   /** The till sells what its own outlet sells: the brand's menu less what this outlet switched off, with its sold-out marks. The back-office screens keep the brand's menu. */
   const tillCatalog = useMemo(() => (brandCatalog ? applyOutletMenu(brandCatalog, outletMenu?.menu) : null), [brandCatalog, outletMenu]);
   const catalog = brandCatalog;

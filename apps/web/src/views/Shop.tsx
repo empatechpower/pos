@@ -51,6 +51,11 @@ export interface OrderView {
   totalCents: number;
   paidCents: number;
   canCancel?: boolean;
+  /** Waiting for an online payment until this time; the order is then cancelled. */
+  payBy?: number | null;
+  cancelledUnpaid?: boolean;
+  /** Cancelled after it was paid, and the money not given back yet. */
+  refundDue?: boolean;
   canPayOnline?: boolean;
   /** The shop's own PayNow QR can be shown for this order. */
   canPayPaynow?: boolean;
@@ -164,14 +169,14 @@ export const tint = (hex: string, amount = 0.88) => {
 };
 
 const STATUS_TEXT: Record<ShopStatus, { title: string; body: (o: OrderView) => string }> = {
-  received: { get title() { return tx("Order sent"); }, body: () => tx("Waiting for the shop to accept your order. This page updates by itself.") },
+  received: { get title() { return tx("Order sent"); }, body: (o) => o.payBy ? tx("Waiting for your payment. The shop gets your order once it is paid.") : tx("Waiting for the shop to accept your order. This page updates by itself.") },
   awaiting_payment: { get title() { return tx("Accepted: please pay"); }, body: (o) => tx("Pay {amt} at the counter and quote your number. We start your order once it is paid.", { amt: formatMoney(o.totalCents - o.paidCents) }) },
   scheduled: { get title() { return tx("Booked for later"); }, body: (o) => tx("Your order is booked for {t}. We start making it shortly before.", { t: o.scheduledFor ? new Date(o.scheduledFor).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" }) : "" }) },
   queued: { get title() { return tx("In the queue"); }, body: () => tx("Your order is paid and waiting to be made.") },
   preparing: { get title() { return tx("Being prepared"); }, body: () => tx("Your order is being made right now.") },
   ready: { get title() { return tx("Ready to serve!"); }, body: (o) => (o.spot ? tx("Your order is going to be served to {t}.", { t: spotLabel(o.spot) }) : tx("Please collect your order at the counter.")) },
-  completed: { get title() { return tx("Collected"); }, body: () => tx("Enjoy! Thank you for ordering.") },
-  cancelled: { get title() { return tx("Order cancelled"); }, body: () => tx("The shop could not take this order. Please ask at the counter, or order again.") },
+  completed: { get title() { return tx("Completed"); }, body: () => tx("Enjoy! Thank you for ordering.") },
+  cancelled: { get title() { return tx("Order cancelled"); }, body: (o) => o.cancelledUnpaid ? tx("This order was not paid in time, so it was cancelled. Nothing was sent to the kitchen. Please order again.") : tx("The shop could not take this order. Please ask at the counter, or order again.") },
 };
 const STEPS: ShopStatus[] = ["received", "awaiting_payment", "queued", "preparing", "ready"];
 
@@ -440,7 +445,7 @@ export function Shop() {
   }, []);
 
   useEffect(() => {
-    Promise.all([fetch(`/api/shop/info${linkOutlet() ? `?outlet=${encodeURIComponent(linkOutlet())}` : ""}`), fetch(`/api/shop/menu${linkOutlet() ? `?outlet=${encodeURIComponent(linkOutlet())}` : ""}`), fetch("/api/config")])
+    Promise.all([fetch(`/api/shop/info${linkOutlet() ? `?outlet=${encodeURIComponent(linkOutlet())}` : ""}`), fetch(`/api/shop/menu${linkOutlet() ? `?outlet=${encodeURIComponent(linkOutlet())}` : ""}`), fetch(`/api/config?outlet=${encodeURIComponent(linkOutlet() ?? "")}`)])
       .then(async ([i, c, k]) => {
         if (!i.ok || !c.ok || !k.ok) throw new Error("bad response");
         setInfo((await i.json()) as Info);
@@ -629,7 +634,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
   const langBox = useDialog(langOpen, () => setLangOpen(false));
   const walletBox = useDialog(wallet, () => setWallet(false));
   const tableBox = useDialog(tableEdit && tableList.length > 0, () => setTableEdit(false));
-  const [payMethod, setPayMethod] = useState<"counter" | "card" | "paynow" | "credit">(info.membersOnly ? "credit" : (() => { try { const v = localStorage.getItem("shop.savedPay"); return v === "card" || v === "paynow" ? (info.payments.online && info.payments.methods.includes(v) ? v : "counter") : "counter"; } catch { return "counter"; } })());
+  const [payMethod, setPayMethod] = useState<"counter" | "card" | "paynow" | "credit">(info.membersOnly ? "credit" : (() => { try { const v = localStorage.getItem("shop.savedPay"); return v === "card" || v === "paynow" ? (info.payments.online && info.payments.methods.includes(v) ? v : "counter") : !v && info.payments.online ? "card" : "counter"; } catch { return "counter"; } })());
   const [history, setHistory] = useState<PastOrder[] | null>(null);
   const [editName, setEditName] = useState("");
   const [editPhone, setEditPhone] = useState("");
@@ -961,7 +966,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
       const res = await fetch("/api/shop/orders", {
         method: "POST",
         headers: { "content-type": "application/json", ...(member ? { authorization: `Bearer ${localStorage.getItem(LS_MEMBER) ?? ""}` } : {}) },
-        body: JSON.stringify({ channelId, outletId: info.outletId, items, customerName: name, customerPhone: phone, spot: tableMode ? spot : "", expectedTotalCents: agreed ?? total, ...(!member && keen && keenEmail.trim() ? { keen: { email: keenEmail.trim() } } : {}), ...(pickupAt ? { pickupAt } : {}), ...(payMethod === "credit" && member ? { payWithCredit: true, idempotencyKey: purchaseKey(JSON.stringify({ channelId, items, spot, m: member.id })) } : {}), ...(pointsAsk ? { usePoints: reqPts ?? "max" } : {}), ...(chosen && chosenOk ? { couponId: chosen.id } : {}), ...(promo ? { promoCode: promo.code } : {}) }),
+        body: JSON.stringify({ channelId, outletId: info.outletId, items, customerName: name, customerPhone: phone, spot: tableMode ? spot : "", ...(payMethod === "card" || (payMethod === "paynow" && !info.payments.paynowQr) ? { payOnline: true } : {}), expectedTotalCents: agreed ?? total, ...(!member && keen && keenEmail.trim() ? { keen: { email: keenEmail.trim() } } : {}), ...(pickupAt ? { pickupAt } : {}), ...(payMethod === "credit" && member ? { payWithCredit: true, idempotencyKey: purchaseKey(JSON.stringify({ channelId, items, spot, m: member.id })) } : {}), ...(pointsAsk ? { usePoints: reqPts ?? "max" } : {}), ...(chosen && chosenOk ? { couponId: chosen.id } : {}), ...(promo ? { promoCode: promo.code } : {}) }),
       });
       const j = (await res.json().catch(() => ({}))) as { orderId?: string; orderKey?: string; error?: string; totalCents?: number };
       if (j.orderId) rememberOrderKey(j.orderId, j.orderKey);
@@ -1909,7 +1914,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
         {(member ? !phoneOk : !info.membersOnly && guestForm) && (
           <div className="e2e-card guest-inline">
             <h3>{t("beforeOrder", "Before you order")}</h3>
-            <p className="e2e-sub" style={{ textAlign: "left", margin: 0 }}>{tx("Enter your phone number to place this order. For takeaway, your")} <b>{tx("collection number comes from this number")}</b> {tx("— watch for it on the counter screen.")}</p>
+            <p className="e2e-sub" style={{ textAlign: "left", margin: 0 }}>{dine ? tx("Enter your phone number to place this order.") : <>{tx("Enter your phone number to place this order. For takeaway, your")} <b>{tx("collection number comes from this number")}</b> {tx("— watch for it on the counter screen.")}</>}</p>
             <div className="e2e-field"><label htmlFor="g-name">{tx("Name (optional)")}</label><input className="e2e-input" id="g-name" value={name} maxLength={40} autoComplete="name" onChange={(e) => setName(e.target.value)} /></div>
             <div className="e2e-field"><label htmlFor="g-phone">{t("phoneReq", "Phone number (required)")}</label><input className="e2e-input" id="g-phone" type="tel" inputMode="tel" value={phone} maxLength={20} placeholder={tx("e.g. +65 9123 4567")} autoComplete="tel" onChange={(e) => setPhone(e.target.value)} /></div>
             {phone !== "" && !phoneOk && <p className="login-err" role="alert">{tx("That number doesn't look right.")}</p>}
@@ -1920,7 +1925,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
               <div className="e2e-field">
                 <label htmlFor="g-email">{tx("Email (optional)")}</label>
                 <input className="e2e-input" id="g-email" type="email" inputMode="email" autoComplete="email" value={keenEmail} maxLength={80} onChange={(e) => setKeenEmail(e.target.value)} />
-                <p className="e2e-sub" style={{ textAlign: "left", margin: "4px 0" }}>{tx("Verify your email to finish signing up and earn points. Until then your phone number is only used for collecting this order.")}</p>
+                <p className="e2e-sub" style={{ textAlign: "left", margin: "4px 0" }}>{tx("Verify your email to finish signing up and earn points. Until then your phone number is only used for this order.")}</p>
                 <button className="e2e-cta" onClick={() => { setGuestOk(true); setGuestForm(false); }} disabled={!phoneOk}><span>{tx("Verify later")}</span><Icon name="arrowR" size={19} /></button>
               </div>
             )}
@@ -1994,7 +1999,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
                 </button>
               );
             })}
-            {!info.membersOnly && <button className="pay-opt" aria-pressed={payMethod === "counter"} onClick={() => setPayMethod("counter")}><span style={{ display: "flex", color: "var(--orange-dark)" }}><Icon name="ticket" size={24} /></span><span className="pt"><b>{info.paymentTiming === "prepay" ? "Pay at the counter" : "Cash on pickup"}</b><span>{info.paymentTiming === "prepay" ? "Quote your number at the counter. We start your order once it is paid." : "Pay at the counter when you collect."}</span></span><span className="radio" /></button>}
+            {!info.membersOnly && <button className="pay-opt" aria-pressed={payMethod === "counter"} onClick={() => setPayMethod("counter")}><span style={{ display: "flex", color: "var(--orange-dark)" }}><Icon name="ticket" size={24} /></span><span className="pt"><b>{info.paymentTiming === "prepay" ? "Pay at the counter" : dine ? tx("Pay at the counter") : "Cash on pickup"}</b><span>{info.paymentTiming === "prepay" ? "Quote your number at the counter. We start your order once it is paid." : dine ? tx("We bring your order to your table. Pay at the counter.") : "Pay at the counter when you collect."}</span></span><span className="radio" /></button>}
             <button className={`e2e-cta ${canOrder && (!tableMode || !!spot) ? "" : "off"}`} disabled={!canOrder || (tableMode && !spot) || (!!info.membersOnly && credit < shownTotal)} onClick={() => void place()}><span>{payMethod === "counter" ? "Place order" : payMethod === "credit" ? tx("Pay with credit") : "Pay"} · {formatMoney(shownTotal)}</span><Icon name="arrowR" size={19} /></button>
           </>
         )}
@@ -2399,7 +2404,7 @@ function Status({ orderId, info }: { orderId: string; info: Info }) {
       const next = (await res.json()) as OrderView;
       // The moment it turns ready, tell the customer if they asked to be told.
       if (next.status === "ready" && lastStatus.current && lastStatus.current !== "ready" && (localStorage.getItem(`pos.alert.${orderId}`) === "1" || localStorage.getItem(LS_ORDER_UPDATES) !== "0") && canAlert && Notification.permission === "granted") {
-        try { new Notification(tx("Your order is ready"), { body: tx("Collect number {n} at the counter.", { n: next.queueNumber }), tag: `ready-${orderId}` }); } catch { /* the phone may refuse; the page still shows it */ }
+        try { new Notification(tx("Your order is ready"), { body: next.spot ? tx("We bring your order to {t}.", { t: spotLabel(next.spot) }) : tx("Collect number {n} at the counter.", { n: next.queueNumber }), tag: `ready-${orderId}` }); } catch { /* the phone may refuse; the page still shows it */ }
         try { navigator.vibrate?.([200, 100, 200]); } catch { /* not every phone can */ }
       }
       lastStatus.current = next.status;
@@ -2485,18 +2490,19 @@ function Status({ orderId, info }: { orderId: string; info: Info }) {
       {head}
       <div className="e2e-scroll shop-body">
         <button className="e2e-back" onClick={goBack}><Icon name="chevL" size={16} /> {tx("Back")}</button>
-        <p className="e2e-sub" style={{ marginTop: 2 }}>{cancelled ? tx("Order cancelled") : paid ? "Payment successful" : tx("Order sent")}</p>
-        {cancelled && o.paidCents > 0 && <p className="e2e-sub" style={{ marginTop: 0 }}>{tx("Payment refunded")}</p>}
-        <div className="status-coll-label">{t("collectionNo", "Collection number")}</div>
+        <p className="e2e-sub" style={{ marginTop: 2 }}>{cancelled ? tx("Order cancelled") : paid ? "Payment successful" : o.payBy ? tx("Waiting for your payment") : tx("Order sent")}</p>
+        {cancelled && o.paidCents > 0 && <p className="e2e-sub" style={{ marginTop: 0 }}>{o.refundDue ? tx("The shop will refund your payment.") : tx("Payment refunded")}</p>}
+        <div className="status-coll-label">{o.spot ? tx("Order number") : t("collectionNo", "Collection number")}</div>
         <div className="status-headline" aria-label={tx("Your number is {n}", { n: o.queueNumber })}>{o.queueNumber}</div>
-        <p className="status-coll-hint">Your collection number is {o.queueNumber} — watch for it on the counter screen</p>
+        {!cancelled && <p className="status-coll-hint">{o.spot ? tx("We bring your order to {t}.", { t: spotLabel(o.spot) }) : `Your collection number is ${o.queueNumber} — watch for it on the counter screen`}</p>}
         <div className="status-order-row">
           <span className="status-order-line">{tx("Order")} <span className="status-id">{o.orderId}</span></span>
           <button className="copy-id-btn" onClick={(e) => void copyOrderId(o.orderId, e.currentTarget.closest(".status-order-row")?.querySelector(".status-id") ?? null)}><Icon name="ticket" size={15} />{copied ? "ORDER ID copied" : copyFailed ? tx("Long-press to copy") : "Copy ORDER ID"}</button>
         </div>
         {o.channelName && <p className="e2e-sub">{o.channelName}{o.spot ? ` · ${spotLabel(o.spot)}` : ""}</p>}
-        {o.canChangeTable && !cancelled && (
+        {o.canChangeTable && !cancelled && !finished && (
           <>
+            <p className="e2e-sub" style={{ marginBottom: 0 }}>{tx("Moved to another table? Tell us, so we bring your order to the right one.")}</p>
             <button className="secondary sm" onClick={() => { setTableOpen(!tableOpen); setTableErr(""); setTableText(""); }}>{tx("Change table")}</button>
             {tableOpen && (
               <div className="e2e-card">
@@ -2548,7 +2554,7 @@ function Status({ orderId, info }: { orderId: string; info: Info }) {
         {!cancelled && !showQr && ((o.canPayOnline && info.payments.online) || o.canPayPaynow) && (
           <div className="e2e-card">
             <h3>{tx("Pay now")}</h3>
-            <p className="e2e-sub" style={{ textAlign: "left", margin: 0 }}>{formatMoney(o.totalCents - o.paidCents)} to pay. Or pay at the counter.</p>
+            <p className="e2e-sub" style={{ textAlign: "left", margin: 0 }}>{formatMoney(o.totalCents - o.paidCents)} to pay. {o.payBy ? tx("Please pay by {t}, or the order is cancelled.", { t: new Date(o.payBy).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) }) : "Or pay at the counter."}</p>
             {o.canPayOnline && info.payments.online && <button className="e2e-cta" disabled={working} onClick={() => void pay("card")}><span>{tx("Pay by card")}</span><Icon name="card" size={19} /></button>}
             <button className="e2e-cta queue-btn" disabled={working} onClick={() => (o.canPayPaynow ? setShowQr(true) : void pay("paynow"))}><span>{tx("Pay with PayNow")}</span><Icon name="stack" size={19} /></button>
           </div>

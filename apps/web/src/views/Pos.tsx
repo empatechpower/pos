@@ -1585,7 +1585,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       ) : null}
       {view === "order" && waffle && (
         <WaffleTill
-          menu={tillMenu} bag={bag} shop={config.name} online={online} staff={staff?.name ?? ""} flash={flash}
+          config={config} menu={tillMenu} bag={bag} shop={config.name} online={online} staff={staff?.name ?? ""} flash={flash}
           channels={channels.map((c) => ({ id: c.id, name: c.name }))} channelId={channelId}
           onChannel={(id) => (id === channelId ? undefined : orderId ? notify("This order was already sent. The order type can no longer change.") : changeOrderChannel(id))}
           onAdd={(m) => (m.off ? notify(`${m.name} is switched off here.`) : m.soldOut ? notify("Sold out") : add(m))}
