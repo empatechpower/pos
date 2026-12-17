@@ -112,6 +112,22 @@ describe("several merchants on one server", () => {
     expect((await call(A, "/api/outlets/pos", { method: "PUT", body: { name: "Till outlet" }, device: a.token, staff: ownerA })).json).toEqual({ error: expect.stringMatching(/app's pages/) });
   });
 
+  it("a shop reached by its path shows its own logo, not the first merchant's", async () => {
+    const PNG = Buffer.from("89504e470d0a1a0a0000000d4948445200000001000000010806000000" + "1f15c4890000000d4944415478da63f8ff9f0100050001ff5ca2f1b40000000049454e44ae426082", "hex");
+    const put = (path: string, dev: string, staff: string) => new Promise<number>((ok, bad) => {
+      const r = request({ host: "127.0.0.1", port, path, method: "PUT", headers: { host: A, "content-type": "image/png", "content-length": PNG.length, "x-device-token": dev, authorization: `Bearer ${staff}` } }, (res) => { res.resume(); res.on("end", () => ok(res.statusCode ?? 0)); });
+      r.on("error", bad); r.end(PNG);
+    });
+    expect(await put("/sgd/soi19/api/brand/logo", b.token, ownerB)).toBe(200);
+    // By its path the logo is at its path; at its own web address, as before.
+    expect((await call(A, "/sgd/soi19/api/shop/info")).json.brand.logoUrl).toMatch(/^\/sgd\/soi19\/api\/brand\/logo\?v=\d+$/);
+    expect((await call(A, "/sgd/soi19/mber/api/brand")).json.logoUrl).toMatch(/^\/sgd\/soi19\/api\/brand\/logo\?v=/);
+    expect((await call(B, "/api/shop/info")).json.brand.logoUrl).toMatch(/^\/api\/brand\/logo\?v=/);
+    // And that address gives the logo of that shop, while the first merchant (which has none) gives none.
+    expect((await call(A, "/sgd/soi19/api/brand/logo")).status).toBe(200);
+    expect((await call(A, "/api/brand/logo")).status).toBe(404);
+  });
+
   it("a device, an enrolment code and a sign-in belong to one merchant and are refused by the other", async () => {
     expect((await call(B, "/api/sync/pull?after=0", { device: a.token })).status).toBe(401); // A's till at B's address
     expect((await call(A, "/api/sync/pull?after=0", { device: b.token })).status).toBe(401);

@@ -1,6 +1,7 @@
 import { savedTables } from "./floor.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { awaitingOnlinePayment, couponLines, hasPack, withoutPacks, packNotes, packCents, placeQuote, stampCardByItem, type ChosenOptionInput, applyOutletMenu, applyStockToMenu, orderConsumption, shortfalls, availabilityOf, menuFor, priceBuild, hasBuilder, type BuildInput, type StoredBuild, isValidSlot, pickupSlots, localParts, lastBoundaryAt, menuState, cleanNote, collectionNumber, confirmedPaid, newId, optionLines, orderTotals, totalsLines, queueView, quoteOrder, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type OrderEvent, type OrderState } from "@pos/core";
+import { awaitingOnlinePayment, readShopAddress, couponLines, hasPack, withoutPacks, packNotes, packCents, placeQuote, stampCardByItem, type ChosenOptionInput, applyOutletMenu, applyStockToMenu, orderConsumption, shortfalls, availabilityOf, menuFor, priceBuild, hasBuilder, type BuildInput, type StoredBuild, isValidSlot, pickupSlots, localParts, lastBoundaryAt, menuState, cleanNote, collectionNumber, confirmedPaid, newId, optionLines, orderTotals, totalsLines, queueView, quoteOrder, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type OrderEvent, type OrderState } from "@pos/core";
+import { SHOP_BASE_HEADER } from "./tenants.js";
 import { audit, type Permission } from "./auth.js";
 import type { BrandStore } from "./brand.js";
 import type { CatalogStore, PgCatalogStore } from "./catalog.js";
@@ -166,14 +167,20 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     return false;
   };
 
-  const brandPayload = async () => {
+  /**
+   * The brand's pictures, at this merchant's own address. A shop opened by its path (rezein.com/sgd/tianwang/...) reaches its server under
+   * /sgd/tianwang, and a picture is fetched by the browser itself, not through the app's fetch, so "/api/brand/logo" alone would be the
+   * address's first merchant's logo (found 17 Dec 2026: Tianwang showed Bailey & Patch's).
+   */
+  const brandPayload = async (req?: FastifyRequest) => {
     const b = await d.brand.get();
+    const at = typeof req?.headers[SHOP_BASE_HEADER] === "string" ? readShopAddress(req.headers[SHOP_BASE_HEADER] as string)?.merchantBase ?? "" : "";
     return {
       primary: b.primary,
       accent: b.accent,
       ink: b.ink,
-      logoUrl: b.hasLogo ? `/api/brand/logo?v=${b.logoVersion}` : null,
-      heroUrl: b.hasHero ? `/api/brand/hero?v=${b.heroVersion}` : null,
+      logoUrl: b.hasLogo ? `${at}/api/brand/logo?v=${b.logoVersion}` : null,
+      heroUrl: b.hasHero ? `${at}/api/brand/hero?v=${b.heroVersion}` : null,
       tagline: b.tagline,
       promoTitle: b.promoTitle,
       promoBody: b.promoBody,
@@ -302,7 +309,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       membersOnly,
       creditFrozen: await creditFrozen(d.db, merchantId),
       channels: cat.channels.filter((c) => c.active && (outlet.mode === "qsr" || c.kind === "dine_in")).map((c) => ({ id: c.id, name: c.name, kind: c.kind })),
-      brand: await brandPayload(),
+      brand: await brandPayload(req),
       // What this deployment can do beyond email sign-in and paying at the counter. The page enables only these.
       // Email sign-in is off: phone SMS is the identity channel (kiosk handover 4.3 and open decision 3). EMAIL_SIGNIN=on brings the email option back, for a demo.
       auth: { email: /^(1|true|yes|on)$/i.test(env.EMAIL_SIGNIN ?? ""), google: !!integ.google && !!d.members && signin.google, microsoft: !!integ.microsoft && !!d.members && signin.microsoft, phone: !!d.members && (openSignin ? { number: "", open: true } : smsTo ? { number: smsTo } : membersOnly ? { number: "", manual: true } : showCodes ? { number: "+65 8000 0000", simulated: true } : null) },
@@ -312,7 +319,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     };
   });
 
-  app.get("/api/brand", async () => brandPayload());
+  app.get("/api/brand", async (req) => brandPayload(req));
 
   app.get("/api/brand/logo", async (_req, reply) => {
     const logo = await d.brand.getLogo();
@@ -359,14 +366,14 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     const problem = await d.brand.setColors(req.body?.primary ?? "", req.body?.accent ?? "");
     if (problem) return reply.code(400).send({ error: problem });
     await audit(d.db, merchantId, req.staff!.id, "brand.colors", { primary: req.body!.primary, accent: req.body!.accent });
-    return brandPayload();
+    return brandPayload(req);
   });
   app.put("/api/brand/logo", manage, async (req, reply) => {
     if (!Buffer.isBuffer(req.body)) return reply.code(415).send({ error: "send the image as image/png, image/jpeg or image/webp" });
     const problem = await d.brand.setLogo(req.body);
     if (problem) return reply.code(400).send({ error: problem });
     await audit(d.db, merchantId, req.staff!.id, "brand.logo", { bytes: req.body.length });
-    return brandPayload();
+    return brandPayload(req);
   });
 
   app.get("/api/brand/hero", async (_req, reply) => {
@@ -384,13 +391,13 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     const problem = await d.brand.setHero(req.body);
     if (problem) return reply.code(400).send({ error: problem });
     await audit(d.db, merchantId, req.staff!.id, "brand.hero", { bytes: req.body.length });
-    return brandPayload();
+    return brandPayload(req);
   });
   app.put<{ Body: { tagline?: string; promoTitle?: string; promoBody?: string } }>("/api/brand/content", manage, async (req, reply) => {
     const problem = await d.brand.setContent(req.body ?? {});
     if (problem) return reply.code(400).send({ error: problem });
     await audit(d.db, merchantId, req.staff!.id, "brand.content", { tagline: req.body?.tagline, promoTitle: req.body?.promoTitle });
-    return brandPayload();
+    return brandPayload(req);
   });
 
   /** An item's photo. Public; the URL carries the photo's version, so browsers can keep it for a long time. */
