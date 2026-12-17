@@ -39,6 +39,7 @@ import { registerHubRelay } from "./hubRelay.js";
 import { registerPlatform } from "./platform.js";
 import { registerTerminals, Terminals, type TerminalDeps } from "./terminals.js";
 import { loadTill } from "./tillSettings.js";
+import { watchYeahpay } from "./yeahpayWatch.js";
 import { refundYeahpay, sendMail, type Integrations } from "./integrations.js";
 import { registerProviderKeys } from "./providerKeys.js";
 import { DeliverySlips, claudeSlipReader, registerDeliverySlips, type SlipReader } from "./deliverySlips.js";
@@ -849,7 +850,11 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     }
     if (p.paymentId.startsWith("yeahpay:")) {
       if (cents !== p.amountCents) return { ok: false, error: "card_payments_are_refunded_in_full_only" };
-      if (!integrations?.yeahpay || !(await refundYeahpay(integrations, { leshuaOrderId: p.paymentId.slice("yeahpay:".length), key: `refund${refundId}`.replace(/[^A-Za-z0-9]/g, "").slice(0, 48) }))) return { ok: false, error: "payment_provider_refused_the_refund" };
+      const leshuaOrderId = p.paymentId.slice("yeahpay:".length), key = `refund${refundId}`.replace(/[^A-Za-z0-9]/g, "").slice(0, 48);
+      const back = integrations?.yeahpay ? await refundYeahpay(integrations, { leshuaOrderId, key }) : "failed";
+      if (back === "failed") return { ok: false, error: "payment_provider_refused_the_refund" };
+      // Taken on but not made yet: asked about until it is, and marked as failed on the order if it is not.
+      if (back === "pending" && db) await watchYeahpay(db, merchantId, (now ?? Date.now)(), { kind: "refund", ref: key, orderId: o.orderId, leshuaId: leshuaOrderId, refundId, amountCents: cents });
       return { ok: true, manual: false };
     }
     return { ok: true, manual: true };
@@ -1469,7 +1474,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       app.addHook("onClose", async () => clearInterval(timer));
     }
   }
-  registerShop(app, { env, db, config, configFor, store, catalog, catalogAdmin, brand: new BrandStore(db, merchantId), ingest, members, needs, integrations, now, tabs, alertMailbox, alertWatchMs, gmailPushTopic, gmailPushLog, mailboxCheckMs, imapFactory });
+  registerShop(app, { tellManagers, env, db, config, configFor, store, catalog, catalogAdmin, brand: new BrandStore(db, merchantId), ingest, members, needs, integrations, now, tabs, alertMailbox, alertWatchMs, gmailPushTopic, gmailPushLog, mailboxCheckMs, imapFactory });
 
   // ---- the Telegram bot for managing prices ---------------------------------------------------
 

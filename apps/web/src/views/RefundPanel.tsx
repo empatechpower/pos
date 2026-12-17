@@ -204,7 +204,7 @@ export function RefundPanel({ order: o, onDone, startOpen, config }: { order: Or
   if (o.voided) return <div className="od-card"><b>Voided</b><div className="muted">{o.voided.reason} · approved by {o.voided.approvedByName}</div>{msg && <div className="flash" role="status">{msg}</div>}</div>;
   return (
     <div className="od-card">
-      {(o.refunds ?? []).map((r) => <div className="od-row" key={r.refundId}><span>Refunded {METHOD[r.method] ?? r.method} · {r.reason} · {r.approvedByName}</span><span>-{formatMoney(r.amountCents)}</span></div>)}
+      {(o.refunds ?? []).map((r) => <div className="od-row" key={r.refundId}><span>{r.failed ? <b className="error">Refund failed, customer not paid back: </b> : "Refunded "}{METHOD[r.method] ?? r.method} · {r.reason} · {r.approvedByName}</span><span>-{formatMoney(r.amountCents)}</span></div>)}
       {msg && <div className="flash" role="status">{msg}</div>}
       {!open ? <button className="secondary sm" onClick={() => { setOpen(true); setMsg(""); logView(o.orderId, "Refund panel"); }}>Return items or void…</button> : (
         <div className="editor">

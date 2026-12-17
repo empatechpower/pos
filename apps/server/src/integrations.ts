@@ -205,7 +205,8 @@ export const sameSecret = (a: string, b: string) => {
 
 /**
  * The signature YeahPay wants: Base64(SHA-512(url \n appId \n timestamp \n version \n nonce \n body \n apiKey)).
- * `url` is "/acceptance-open-api" + the API path for calls we make, or the full callback address for callbacks to us.
+ * `url` is the last part of the service address + the API path for calls we make ("/acceptance-open-api/..." live; "/abroad-business-acceptance-open-api/..."
+ * on the test system, as YeahPay's own sample code does it, though its document says the two are the same), or the full callback address for callbacks to us.
  * The body must be exactly the text that is sent.
  */
 export function yeahpaySignature(o: { url: string; appId: string; timestamp: string; version?: string; nonce: string; body: string; apiKey: string }): string {
@@ -214,14 +215,14 @@ export function yeahpaySignature(o: { url: string; appId: string; timestamp: str
 }
 
 /** One signed call. Returns YeahPay's `data` when its code is 0, otherwise null (nothing about a failure is shown to customers). */
-export async function yeahpayCall<T = Record<string, unknown>>(i: Integrations, path: string, payload: Record<string, unknown>): Promise<T | null> {
+export async function yeahpayCall<T = Record<string, unknown>>(i: Integrations, path: string, payload: Record<string, unknown>, quiet = false): Promise<T | null> {
   const y = i.yeahpay;
   if (!y) return null;
   const f = i.fetch ?? fetch;
   const body = JSON.stringify(payload);
   const timestamp = String(Date.now());
   const nonce = randomBytes(12).toString("hex");
-  const signature = yeahpaySignature({ url: `/acceptance-open-api${path}`, appId: y.appId, timestamp, nonce, body, apiKey: y.apiKey });
+  const signature = yeahpaySignature({ url: `/${new URL(y.baseUrl).pathname.split("/").filter(Boolean).pop()}${path}`, appId: y.appId, timestamp, nonce, body, apiKey: y.apiKey });
   try {
     const res = await f(`${y.baseUrl}${path}`, {
       method: "POST",
@@ -230,7 +231,7 @@ export async function yeahpayCall<T = Record<string, unknown>>(i: Integrations, 
     });
     const j = (await res.json()) as { code?: number | string; message?: string; data?: T };
     if (!res.ok || String(j.code) !== "0") {
-      console.error(`[yeahpay] ${path} refused: HTTP ${res.status} code ${j.code} ${j.message ?? ""}`);
+      if (!quiet) console.error(`[yeahpay] ${path} refused: HTTP ${res.status} code ${j.code} ${j.message ?? ""}`);
       return null;
     }
     return (j.data ?? {}) as T;
@@ -277,12 +278,31 @@ export async function createYeahpayPayment(
   return d?.url ? { url: d.url, ref } : null;
 }
 
-/** Give a YeahPay payment back in full (a refund of the whole amount; asking twice with the same key is refused by YeahPay as a duplicate). */
-export async function refundYeahpay(i: Integrations, o: { leshuaOrderId: string; key: string }): Promise<boolean> {
+export type YeahpayRefund = "done" | "pending" | "failed";
+
+/**
+ * Give a YeahPay payment back in full. An accepted request is not yet a refund: YeahPay answers 1 failed, 2 done or 3 still working on it, and
+ * "pending" must be asked about again (yeahpayWatch.ts). With no clear answer it is asked whether the refund went through, under the same key.
+ */
+export async function refundYeahpay(i: Integrations, o: { leshuaOrderId: string; key: string }): Promise<YeahpayRefund> {
   const y = i.yeahpay;
-  if (!y) return false;
-  const d = await yeahpayCall(i, "/unified/reversalOperation", { sceneType: 1, merchantId: y.merchantId, leshuaOrderId: o.leshuaOrderId, merchantRefundId: o.key, thirdOrderId: o.key });
-  return !!d;
+  if (!y) return "failed";
+  const d = await yeahpayCall<{ status?: string | number }>(i, "/unified/reversalOperation", { sceneType: 1, merchantId: y.merchantId, leshuaOrderId: o.leshuaOrderId, merchantRefundId: o.key });
+  if (!d) { const s = await queryYeahpayRefund(i, o); return s === "unknown" ? "failed" : s; }
+  return String(d.status) === "1" ? "failed" : String(d.status) === "2" ? "done" : "pending";
+}
+
+/** Where a refund stands. "unknown": no answer, or YeahPay has no such refund. */
+export async function queryYeahpayRefund(i: Integrations, o: { leshuaOrderId: string; key: string }): Promise<YeahpayRefund | "unknown"> {
+  if (!i.yeahpay) return "unknown";
+  const d = await yeahpayCall<{ status?: string | number }>(i, "/order/queryRefund", { merchantId: i.yeahpay.merchantId, leshuaOrderId: o.leshuaOrderId, merchantRefundId: o.key }, true);
+  const s = String(d?.status ?? "");
+  return s === "11" ? "done" : s === "12" ? "failed" : s === "10" ? "pending" : "unknown";
+}
+
+/** What became of a payment, by our own reference. Null when YeahPay does not know it (the customer never got that far) or does not answer. */
+export async function queryYeahpayPayment(i: Integrations, ref: string): Promise<{ status?: string | number; leshuaOrderId?: string; amount?: string; currency?: string; payWay?: string } | null> {
+  return i.yeahpay ? yeahpayCall(i, "/order/queryOrder", { merchantId: i.yeahpay.merchantId, thirdOrderId: ref }, true) : null;
 }
 
 /**

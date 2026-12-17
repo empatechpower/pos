@@ -20,8 +20,9 @@ import { CHECK_EVERY_MS, mailboxProblems, noteMailboxLook, problemAtOutlet } fro
 import { STANDALONE_ORDER } from "./terminals.js";
 import type { ImapFactory } from "./imapMailbox.js";
 import { AmountNotAllowed, allPaynowConfigs, loadPaynow, issueQr, expectationStatus } from "./paynow.js";
+import { watchYeahpay, yeahpayDesk, type YeahpayPaid } from "./yeahpayWatch.js";
 import { referenceLooksRight, type PaynowConfig } from "./paynowQr.js";
-import { authorizeUrl, createStripeCheckout, createStripeRefund, createYeahpayPayment, refundYeahpay, verifyYeahpayCallback, orderIdFromRef, fetchProfile, sendMail, newState, newVerifier, sameSecret, verifyStripeSignature, type Integrations, type OAuthProvider } from "./integrations.js";
+import { authorizeUrl, createStripeCheckout, createStripeRefund, createYeahpayPayment, verifyYeahpayCallback, fetchProfile, sendMail, newState, newVerifier, sameSecret, verifyStripeSignature, type Integrations, type OAuthProvider } from "./integrations.js";
 import type { EventStore } from "./store.js";
 import { loadOutletMenu, loadOutletScheduling, loadOutletWindows } from "./outletMenu.js";
 import { loadKiosk, loadSignin } from "./settings.js";
@@ -33,6 +34,7 @@ import { createHash, randomBytes } from "node:crypto";
 export const SHOP_DEVICE = "shop";
 
 interface ShopDeps {
+  tellManagers?: (text: string, outletId?: string | null) => Promise<void>;
   /** This merchant's own fallback settings; see buildApp's `env`. */
   env?: NodeJS.ProcessEnv;
   db: Db;
@@ -1369,6 +1371,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       const display = req.body?.display === "qr" && method === "paynow" ? "qr" : "page";
       const y = await createYeahpayPayment(integ, { orderId: order.orderId, amountCents: due, display, returnUrl: `${integ.publicUrl}/shop/order/${order.orderId}`, description: `${d.config.name} order ${order.queueNumber ?? ""}`.trim() });
       if (!y) return reply.code(502).send({ error: "payment_provider_unavailable" });
+      await watchYeahpay(d.db, merchantId, (d.now ?? Date.now)(), { kind: "pay", ref: y.ref, orderId: order.orderId, amountCents: due });
       return { url: y.url };
     }
     const s = await createStripeCheckout(integ, { orderId: order.orderId, queueNumber: order.queueNumber ?? "", amountCents: due, method, returnUrl: `${integ.publicUrl}/shop/order/${order.orderId}`, description: `${d.config.name} order ${order.queueNumber ?? ""}`.trim() });
@@ -1517,6 +1520,13 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     return { state: st.state, expiresAt: st.expiresAt, ...(st.paidAt ? { paidAt: st.paidAt } : {}) };
   });
 
+  // YeahPay's payments: from its message, or from asking when the message does not come.
+  const yeahpay = yeahpayDesk({ db: d.db, merchantId, integ, store: d.store, now: d.now ?? Date.now, ingest: d.ingest, rulesOf, outletOf: outletOfOrder, tell: d.tellManagers ?? (async () => undefined) });
+  const yeahpayTimer = setInterval(() => void yeahpay.check().catch((e) => console.error("[yeahpay] check failed:", (e as Error).message)), 30_000);
+  yeahpayTimer.unref();
+  app.addHook("onClose", async () => clearInterval(yeahpayTimer));
+  app.decorate("yeahpayCheck", yeahpay.check);
+
   /**
    * YeahPay tells us a payment went through (the signature is checked against our own copy of the key). Only a correctly
    * signed message for the right amount on an open order is recorded; anything else is refunded. We answer "success" so
@@ -1530,24 +1540,10 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       if (!Buffer.isBuffer(raw)) return reply.code(400).send({ error: "bad_body" });
       const rawText = raw.toString("utf8");
       if (!verifyYeahpayCallback(integ, { url: `${integ.publicUrl}/api/shop/yeahpay/notify`, rawBody: rawText, headers: req.headers })) return reply.code(400).send({ error: "bad_signature" });
-      let n: { status?: string | number; amount?: string | number; currency?: string; leshuaOrderId?: string; attach?: string; thirdOrderId?: string; payWay?: string };
+      let n: YeahpayPaid & { status?: string | number };
       try { n = JSON.parse(rawText); } catch { return reply.code(400).send({ error: "bad_body" }); }
       // Only a successful payment is pushed (status 2). Anything else is acknowledged and ignored.
-      if (String(n.status) === "2" && n.leshuaOrderId) {
-        const orderId = n.attach || orderIdFromRef(n.thirdOrderId ?? "");
-        const events = orderId ? await d.store.eventsForOrder(orderId) : [];
-        const order = events.length ? reduceOrder(orderId, events) : null;
-        const due = order ? orderTotals(order, await rulesOf(order.orderId)).total - confirmedPaid(order) : 0;
-        const paid = Number(n.amount);
-        const method = /paynow/i.test(n.payWay ?? "") ? "paynow" : "card";
-        if (order?.payments.some((p) => p.paymentId === `yeahpay:${n.leshuaOrderId}`)) return reply.type("text/plain").send("success");
-        if (!order || order.source !== "online" || order.stage === "cancelled" || (n.currency && n.currency !== "SGD") || paid !== due) {
-          const back = await refundYeahpay(integ, { leshuaOrderId: n.leshuaOrderId, key: `refund${n.leshuaOrderId}` });
-          console.error(`[yeahpay] payment ${n.leshuaOrderId} for order ${orderId} not applied (amount ${n.amount} ${n.currency}, due ${due}); ${back ? "refunded" : "REFUND FAILED - refund it by hand in the YeahPay console"}`);
-        } else {
-          await d.ingest([{ id: `yeahpay-${n.leshuaOrderId}`, orderId: order.orderId, deviceId: SHOP_DEVICE, ts: Date.now(), seq: Date.now(), type: "PaymentRecorded", paymentId: `yeahpay:${n.leshuaOrderId}`, method, amountCents: paid, confirmed: true } as unknown as OrderEvent], await outletOfOrder(order.orderId));
-        }
-      }
+      if (String(n.status) === "2") await yeahpay.apply(n);
       return reply.type("text/plain").send("success");
     });
   });

@@ -131,7 +131,7 @@ export function Orders({ config }: { config: BusinessConfig }) {
                   <button className="ordrow" onClick={() => (st === "open" ? openOnTill(o) : openDetail(o))}>
                     <span className="ordmain"><strong>Order {o.queueNumber ? `#${o.queueNumber}` : "—"}</strong><small>{whereOf(o)} · {hm(o.openedAt)} · {items} items{left}{o.note ? ` · Note: ${o.note}` : ""}</small></span>
                     <span className="ordamt">{formatMoney(t.total)}</span>
-                    <span className={`ordchip ${st === "open" ? "" : LABEL[st].toLowerCase()}`}>{st === "open" && awaitingOnlinePayment(o, config) ? "Awaiting payment" : LABEL[st]}</span>
+                    <span className={`ordchip ${st === "open" ? "" : LABEL[st].toLowerCase()}`}>{st === "open" && awaitingOnlinePayment(o, config) ? "Awaiting payment" : o.refunds?.some((r) => r.failed) ? "Refund failed" : LABEL[st]}</span>
                   </button>
                   {st === "open" && <button className="orddetail" aria-label={`Details of order ${o.queueNumber ?? ""}`} onClick={() => openDetail(o)}>Details</button>}
                 </div>
