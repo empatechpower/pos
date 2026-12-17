@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { couponLines, linePacks, withOwn, withOwnParts, type ChosenOption, ownUnits, packCents, packUnits, upsellOffers, type UpsellOffer, bySubcategory, subcategoryKey, buildTicketLines, couponWorth, cleanNote, comboSaving, defaultSelection, formatMoney, hasBuilder, isCombo, menuFor, optionLines, priceBuild, priceRange, quoteOrder, readableOn, resolveOptions, type BuildInput, type BusinessConfig, type Catalog, type ChosenOptionInput, type MenuEntry, type ShopStatus } from "@pos/core";
+import { couponLines, readableOnWhite, linePacks, withOwn, withOwnParts, type ChosenOption, ownUnits, packCents, packUnits, upsellOffers, type UpsellOffer, bySubcategory, subcategoryKey, buildTicketLines, couponWorth, cleanNote, comboSaving, defaultSelection, formatMoney, hasBuilder, isCombo, menuFor, optionLines, priceBuild, priceRange, quoteOrder, readableOn, resolveOptions, type BuildInput, type BusinessConfig, type Catalog, type ChosenOptionInput, type MenuEntry, type ShopStatus } from "@pos/core";
 import { OptionSheet } from "./OptionSheet";
 import { BuilderSheet } from "./BuilderSheet";
 import { RollMoney } from "./RollMoney";
@@ -56,6 +56,8 @@ export interface OrderView {
   cancelledUnpaid?: boolean;
   /** Cancelled after it was paid, and the money not given back yet. */
   refundDue?: boolean;
+  /** Given back after the order was cancelled. */
+  refundedCents?: number;
   canPayOnline?: boolean;
   /** The shop's own PayNow QR can be shown for this order. */
   canPayPaynow?: boolean;
@@ -488,11 +490,13 @@ export function Shop() {
   if (!info || !catalog || !config || signing) return <div className="shop"><div className="shop-msg"><p>{signing ? "Signing you in…" : tx("Loading…")}</p></div></div>;
 
   const b = info.brand;
+  // The accent colours words, icons and buttons. One too pale to read on white (a soft tint saved as the accent) only serves as the soft background.
+  const accent = [b.accent, b.primary].find(readableOnWhite) ?? "#b85c0a";
   const theme = {
     "--brand": b.primary,
     "--brand-ink": b.ink,
-    "--accent": b.accent,
-    "--accent-ink": readableOn(b.accent),
+    "--accent": accent,
+    "--accent-ink": readableOn(accent),
     "--soft": tint(b.accent),
     "--brand-soft": tint(b.accent),
   } as React.CSSProperties;
@@ -2000,6 +2004,12 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
               );
             })}
             {!info.membersOnly && <button className="pay-opt" aria-pressed={payMethod === "counter"} onClick={() => setPayMethod("counter")}><span style={{ display: "flex", color: "var(--orange-dark)" }}><Icon name="ticket" size={24} /></span><span className="pt"><b>{info.paymentTiming === "prepay" ? "Pay at the counter" : dine ? tx("Pay at the counter") : "Cash on pickup"}</b><span>{info.paymentTiming === "prepay" ? "Quote your number at the counter. We start your order once it is paid." : dine ? tx("We bring your order to your table. Pay at the counter.") : "Pay at the counter when you collect."}</span></span><span className="radio" /></button>}
+            {/* This page can be opened from the payment method line before the details are in: say what is missing, and lead there. */}
+            {quote?.ok && (!canOrder || (tableMode && !spot)) && (
+              <div className="shop-note" role="status">{tableMode && !spot ? tx("Choose your table to continue.") : tx("Add your phone number to continue.")}
+                <button className="e2e-cta" style={{ marginTop: 10 }} onClick={() => { if (!canOrder && !member) setGuestForm(true); setScreen("summary"); setTimeout(() => (document.getElementById(canOrder ? "sum-table" : "g-phone") ?? document.getElementById("sum-table"))?.scrollIntoView({ block: "center" }), 150); }}><span>{tableMode && !spot ? tx("Choose your table") : tx("Add my details")}</span><Icon name="arrowR" size={19} /></button>
+              </div>
+            )}
             <button className={`e2e-cta ${canOrder && (!tableMode || !!spot) ? "" : "off"}`} disabled={!canOrder || (tableMode && !spot) || (!!info.membersOnly && credit < shownTotal)} onClick={() => void place()}><span>{payMethod === "counter" ? "Place order" : payMethod === "credit" ? tx("Pay with credit") : "Pay"} · {formatMoney(shownTotal)}</span><Icon name="arrowR" size={19} /></button>
           </>
         )}
@@ -2491,7 +2501,7 @@ function Status({ orderId, info }: { orderId: string; info: Info }) {
       <div className="e2e-scroll shop-body">
         <button className="e2e-back" onClick={goBack}><Icon name="chevL" size={16} /> {tx("Back")}</button>
         <p className="e2e-sub" style={{ marginTop: 2 }}>{cancelled ? tx("Order cancelled") : paid ? "Payment successful" : o.payBy ? tx("Waiting for your payment") : tx("Order sent")}</p>
-        {cancelled && o.paidCents > 0 && <p className="e2e-sub" style={{ marginTop: 0 }}>{o.refundDue ? tx("The shop will refund your payment.") : tx("Payment refunded")}</p>}
+        {cancelled && (o.paidCents > 0 || !!o.refundedCents || !!o.refundDue) && <p className="e2e-sub" style={{ marginTop: 0 }}>{o.refundDue ? tx("The shop will refund your payment.") : tx("Payment refunded")}</p>}
         <div className="status-coll-label">{o.spot ? tx("Order number") : t("collectionNo", "Collection number")}</div>
         <div className="status-headline" aria-label={tx("Your number is {n}", { n: o.queueNumber })}>{o.queueNumber}</div>
         {!cancelled && <p className="status-coll-hint">{o.spot ? tx("We bring your order to {t}.", { t: spotLabel(o.spot) }) : `Your collection number is ${o.queueNumber} — watch for it on the counter screen`}</p>}

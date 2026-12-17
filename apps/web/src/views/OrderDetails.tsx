@@ -58,7 +58,7 @@ export function OrderDetails({ order: o, config }: { order: OrderState; config: 
       <div className="od-head">
         {info?.brand?.logoUrl && <img src={info.brand.logoUrl} alt="" width={56} height={56} style={{ objectFit: "contain" }} />}
         <div>
-          <div className="od-title">{info?.name ?? "Order"}{info ? " Cafe" : ""}</div>
+          <div className="od-title">{info?.name ?? "Order"}</div>
           {info?.address && <div className="muted">{info.address}</div>}
           <div className="muted">GST Reg No. {info?.gstRegNo ?? "—"}</div>
         </div>

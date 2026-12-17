@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import QRCode from "qrcode";
 import { atBase } from "../base";
-import { linePacks, ownUnits, packCents, packUnits, bySubcategory, subcategoryKey, cleanNote, defaultSelection, formatMoney, hasBuilder, menuFor, priceBuild, priceRange, quoteOrder, readableOn, resolveOptions, type BuildInput, type BusinessConfig, type Catalog, type ChosenOptionInput, type MenuEntry } from "@pos/core";
+import { linePacks, readableOnWhite, ownUnits, packCents, packUnits, bySubcategory, subcategoryKey, cleanNote, defaultSelection, formatMoney, hasBuilder, menuFor, priceBuild, priceRange, quoteOrder, readableOn, resolveOptions, type BuildInput, type BusinessConfig, type Catalog, type ChosenOptionInput, type MenuEntry } from "@pos/core";
 import { OptionSheet } from "./OptionSheet";
 import { BuilderSheet } from "./BuilderSheet";
 import { RollMoney } from "./RollMoney";
@@ -109,7 +109,7 @@ export function Kiosk() {
 
 function KioskSession({ info, catalog, config }: { info: Info; catalog: Catalog; config: BusinessConfig }) {
   const b = info.brand;
-  const theme = { "--brand": b.primary, "--accent": b.accent, "--accent-ink": readableOn(b.accent), "--soft": tint(b.accent), "--brand-ink": b.ink } as React.CSSProperties;
+  const theme = { "--brand": b.primary, "--accent": [b.accent, b.primary].find(readableOnWhite) ?? "#b85c0a", "--accent-ink": readableOn([b.accent, b.primary].find(readableOnWhite) ?? "#b85c0a"), "--soft": tint(b.accent), "--brand-ink": b.ink } as React.CSSProperties;
 
   // (Development only: ?screen=menu opens the menu directly, for screenshots.)
   const [screen, setScreen] = useState<Screen>(() => (import.meta.env.DEV && new URLSearchParams(location.search).get("screen") === "menu" ? "menu" : import.meta.env.DEV && new URLSearchParams(location.search).get("screen") === "signin" ? "signin" : "start"));

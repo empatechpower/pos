@@ -269,6 +269,20 @@ describe("when YeahPay's answer is late, unclear or lost", () => {
     fake.refund = {}; fake.refundState = null;
   });
 
+  it("tells the customer what became of their money when a paid order is called off", async () => {
+    const view = async (id: string) => (await call(`/api/shop/orders/${id}`)).json;
+    const voidIt = (id: string) => call(`/api/orders/${id}/void`, { body: { reason: "Out of stock" }, headers });
+    const ok = await paidOrder("L240"), bad = await paidOrder("L241");
+    fake.refund = { status: "2" };
+    expect((await voidIt(ok.id)).json.ok).toBe(true);
+    expect(await view(ok.id)).toMatchObject({ status: "cancelled", refundedCents: ok.cents, refundDue: false });
+    fake.refund = { status: "3" };
+    await voidIt(bad.id);
+    await due(); fake.refundState = { status: "12" }; await check();
+    expect(await view(bad.id)).toMatchObject({ refundedCents: 0, refundDue: true });
+    fake.refund = {}; fake.refundState = null;
+  });
+
   it("no answer to a refund: asks whether it went through before saying it did not", async () => {
     const o = await paidOrder("L230");
     fake.ok = false;

@@ -1,6 +1,8 @@
 /** Translations for the shop's sentences. Each English phrase maps to [ms, id, zh, ja, fr, de, ta]; English is the phrase itself.
  *  Names that come from the shop's own menu (items, descriptions) are not here: they are shown as the shop wrote them. */
 export const PHRASES: Record<string, string[]> = {
+ "Add your phone number to continue.": ["Tambah nombor telefon anda untuk meneruskan.", "Tambahkan nomor telepon Anda untuk melanjutkan.", "请填写手机号码以继续。", "続けるには電話番号を入力してください。", "Ajoutez votre numéro de téléphone pour continuer.", "Geben Sie Ihre Telefonnummer ein, um fortzufahren.", "தொடர உங்கள் தொலைபேசி எண்ணைச் சேர்க்கவும்."],
+ "Add my details": ["Tambah butiran saya", "Tambahkan data saya", "填写我的资料", "情報を入力する", "Ajouter mes coordonnées", "Meine Daten eingeben", "என் விவரங்களைச் சேர்"],
  "Completed": ["Selesai", "Selesai", "已完成", "完了", "Terminée", "Abgeschlossen", "முடிந்தது"],
  "The shop will refund your payment.": ["Kedai akan memulangkan bayaran anda.", "Toko akan mengembalikan pembayaran Anda.", "店家会退还您的付款。", "お店がお支払いを返金します。", "Le restaurant remboursera votre paiement.", "Das Lokal erstattet Ihre Zahlung.", "கடை உங்கள் கட்டணத்தைத் திருப்பித் தரும்."],
  "Waiting for your payment": ["Menunggu bayaran anda", "Menunggu pembayaran Anda", "等待您付款", "お支払い待ち", "En attente de votre paiement", "Warten auf Ihre Zahlung", "உங்கள் கட்டணத்திற்காகக் காத்திருக்கிறோம்"],

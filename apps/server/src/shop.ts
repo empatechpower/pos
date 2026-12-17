@@ -1295,7 +1295,8 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       payBy: awaitingOnlinePayment(order, rules) ? order.payOnline!.until : null,
       cancelledUnpaid: !!order.cancelledUnpaid,
       // Turned down after it was paid with Qlub: the shop gives the money back in Qlub, so it is not "refunded" until that has been recorded.
-      refundDue: order.stage === "cancelled" && order.payments.some((p) => p.confirmed && p.paymentId.startsWith("qlub:")) && confirmedPaid(order) > 0,
+      refundDue: order.stage === "cancelled" && ((order.payments.some((p) => p.confirmed && p.paymentId.startsWith("qlub:")) && confirmedPaid(order) > 0) || !!order.refunds?.some((r) => r.failed)),
+      refundedCents: (order.refunds ?? []).filter((r) => !r.failed).reduce((n, r) => n + r.amountCents, 0),
       // Where this order is in line and about how long: only while it is waiting for or being made by the kitchen.
       queue: ["queued", "preparing"].includes(shopStatus(order, rules)) ? queueView(await everyOrder(await outletOfOrder(order.orderId)), order, rules, Date.now(), Number(process.env.QUEUE_FALLBACK_MINUTES) || undefined) : null,
       canPayOnline: !!(integ.yeahpay || integ.stripe || (await qlubRedirects(d.db, integ, merchantId, await outletOfOrder(order.orderId)))) && order.stage !== "cancelled" && order.stage !== "completed" && total - paid > 0,
