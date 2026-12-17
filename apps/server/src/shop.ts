@@ -308,7 +308,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       tables: outlet.mode === "tsr" ? await tablesAt(outlet) : [],
       membersOnly,
       creditFrozen: await creditFrozen(d.db, merchantId),
-      channels: cat.channels.filter((c) => c.active && (outlet.mode === "qsr" || c.kind === "dine_in")).map((c) => ({ id: c.id, name: c.name, kind: c.kind })),
+      channels: cat.channels.filter((c) => c.active && (outlet.mode === "qsr" || c.kind === "dine_in")).map((c) => ({ id: c.id, name: c.name, kind: c.kind, serviceCharge: c.serviceCharge })),
       brand: await brandPayload(req),
       // What this deployment can do beyond email sign-in and paying at the counter. The page enables only these.
       // Email sign-in is off: phone SMS is the identity channel (kiosk handover 4.3 and open decision 3). EMAIL_SIGNIN=on brings the email option back, for a demo.

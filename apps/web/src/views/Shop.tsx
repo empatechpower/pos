@@ -30,7 +30,7 @@ export interface Info {
   creditFrozen?: boolean;
   /** Opening hours and a phone number, when the shop has set them. */
   contact?: { phone?: string; hours?: string; address?: string };
-  channels: Array<{ id: string; name: string; kind: string }>;
+  channels: Array<{ id: string; name: string; kind: string; /** Whether this order type carries the service charge (its tick box under Prices). Missing (older server) = dine-in only. */ serviceCharge?: boolean }>;
   brand: { primary: string; accent: string; ink: string; logoUrl: string | null; heroUrl: string | null; tagline: string | null; promoTitle: string | null; promoBody: string | null };
   /** What this shop can do beyond email sign-in and paying at the counter. */
   /** The kiosk's operator settings from Manager (the kiosk lets a tablet override them locally). */
@@ -1140,7 +1140,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
   const contextText = (): string | null => {
     if (!channel) return null;
     const spotPart = dine ? (spotLabel(spot) || null) : tx("Pickup counter");
-    const svc = dine && config.pricing.serviceOn !== false
+    const svc = (channel.serviceCharge ?? dine) && config.pricing.serviceOn !== false && config.pricing.serviceRate > 0
       ? tx("{pct}% service charge applies", { pct: Math.round(config.pricing.serviceRate * 1000) / 10 })
       : tx("No service charge");
     return [channel.name, spotPart, svc].filter(Boolean).join(" · ");

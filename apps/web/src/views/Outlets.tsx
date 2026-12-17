@@ -142,7 +142,7 @@ export function Outlets() {
               </label>
               <p className="muted">Applies to orders opened from now on. Orders already open keep what they were opened with.</p>
               <label className="cust"><span>Service charge here (%)</span><input inputMode="decimal" value={editing.serviceRatePct ?? ""} maxLength={4} onChange={(e) => { const v = e.target.value.replace(/[^0-9.]/g, ""); setEditing({ ...editing, serviceRatePct: v === "" ? null : (v as unknown as number) }); }} placeholder={`Follows the brand${opts?.serviceRate !== undefined ? ` (${Math.round(opts.serviceRate * 1000) / 10}%)` : ""}`} /></label>
-              <p className="muted">Leave empty to use the brand's rate. Enter 0 for no service charge at this outlet. The brand's service charge switch (under Charges) must be on for any outlet to charge it; it is charged on dine-in orders, opened from now on.</p>
+              <p className="muted">Leave empty to use the brand's rate. Enter 0 for no service charge at this outlet. The brand's service charge switch (under Charges) must be on for any outlet to charge it; it is charged on the order types ticked "service charge" under Prices, on orders opened from now on.</p>
               <label className="cust"><span>Cash rounding</span>
                 <select aria-label="Cash rounding" value={String(editing.tenderRounding?.cash ?? 0)} onChange={(e) => { const n = Number(e.target.value); const next = { ...(editing.tenderRounding ?? {}) }; if (n) next.cash = n; else delete next.cash; setEditing({ ...editing, tenderRounding: next }); }}>
                   <option value="0">No rounding</option>
