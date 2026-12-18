@@ -109,6 +109,14 @@ describe("the outlet's registration numbers", () => {
     const text = (await call("/api/orders/tax-order-1/receipt", { staff: owner })).json.text as string;
     expect(text).not.toContain("TAX Invoice");
   });
+  it("screens and receipts name the outlet by its own name, not its code", async () => {
+    expect((await call("/api/outlets/EV", { method: "PUT", body: { name: "Jalan Besar" }, staff: owner })).status).toBe(200);
+    const cfg = (await call("/api/config")).json;
+    expect(cfg.outletName).toBe("EV"); // the code stays: it is the outlet's id
+    expect(cfg.outletLabel).toBe("Jalan Besar");
+    expect((await call("/api/orders/tax-order-1/receipt", { staff: owner })).json.text as string).toContain("Jalan Besar");
+    expect((await call("/api/outlets/EV", { method: "PUT", body: { name: "EV" }, staff: owner })).status).toBe(200);
+  });
 });
 
 describe("taking tax off an order", () => {

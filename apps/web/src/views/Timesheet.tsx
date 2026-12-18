@@ -75,7 +75,7 @@ export function Timesheet({ config }: { config: BusinessConfig }) {
           <label className="muted">To <input type="date" aria-label="To" value={to} min={from} onChange={(e) => setTo(e.target.value)} /></label>
           <span className="rp-actions" style={{ marginLeft: "auto", display: "flex", gap: 6 }}>
             <button className="secondary sm" onClick={() => downloadText(`${name}.csv`, toCsv(rows()))}>Export CSV</button>
-            <button className="secondary sm" onClick={() => downloadBytes(`${name}.pdf`, tablePdf({ title: `${config.name} - Timesheet`, subtitle: `${config.outletName} - ${from} to ${to}`, rows: rows() }))}>Export PDF</button>
+            <button className="secondary sm" onClick={() => downloadBytes(`${name}.pdf`, tablePdf({ title: `${config.name} - Timesheet`, subtitle: `${config.outletLabel ?? config.outletName} - ${from} to ${to}`, rows: rows() }))}>Export PDF</button>
           </span>
         </div>
         {msg && <p className="flash" role="status">{msg}</p>}

@@ -132,9 +132,15 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
 
   /** Tax follows the country of the outlet (standing rule 1): the country's pack is written into the pricing rules at start and whenever the outlet is saved. */
   const outletTax = new Map<string, { country: string; gstOn: boolean | null; serviceMode: "qsr" | "tsr" | "retail" | null; tenderRounding: Record<string, number>; taxRemovable: boolean; serviceRatePct: number | null }>();
+  /** Each outlet's own name by its code, for printouts (an outlet's code is its id; people read its name). */
+  const outletLabels = new Map<string, string>();
   async function applyOutletTax(): Promise<void> {
     const all = db ? await listOutlets(db, merchantId) : [];
     outletTax.clear();
+    outletLabels.clear();
+    for (const o of all) outletLabels.set(o.id, o.name);
+    const label = outletLabels.get(config.outletName);
+    if (label) config.outletLabel = label; else delete config.outletLabel;
     for (const o of all) outletTax.set(o.id, { country: o.country, gstOn: o.gstOn, serviceMode: o.serviceMode, tenderRounding: o.tenderRounding, taxRemovable: o.taxRemovable, serviceRatePct: o.serviceRatePct });
     const p = withTaxPack(config.pricing, outletTax.get(config.outletName)?.country);
     delete config.pricing.rounding;
@@ -234,9 +240,11 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
    * server; without a GST number the receipt is not a tax invoice), a customer service line, who took the payment, and the member's last digits.
    */
   async function printCtxFor(order: OrderState, outletId?: string): Promise<PrintContext> {
-    const ctx: PrintContext = { merchantName: config.name, outletName: config.outletName, now: Date.now() };
+    const ctx: PrintContext = { merchantName: config.name, outletName: config.outletLabel ?? config.outletName, now: Date.now() };
     // The outlet's own registration numbers come first (set in the back office); GST_REG_NO and BUSINESS_UEN on the server are the fallback.
     const profile = db && outletId ? (await listOutlets(db, merchantId).catch(() => [])).find((o) => o.id === outletId) : undefined;
+    // The receipt names the outlet the order was placed at, by its own name (Manager > Outlets), never by its code.
+    if (profile?.name) ctx.outletName = profile.name; else if (outletId) ctx.outletName = outletLabels.get(outletId) ?? ctx.outletName;
     const gst = profile?.gstRegNo ?? env.GST_REG_NO?.trim();
     if (gst) ctx.gstRegNo = gst;
     const uen = profile?.uen ?? env.BUSINESS_UEN?.trim();
@@ -970,7 +978,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     const r = await simulateFor(found.order, found.outlet, req.body?.returns);
     if (!r.ok) return reply.code(400).send({ error: r.error });
     const code = simulationCode(r.sim.fingerprint);
-    const doc = returnSimulationDoc(r.sim, { merchantName: config.name, outletName: found.outlet ?? config.outletName, now: Date.now(), billNo: found.order.queueNumber });
+    const doc = returnSimulationDoc(r.sim, { merchantName: config.name, outletName: outletLabels.get(found.outlet ?? config.outletName) ?? found.outlet ?? config.outletName, now: Date.now(), billNo: found.order.queueNumber });
     let queued = 0;
     if (req.body?.print && print) queued = await print.enqueueDoc(found.outlet ?? config.outletName, doc, `return-sim:${found.order.orderId}:${code}:${Date.now()}`, `Return simulation ${found.order.queueNumber ?? ""}`.trim());
     return { simulation: r.sim, code, text: plainText(doc, 42), queued };

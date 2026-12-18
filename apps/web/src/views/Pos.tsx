@@ -535,7 +535,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   const invoiceLines = (): string[] => {
     const pad = (left: string, right: string) => (left.length + right.length >= 40 ? `${left}\n${" ".repeat(Math.max(0, 40 - right.length))}${right}` : left + " ".repeat(40 - left.length - right.length) + right);
     return [
-      config.name.toUpperCase(), config.outletName, new Date().toLocaleString("en-GB", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "Asia/Singapore" }),
+      config.name.toUpperCase(), config.outletLabel ?? config.outletName, new Date().toLocaleString("en-GB", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "Asia/Singapore" }),
       `${channel.name}${channel.kind === "dine_in" && spot ? ` · ${spot}` : ""}${linked?.queueNumber ? ` · Order ${linked.queueNumber}` : ""}`, "-".repeat(40),
       ...bag.flatMap((l) => [pad(`${l.qty} x ${l.item.name}`, formatMoney(effUnit(l) * l.qty)), ...optionLines(l.options).map((o) => `   ${o}`)]),
       "-".repeat(40),

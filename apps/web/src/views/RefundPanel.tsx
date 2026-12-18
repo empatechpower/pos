@@ -100,11 +100,11 @@ export function RefundPanel({ order: o, onDone, startOpen, config }: { order: Or
       if (!r.ok) return setMsg(ERRORS[r.error] ?? "Could not work that out. Try again.");
       const code = simulationCode(r.sim.fingerprint);
       setPracticeSim(r.sim);
-      setSim({ simulation: r.sim, code, text: plainText(returnSimulationDoc(r.sim, { merchantName: config!.name, outletName: config!.outletName, now: Date.now(), billNo: o.queueNumber }), 42) });
+      setSim({ simulation: r.sim, code, text: plainText(returnSimulationDoc(r.sim, { merchantName: config!.name, outletName: config!.outletLabel ?? config!.outletName, now: Date.now(), billNo: o.queueNumber }), 42) });
       setSigned(false);
       if (viaOffline) {
         setOffline(true);
-        if (print) printSlip(plainText(returnSimulationDoc(r.sim, { merchantName: config!.name, outletName: config!.outletName, now: Date.now(), billNo: o.queueNumber }), 42));
+        if (print) printSlip(plainText(returnSimulationDoc(r.sim, { merchantName: config!.name, outletName: config!.outletLabel ?? config!.outletName, now: Date.now(), billNo: o.queueNumber }), 42));
         setMsg(print ? "No connection: the simulation was sent to this device's own print dialog. Ask the customer to read and sign it." : "No connection: this return is worked out on this till and will be sent up when it is back online. Print the simulation for the customer to sign.");
       } else if (print) setMsg("Nothing prints in training mode. In real use this slip prints for the customer to read and sign.");
     };

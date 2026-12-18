@@ -11,7 +11,10 @@ export type PaymentTiming = "prepay" | "postpay" | "deferred";
 export interface BusinessConfig {
   businessId: string;
   name: string;
+  /** The outlet's code (its id: part of its web address and of every order). Shown to people only when it has no name. */
   outletName: string;
+  /** The outlet's own name as the owner wrote it (Manager > Outlets), for screens and printouts. */
+  outletLabel?: string;
   paymentTiming: PaymentTiming;
   orderTypes: Array<"dine_in" | "takeaway" | "delivery">;
   modules: {

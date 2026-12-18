@@ -194,7 +194,7 @@ export function App() {
       {!waffleBar && !tillStyle && <header className="top">
         <div className="brand">
           <b>{config?.name ?? "POS"}</b>
-          <span>{config ? `${config.outletName} · ${modeLabel(config.paymentTiming)}` : "waiting for first sync"}</span>
+          <span>{config ? `${config.outletLabel ?? config.outletName} · ${modeLabel(config.paymentTiming)}` : "waiting for first sync"}</span>
         </div>
         <nav>
           {/* This version is for running the shop: orders, printing, members, menu and devices. The till (POS), Kitchen, Credit,

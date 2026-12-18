@@ -253,7 +253,7 @@ export function Reports({ config, catalog }: { config: BusinessConfig; catalog?:
   }
   const exportCsv = () => { const x = exportRows(); downloadText(`${x.name}.csv`, toCsv(x.rows)); };
   const TAB_TITLE: Record<string, string> = { staff: "Sales by staff", products: "Sales by item", orders: "Orders", credit: "Member credit" };
-  const exportPdf = () => { const x = exportRows(); downloadBytes(`${x.name}.pdf`, tablePdf({ title: `${config.name} - ${TAB_TITLE[tab] ?? "Sales by day"}`, subtitle: `${config.outletName} - ${x.name.split("_").slice(1).join(" ").replace(" to ", " to ")}`, rows: x.rows })); };
+  const exportPdf = () => { const x = exportRows(); downloadBytes(`${x.name}.pdf`, tablePdf({ title: `${config.name} - ${TAB_TITLE[tab] ?? "Sales by day"}`, subtitle: `${config.outletLabel ?? config.outletName} - ${x.name.split("_").slice(1).join(" ").replace(" to ", " to ")}`, rows: x.rows })); };
 
   return (
     <div className="rp">
