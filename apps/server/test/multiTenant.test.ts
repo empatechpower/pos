@@ -126,6 +126,19 @@ describe("several merchants on one server", () => {
     // And that address gives the logo of that shop, while the first merchant (which has none) gives none.
     expect((await call(A, "/sgd/soi19/api/brand/logo")).status).toBe(200);
     expect((await call(A, "/api/brand/logo")).status).toBe(404);
+    // The home-screen icon is that logo made square, in the sizes phones ask for; other sizes and a shop with no logo get none.
+    const raw = (path: string) => new Promise<{ status: number; type: string; body: Buffer }>((ok, bad) => {
+      request({ host: "127.0.0.1", port, path, headers: { host: A } }, (res) => { const c: Buffer[] = []; res.on("data", (x) => c.push(x)); res.on("end", () => ok({ status: res.statusCode ?? 0, type: String(res.headers["content-type"]), body: Buffer.concat(c) })); }).on("error", bad).end();
+    });
+    for (const size of [180, 192, 512]) {
+      const icon = await raw(`/sgd/soi19/api/brand/icon/${size}?v=1`);
+      expect(icon.status).toBe(200);
+      expect(icon.type).toBe("image/png");
+      expect([icon.body.readUInt32BE(16), icon.body.readUInt32BE(20)]).toEqual([size, size]); // PNG width and height
+    }
+    expect((await raw("/sgd/soi19/api/brand/icon/512?maskable=1")).status).toBe(200);
+    expect((await raw("/sgd/soi19/api/brand/icon/100")).status).toBe(404);
+    expect((await raw("/api/brand/icon/192")).status).toBe(404);
   });
 
   it("a device, an enrolment code and a sign-in belong to one merchant and are refused by the other", async () => {

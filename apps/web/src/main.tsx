@@ -8,6 +8,7 @@ import { TrainingBanner } from "./views/TrainingBanner";
 import { adoptLegacyHash, installLinkHandler } from "./nav";
 import { checkForUpdate, isBehind, markBehind, markUpdateReady, reinstall, serverVersion, setRegistration, setUpdater } from "./pwaUpdate";
 import { UpdateBar } from "./views/UpdateBar";
+import { showShopInTab } from "./tabIdentity";
 import "./styles.css";
 
 adoptLegacyHash();
@@ -25,6 +26,7 @@ if (page === "/kiosk" || page.startsWith("/kiosk/")) {
   if (link) link.href = atBase("/manifest.webmanifest");
 }
 installLinkHandler();
+showShopInTab();
 const onKiosk = page === "/kiosk" || page.startsWith("/kiosk/");
 // The customer's own pages (shop, pair, display, queue) take a new version at once; the till's staff screens and the kiosk wait to be told.
 // (A shop's own address with no page after it, rezein.com/sgd/soi19/mber, is its ordering page.)

@@ -121,17 +121,31 @@ async function startMerchant(m: Merchant, isFirst: boolean) {
       cacheControl: false,
       setHeaders: (res, path) => res.setHeader("cache-control", path.includes("/assets/") ? "public, max-age=31536000, immutable" : "no-cache"),
     });
+    const brandStore = db ? new BrandStore(db, m.id) : null;
     // An app installed from a shop's path address (rezein.com/sgd/soi19/mber/pos) opens at that address: its manifest says so.
     app.addHook("onRequest", async (req, reply) => {
       const base = req.headers[SHOP_BASE_HEADER];
       const name = /^\/(manifest(?:-kiosk|-display)?\.webmanifest)(\?|$)/.exec(req.url)?.[1];
-      if (typeof base !== "string" || !name || !/^(\/[a-z0-9_-]+){2,3}$/.test(base)) return;
+      if (!name) return;
+      const atPath = typeof base === "string" && /^(\/[a-z0-9_-]+){2,3}$/.test(base);
+      // The first merchant at its own address keeps the built-in manifest (its name and icons are the built-in ones).
+      if (!atPath && isFirst) return;
       try {
         const file = JSON.parse(readFileSync(join(webDist, name), "utf8")) as Record<string, unknown>;
         // "/" was the back office at an old-style address; at a shop's address "/" is its ordering page, so the back office is named.
-        const at = (p: unknown) => `${base}${p === "/" || typeof p !== "string" ? "/manager" : p}`;
+        const at = (p: unknown) => (atPath ? `${base as string}${p === "/" || typeof p !== "string" ? "/manager" : p}` : p);
         const label = name === "manifest-kiosk.webmanifest" ? `${m.name} Kiosk` : name === "manifest-display.webmanifest" ? `${m.name} Display` : m.name;
-        return reply.header("content-type", "application/manifest+json").header("cache-control", "no-cache").send(JSON.stringify({ ...file, name: label, short_name: label.slice(0, 24), description: undefined, id: at(file.start_url), start_url: at(file.start_url), scope: "/" }));
+        // The installed app shows the shop's own logo. With no logo yet, it shows Rezein's, never another merchant's.
+        const b = brandStore ? await brandStore.get().catch(() => null) : null;
+        const pre = atPath ? (base as string) : "";
+        const icons = b?.hasLogo
+          ? [
+              { src: `${pre}/api/brand/icon/192?v=${b.logoVersion}`, sizes: "192x192", type: "image/png", purpose: "any" },
+              { src: `${pre}/api/brand/icon/512?v=${b.logoVersion}`, sizes: "512x512", type: "image/png", purpose: "any" },
+              { src: `${pre}/api/brand/icon/512?maskable=1&v=${b.logoVersion}`, sizes: "512x512", type: "image/png", purpose: "maskable" },
+            ]
+          : [{ src: "/assets/rezein-logo.svg", sizes: "any", type: "image/svg+xml", purpose: "any" }];
+        return reply.header("content-type", "application/manifest+json").header("cache-control", "no-cache").send(JSON.stringify({ ...file, name: label, short_name: label.slice(0, 24), description: undefined, icons, ...(atPath ? { id: at(file.start_url), start_url: at(file.start_url), scope: "/" } : {}) }));
       } catch { /* no such file: the static files answer as usual */ }
     });
     // The Rezein landing page (one static page) lives at /about/ on the same address.

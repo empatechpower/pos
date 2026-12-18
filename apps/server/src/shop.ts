@@ -3,7 +3,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { awaitingOnlinePayment, readShopAddress, couponLines, hasPack, withoutPacks, packNotes, packCents, placeQuote, stampCardByItem, type ChosenOptionInput, applyOutletMenu, applyStockToMenu, orderConsumption, shortfalls, availabilityOf, menuFor, priceBuild, hasBuilder, type BuildInput, type StoredBuild, isValidSlot, pickupSlots, localParts, lastBoundaryAt, menuState, cleanNote, collectionNumber, confirmedPaid, newId, optionLines, orderTotals, totalsLines, queueView, quoteOrder, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type OrderEvent, type OrderState } from "@pos/core";
 import { SHOP_BASE_HEADER } from "./tenants.js";
 import { audit, type Permission } from "./auth.js";
-import type { BrandStore } from "./brand.js";
+import { ICON_SIZES, logoIcon, type BrandStore } from "./brand.js";
 import type { CatalogStore, PgCatalogStore } from "./catalog.js";
 import { liveSmsNumber } from "./devices.js";
 import type { Db } from "./db/pool.js";
@@ -330,6 +330,26 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
       .header("content-security-policy", "default-src 'none'; sandbox")
       .header("cache-control", "public, max-age=300")
       .send(logo.bytes);
+  });
+
+  // The logo made into a square home-screen icon (the app installed from this shop's address shows it). Made once per logo version and size.
+  const icons = new Map<string, Buffer>();
+  app.get<{ Params: { size: string }; Querystring: { maskable?: string } }>("/api/brand/icon/:size", async (req, reply) => {
+    const size = Number(req.params.size);
+    if (!(ICON_SIZES as readonly number[]).includes(size)) return reply.code(404).send({ error: "not found" });
+    const b = await d.brand.get();
+    if (!b.hasLogo) return reply.code(404).send({ error: "no_logo" });
+    const maskable = req.query.maskable === "1";
+    const key = `${b.logoVersion}:${size}:${maskable ? 1 : 0}`;
+    let png = icons.get(key);
+    if (!png) {
+      const logo = await d.brand.getLogo();
+      png = logo ? (await logoIcon(logo.bytes, size, maskable)) ?? undefined : undefined;
+      if (!png) return reply.code(404).send({ error: "no_logo" });
+      for (const k of icons.keys()) if (!k.startsWith(`${b.logoVersion}:`)) icons.delete(k);
+      icons.set(key, png);
+    }
+    return reply.header("content-type", "image/png").header("x-content-type-options", "nosniff").header("cache-control", "public, max-age=300").send(png);
   });
 
   // ---- the merchant's own "ready" sound for the queue board (Q&A X-3); the default chime plays when none is set ---------------------

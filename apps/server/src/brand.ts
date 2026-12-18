@@ -128,3 +128,28 @@ export class BrandStore {
     if (b.hero) await this.setHero(b.hero);
   }
 }
+
+/** The sizes a shop's home-screen icon is made in: 180 for iPhone and iPad, 192 and 512 for Android and desktop installs. */
+export const ICON_SIZES = [180, 192, 512] as const;
+
+/**
+ * The shop's logo as a square home-screen icon, size x size, on white, as PNG. "maskable" leaves a wider margin, because Android
+ * may cut the icon to a circle or rounded square. Null when the logo cannot be read as a picture.
+ */
+export async function logoIcon(bytes: Buffer, size: number, maskable = false): Promise<Buffer | null> {
+  try {
+    const { createCanvas, loadImage } = await import("@napi-rs/canvas");
+    const img = await loadImage(bytes);
+    const c = createCanvas(size, size);
+    const g = c.getContext("2d");
+    g.fillStyle = "#ffffff";
+    g.fillRect(0, 0, size, size);
+    const room = size * (maskable ? 0.72 : 0.92);
+    const k = room / Math.max(img.width, img.height);
+    const w = img.width * k, h = img.height * k;
+    g.drawImage(img, (size - w) / 2, (size - h) / 2, w, h);
+    return await c.encode("png");
+  } catch {
+    return null;
+  }
+}
