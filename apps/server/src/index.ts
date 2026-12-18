@@ -3,10 +3,12 @@ import { extname, join, normalize, sep } from "node:path";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import fastifyStatic from "@fastify/static";
-import { PRESETS } from "@pos/core";
+import { PRESETS, readShopAddress } from "@pos/core";
+import type { FastifyReply, FastifyRequest } from "fastify";
 import { buildApp } from "./app.js";
 import { PgCatalogStore, StaticCatalogStore } from "./catalog.js";
 import { BrandStore } from "./brand.js";
+import { shopPageHtml } from "./shopPage.js";
 import { loadIntegrations } from "./integrations.js";
 import { setupTelegramWebhook, type TgUpdate } from "./telegram.js";
 import { telegramDispatcher } from "./telegramRouter.js";
@@ -122,6 +124,24 @@ async function startMerchant(m: Merchant, isFirst: boolean) {
       setHeaders: (res, path) => res.setHeader("cache-control", path.includes("/assets/") ? "public, max-age=31536000, immutable" : "no-cache"),
     });
     const brandStore = db ? new BrandStore(db, m.id) : null;
+    // The page shell carries the shop's own name, logo and colour (shopPage.ts), so a link pasted into WhatsApp shows this shop.
+    const shell = readFileSync(join(webDist, "index.html"), "utf8");
+    const origin = (req: FastifyRequest) => {
+      const host = String(req.headers.host ?? "");
+      const proto = String(req.headers["x-forwarded-proto"] ?? "").split(",")[0]!.trim() || (/^(localhost|127\.)/.test(host) ? "http" : "https");
+      return `${proto}://${host}`;
+    };
+    const shopPage = async (req: FastifyRequest, reply: FastifyReply) => {
+      const base = req.headers[SHOP_BASE_HEADER];
+      const pre = typeof base === "string" ? readShopAddress(base)?.merchantBase ?? "" : "";
+      const b = brandStore ? await brandStore.get().catch(() => null) : null;
+      const icon = (size: number, absolute = false) => (b?.hasLogo ? `${absolute ? origin(req) : ""}${pre}/api/brand/icon/${size}?v=${b.logoVersion}` : null);
+      const html = shopPageHtml(shell, { name: m.name, imageUrl: icon(512, true), iconUrl: icon(192), appleIconUrl: icon(180), description: b?.tagline || "Order and pay online", themeColor: b?.primary ?? null });
+      return reply.header("content-type", "text/html; charset=utf-8").header("cache-control", "no-cache").send(html);
+    };
+    app.addHook("onRequest", async (req, reply) => {
+      if ((req.method === "GET" || req.method === "HEAD") && /^\/(index\.html)?$/.test(req.url.split("?")[0]!)) return shopPage(req, reply);
+    });
     // An app installed from a shop's path address (rezein.com/sgd/soi19/mber/pos) opens at that address: its manifest says so.
     app.addHook("onRequest", async (req, reply) => {
       const base = req.headers[SHOP_BASE_HEADER];
@@ -153,7 +173,7 @@ async function startMerchant(m: Merchant, isFirst: boolean) {
       await app.register(fastifyStatic, { root: landingDir, prefix: "/about/", decorateReply: false, cacheControl: false, setHeaders: (res) => res.setHeader("cache-control", "public, max-age=300") });
       app.get("/about", (_req, reply) => reply.redirect("/about/"));
     }
-    app.setNotFoundHandler((req, reply) => (req.url.startsWith("/api/") ? reply.code(404).send({ error: "not found" }) : reply.header("cache-control", "no-cache").sendFile("index.html")));
+    app.setNotFoundHandler((req, reply) => (req.url.startsWith("/api/") ? reply.code(404).send({ error: "not found" }) : shopPage(req, reply)));
   }
   return app;
 }

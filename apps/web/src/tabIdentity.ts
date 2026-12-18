@@ -16,7 +16,9 @@ export function showShopInTab(): void {
       if (!i) return;
       if (i.name) document.title = i.name;
       const logo = i.brand?.logoUrl;
-      if (!logo) return;
+      // The saved copy of the page may carry another shop's icon (the server writes each shop's own into the page): a shop with
+      // no logo shows none rather than someone else's.
+      if (!logo) { document.querySelectorAll('link[rel="icon"], link[rel="apple-touch-icon"]').forEach((l) => l.remove()); return; }
       // The logo made square by the server (/api/brand/icon/:size), at the shop's own address like the logo itself.
       const icon = (size: number) => logo.replace("/api/brand/logo?", `/api/brand/icon/${size}?`);
       setLink("icon", icon(192));
