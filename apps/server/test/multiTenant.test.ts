@@ -141,6 +141,14 @@ describe("several merchants on one server", () => {
     expect((await raw("/api/brand/icon/192")).status).toBe(404);
   });
 
+  it("an assistant's instructions give the shop's own address, so its calls reach that shop", async () => {
+    const text = (path: string, host: string) => new Promise<string>((ok, bad) => {
+      request({ host: "127.0.0.1", port, path, headers: { host } }, (res) => { const c: Buffer[] = []; res.on("data", (x) => c.push(x)); res.on("end", () => ok(Buffer.concat(c).toString("utf8"))); }).on("error", bad).end();
+    });
+    expect(await text("/sgd/soi19/api/agent/openapi.yaml", A)).toMatch(new RegExp(`^servers:\\n  - url: https?://${A.replace(/\./g, "\\.")}/sgd/soi19$`, "m"));
+    expect(await text("/api/agent/openapi.yaml", B)).toMatch(new RegExp(`^servers:\\n  - url: https?://${B.replace(/\./g, "\\.")}$`, "m"));
+  });
+
   it("a device, an enrolment code and a sign-in belong to one merchant and are refused by the other", async () => {
     expect((await call(B, "/api/sync/pull?after=0", { device: a.token })).status).toBe(401); // A's till at B's address
     expect((await call(A, "/api/sync/pull?after=0", { device: b.token })).status).toBe(401);

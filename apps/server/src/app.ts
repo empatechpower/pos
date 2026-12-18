@@ -2,7 +2,8 @@ import cors from "@fastify/cors";
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { formatMoney, cleanRewards, pointsForPaid, stampsForOrder, outletPricebookIds, mixProfit, outletCodeProblem, withTaxPack, isTaxCountry, TAX_PACKS, DEFAULT_COUNTRY, cleanTenderRounding, taxPackFor, type BuilderSpec, guestCheck, plainText, receipt, type OrderState, replacementSaleBodies, type PrintContext, commissionOf, tabPaymentReceipt, type ProductStock, validateProductStock, isTimeZone, validCoordinates, validateOutletOverride, validateWindows, type MenuWindows, confirmedPaid, hourly, isFullyPaid, productMix, summarize, menuFor, newId, orderTotals, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type ChannelKind, type OptionGroup, type OrderEvent, cleanPromotion, type Promotion, simulateReturn, simulationCode, returnSimulationDoc, promoSettlement } from "@pos/core";
+import { SHOP_BASE_HEADER } from "./tenants.js";
+import { formatMoney, cleanRewards, pointsForPaid, stampsForOrder, outletPricebookIds, mixProfit, outletCodeProblem, withTaxPack, isTaxCountry, TAX_PACKS, DEFAULT_COUNTRY, cleanTenderRounding, taxPackFor, type BuilderSpec, guestCheck, plainText, receipt, type OrderState, replacementSaleBodies, type PrintContext, commissionOf, tabPaymentReceipt, type ProductStock, validateProductStock, isTimeZone, validCoordinates, validateOutletOverride, validateWindows, type MenuWindows, confirmedPaid, hourly, isFullyPaid, productMix, summarize, menuFor, newId, orderTotals, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type ChannelKind, type OptionGroup, type OrderEvent, cleanPromotion, type Promotion, simulateReturn, simulationCode, returnSimulationDoc, promoSettlement, readShopAddress } from "@pos/core";
 import { canDo, permissionsOf, PERMISSION_OPTIONS, loadRolePermissions, rolePermissions, saveRolePermissions, setRolePermissions, CASHIER_TOPUP_LIMIT_CENTS, audit, checkStaffPin, authenticate, authenticateAgent, can, createAgent, createConnectCode, redeemConnectCode, createStaff, listAgents, login, loginByPhone, logout, normalisePhone, setStaffPhone, recentAudit, revokeAgent, type Permission, type Role, type Staff, checkStaffBy, customRoles, setCustomRoles } from "./auth.js";
 import { moneyChecks } from "./moneyChecks.js";
 import type { CatalogStore, ChangeResult, PgCatalogStore } from "./catalog.js";
@@ -723,9 +724,15 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   });
 
   /** The agent API described for an AI assistant. Public: it holds no secrets. */
-  app.get("/api/agent/openapi.yaml", async (_req, reply) => {
+  // Its server address is this shop's own (rezein.com/sgd/tianwang), so an assistant's calls reach this shop and not the server's first.
+  app.get("/api/agent/openapi.yaml", async (req, reply) => {
     try {
-      return reply.header("content-type", "text/yaml; charset=utf-8").send(readFileSync(fileURLToPath(new URL("../../../docs/agent-openapi.yaml", import.meta.url)), "utf8"));
+      const host = String(req.headers.host ?? "");
+      const proto = String(req.headers["x-forwarded-proto"] ?? "").split(",")[0]!.trim() || (/^(localhost|127\.)/.test(host) ? "http" : "https");
+      const base = req.headers[SHOP_BASE_HEADER];
+      const at = `${proto}://${host}${typeof base === "string" ? readShopAddress(base)?.merchantBase ?? "" : ""}`;
+      const yaml = readFileSync(fileURLToPath(new URL("../../../docs/agent-openapi.yaml", import.meta.url)), "utf8").replace(/^servers:\n  - url: .*$/m, `servers:\n  - url: ${at}`);
+      return reply.header("content-type", "text/yaml; charset=utf-8").send(yaml);
     } catch {
       return reply.code(404).send({ error: "not_available" });
     }

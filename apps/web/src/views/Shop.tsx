@@ -800,6 +800,17 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
     window.addEventListener("scroll", onScroll, { passive: true });
     return () => window.removeEventListener("scroll", onScroll);
   }, [screen, search]);
+  // The lit category slides to the left of the rail, so it is always in full view with the next ones after it (boss, 18 Dec 2026).
+  useEffect(() => {
+    if (screen !== "order") return;
+    const cats = document.querySelector<HTMLElement>(".shop-chips .cats");
+    const chip = cats?.querySelector<HTMLElement>('button[aria-pressed="true"]');
+    if (!cats || !chip) return;
+    const left = category === "All" ? 0 : Math.max(0, cats.scrollLeft + chip.getBoundingClientRect().left - cats.getBoundingClientRect().left - 6);
+    if (Math.abs(left - cats.scrollLeft) < 2) return;
+    const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+    cats.scrollTo({ left, behavior: reduced ? "auto" : "smooth" });
+  }, [category, screen]);
 
   // Before the customer pays, make sure the menu is current (the server checks again when the order is placed).
   useEffect(() => { if (screen === "bag" || screen === "summary" || screen === "checkout" || screen === "payment") recheck(); }, [screen]); // eslint-disable-line react-hooks/exhaustive-deps
