@@ -1342,21 +1342,17 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
         </div>
       )}
       <div className="shop-catalog">
-        {/* The merchant's own Special Offer slot. Until the merchant writes one, the prototype's placeholder shows. */}
-        <h2 className="shop-sec">{t("specialOffer", "Special Offer")}</h2>
-        <section className="shop-promo">
-          {b.promoTitle || b.promoBody ? (
-            <>
+        {/* The merchant's own Special Offer slot (Settings > Prices and menu > Shop look). Empty = no offer box at all, as that screen
+            promises; the prototype's sample text showed here until the boss's check on 18 Dec 2026. */}
+        {(b.promoTitle || b.promoBody) && (
+          <>
+            <h2 className="shop-sec">{t("specialOffer", "Special Offer")}</h2>
+            <section className="shop-promo">
               {b.promoTitle && <h3>{b.promoTitle}</h3>}
               {b.promoBody && <p>{b.promoBody}</p>}
-            </>
-          ) : (
-            <>
-              <h3>{tx("Your special offer here")}</h3>
-              <p>{tx("This space is the merchant’s — add a promotion, bundle, seasonal special or announcement here. The merchant sets this content; it is not tied to any menu category.")}</p>
-            </>
-          )}
-        </section>
+            </section>
+          </>
+        )}
         <div className="shop-chips">
           <div className="cats-row">
           <div className="cats">

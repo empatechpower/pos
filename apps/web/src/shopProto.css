@@ -40,7 +40,7 @@
 .shop .swipe-hint{position:absolute;top:50%;right:0;transform:translateY(-50%);z-index:2;width:15px;height:46px;border:1px solid #f3cf9f;border-right:0;border-radius:8px 0 0 8px;background:var(--selected);color:var(--orange-dark);display:flex;align-items:center;justify-content:center;pointer-events:none;transition:opacity .15s ease;animation:swipeHintNudge 2.6s ease-in-out infinite;}
 .shop .swipe-hint svg{flex:none;}
 .shop .swipe-shell.is-swiped .swipe-hint,.shop .swipe-shell.is-dragging .swipe-hint{opacity:0;animation:none;}
-.shop .bag-card{display:grid;grid-template-columns:110px minmax(0,1fr) 78px;gap:10px;padding:4px 8px;align-items:stretch;height:112px;flex:none;border:1.5px solid var(--border-subtle);border-radius:16px;margin-top:7px;background:#fff;overflow:hidden;}
+.shop .bag-card{display:grid;grid-template-columns:110px minmax(0,1fr) 78px;gap:10px;padding:4px 8px;align-items:stretch;min-height:112px;flex:none;border:1.5px solid var(--border-subtle);border-radius:16px;margin-top:7px;background:#fff;overflow:hidden;}
 .shop .bag-card .bag-photo{width:100%;height:100%;object-fit:cover;object-position:center;border-radius:12px;display:block;background:var(--beige);}
 .shop .bag-card .bag-photo-ph{width:100%;height:100%;border-radius:12px;background:var(--beige);border:1px solid var(--border-subtle);display:flex;align-items:center;justify-content:center;color:#c9b797;}
 .shop .bag-card .bag-copy2{min-width:0;display:flex;flex-direction:column;min-height:0;}

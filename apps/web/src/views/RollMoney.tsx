@@ -1,53 +1,25 @@
 import { useEffect, useRef, useState } from "react";
 import { formatMoney } from "@pos/core";
 
-const DURATION_MS = 800;
-const STEP_MS = 83; // the shown value changes at most this often, so it counts in steps rather than sliding
-const ease = (t: number) => (t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2);
+const LIFT_MS = 800;
 
 /**
- * An amount that rolls to its new value instead of jumping: 800 ms, in steps, ease-in-out, with a small lift while it moves.
- * Every price that can change on screen goes through this one component so no path jumps while another rolls. A new
- * change restarts from whatever is showing now, it always lands on the exact amount, and with reduced motion it updates at once.
+ * An amount that changes with a small lift, landing on the new value at once. It used to count through the amounts in between
+ * (800 ms in steps, from the prototype); the boss's check on 18 Dec 2026 read those in-between amounts as wrong totals, so a
+ * price on screen is now only ever a real one. Every price that can change on screen goes through this one component. With
+ * reduced motion there is no lift.
  */
 export function RollMoney({ cents }: { cents: number }) {
-  const [shown, setShown] = useState(cents);
   const [moving, setMoving] = useState(false);
-  const [bump, setBump] = useState(0); // a new value restarts the rise, as in the prototype
-  const now = useRef(cents); // what is on screen, so a quick second change starts from here
+  const [bump, setBump] = useState(0); // a new value restarts the lift
+  const first = useRef(true);
   useEffect(() => {
-    if (now.current === cents) return;
-    const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (reduced) {
-      now.current = cents;
-      setShown(cents);
-      return;
-    }
-    const from = now.current;
-    const start = performance.now();
-    let last = -1;
-    let raf = 0;
+    if (first.current) { first.current = false; return; }
+    if (typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches) return;
     setMoving(true);
     setBump((n) => n + 1);
-    const tick = (t: number) => {
-      const p = Math.min(1, (t - start) / DURATION_MS);
-      if (p >= 1) {
-        now.current = cents;
-        setShown(cents);
-        setMoving(false);
-        return;
-      }
-      const step = Math.floor((p * DURATION_MS) / STEP_MS);
-      if (step !== last) {
-        last = step;
-        const v = Math.round(from + (cents - from) * ease(p));
-        now.current = v;
-        setShown(v);
-      }
-      raf = requestAnimationFrame(tick);
-    };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    const t = window.setTimeout(() => setMoving(false), LIFT_MS);
+    return () => window.clearTimeout(t);
   }, [cents]);
-  return <span key={bump} className={moving ? "roll-money moving" : "roll-money"}>{formatMoney(shown)}</span>;
+  return <span key={bump} className={moving ? "roll-money moving" : "roll-money"}>{formatMoney(cents)}</span>;
 }
