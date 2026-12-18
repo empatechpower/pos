@@ -199,6 +199,12 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .shop-chips .cats::-webkit-scrollbar { display: none; }
 .shop-chips .cats button { font-family: inherit; font-size: 14px; font-weight: 600; color: #575046; background: #fff; border: 1.5px solid #e8ddc9; border-radius: 999px; padding: 8px 12px; cursor: pointer; white-space: nowrap; display: inline-flex; align-items: center; gap: 7px; }
 .shop-chips .cats button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); box-shadow: 0 2px 10px rgba(234,112,22,.28); }
+/* The light moves from chip to chip: colours fade across, and the chip that lights up gives a small pop (boss, 18 Dec 2026). */
+.shop-chips .cats button { transition: background-color .28s ease, border-color .28s ease, color .28s ease, box-shadow .28s ease; }
+.shop-chips .cats button .cat-count { transition: background-color .28s ease, color .28s ease; }
+.shop-chips .cats button[aria-pressed="true"] { animation: chipPop .38s cubic-bezier(.34, 1.56, .64, 1); }
+@keyframes chipPop { 0% { transform: scale(.93); } 60% { transform: scale(1.05); } 100% { transform: scale(1); } }
+@media (prefers-reduced-motion: reduce) { .shop-chips .cats button, .shop-chips .cats button .cat-count { transition: none; } .shop-chips .cats button[aria-pressed="true"] { animation: none; } }
 .shop .cat-count, .shop .cat-section-count { display: inline-flex; align-items: center; justify-content: center; min-width: 24px; height: 22px; padding: 0 6px; border-radius: 999px; background: #f1e9db; color: #6d5c47; font-size: 12px; line-height: 1; font-weight: 700; font-variant-numeric: tabular-nums; }
 .shop-chips .cats button[aria-pressed="true"] .cat-count { background: rgba(255,255,255,.30); color: #fff; }
 .shop .cat-section-head { display: flex; align-items: center; gap: 8px; padding: 13px 2px 1px; }

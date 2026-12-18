@@ -807,9 +807,23 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
     const chip = cats?.querySelector<HTMLElement>('button[aria-pressed="true"]');
     if (!cats || !chip) return;
     const left = category === "All" ? 0 : Math.max(0, cats.scrollLeft + chip.getBoundingClientRect().left - cats.getBoundingClientRect().left - 6);
-    if (Math.abs(left - cats.scrollLeft) < 2) return;
+    const from = cats.scrollLeft;
+    if (Math.abs(left - from) < 2) return;
     const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
-    cats.scrollTo({ left, behavior: reduced ? "auto" : "smooth" });
+    if (reduced) { cats.scrollLeft = left; return; }
+    // A glide that starts quick and settles gently (ease-out), the same length every time. A finger on the row stops it at once.
+    let raf = 0;
+    const began = performance.now();
+    const stop = () => { cancelAnimationFrame(raf); cats.removeEventListener("pointerdown", stop); cats.removeEventListener("touchstart", stop); };
+    const tick = (now: number) => {
+      const p = Math.min(1, (now - began) / 420);
+      cats.scrollLeft = from + (left - from) * (1 - Math.pow(1 - p, 3));
+      if (p < 1) raf = requestAnimationFrame(tick); else stop();
+    };
+    cats.addEventListener("pointerdown", stop, { passive: true });
+    cats.addEventListener("touchstart", stop, { passive: true });
+    raf = requestAnimationFrame(tick);
+    return stop;
   }, [category, screen]);
 
   // Before the customer pays, make sure the menu is current (the server checks again when the order is placed).
