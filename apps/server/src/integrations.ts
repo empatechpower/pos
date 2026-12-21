@@ -292,10 +292,14 @@ export async function refundYeahpay(i: Integrations, o: { leshuaOrderId: string;
   return String(d.status) === "1" ? "failed" : String(d.status) === "2" ? "done" : "pending";
 }
 
-/** Where a refund stands. "unknown": no answer, or YeahPay has no such refund. */
-export async function queryYeahpayRefund(i: Integrations, o: { leshuaOrderId: string; key: string }): Promise<YeahpayRefund | "unknown"> {
+/**
+ * Where a refund stands. "unknown": no answer, or YeahPay has no such refund.
+ * The question is asked with the merchant and OUR refund id only. YeahPay (21 Dec 2026): for a card refund the original order's id must
+ * not be sent; with it their test system answered -5038 "System error" for a refund that had in fact succeeded.
+ */
+export async function queryYeahpayRefund(i: Integrations, o: { leshuaOrderId?: string; key: string }): Promise<YeahpayRefund | "unknown"> {
   if (!i.yeahpay) return "unknown";
-  const d = await yeahpayCall<{ status?: string | number }>(i, "/order/queryRefund", { merchantId: i.yeahpay.merchantId, leshuaOrderId: o.leshuaOrderId, merchantRefundId: o.key }, true);
+  const d = await yeahpayCall<{ status?: string | number }>(i, "/order/queryRefund", { merchantId: i.yeahpay.merchantId, merchantRefundId: o.key }, true);
   const s = String(d?.status ?? "");
   return s === "11" ? "done" : s === "12" ? "failed" : s === "10" ? "pending" : "unknown";
 }

@@ -261,6 +261,8 @@ describe("when YeahPay's answer is late, unclear or lost", () => {
     await due(); fake.refundState = { status: "10" }; await check();
     expect((await orderState(good.id)).refunds![0]!.failed).toBeUndefined();
     await due(); fake.refundState = { status: "11" }; await check();
+    // The question names the merchant and our own refund id only: with the original order's id YeahPay answers "System error" (their reply, 21 Dec 2026).
+    expect(Object.keys(sent.filter((x) => x.url.endsWith("/order/queryRefund")).at(-1)!.body).sort()).toEqual(["merchantId", "merchantRefundId"]);
     expect((await db.query("SELECT done FROM yeahpay_watch WHERE order_id=$1 AND kind='refund'", [good.id])).rows[0].done).toBe("refunded");
     await refund(bad, "L221");
     await due(); fake.refundState = { status: "12" }; await check(); await due(); await check();
