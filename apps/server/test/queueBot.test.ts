@@ -1,0 +1,446 @@
+import type { FastifyInstance } from "fastify";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import type { Db } from "../src/db/pool.js";
+import { MerchantQueue, buildQueueApp } from "../src/merchantQueue.js";
+import { CONFIRMED, HELP, LIMIT, T0, T1, T4, T5, T6, T7, TEXT_ONLY, WHICH, proposalText, queueBotSettings, registerQueueBot, type TgCall } from "../src/queueBot.js";
+import { startTestDb } from "./pg.js";
+
+/**
+ * The queue's Telegram bot, milestone M2 (Developer Brief v1, section 18): a message comes in, the allowlist is enforced, the request is
+ * written to the queue and acknowledged with its number; anyone else gets the neutral refusal and makes no request.
+ * Telegram is played by a list that collects what the bot sends.
+ */
+let db: Db;
+let stop: () => Promise<void>;
+let app: FastifyInstance;
+let queue: MerchantQueue;
+let clock = new Date("2026-12-21T03:00:00Z").getTime();
+const SECRET = "s".repeat(32), BOT = "b".repeat(40), AGENT = "a".repeat(40);
+const OWNER = 111111111, TESTER = 222222222, STRANGER = 999999999;
+let said: Array<{ chat_id: number; text: string; reply_to?: number }> = [];
+/** Everything else the bot asked of Telegram: a button's notice, buttons taken off, and each message's buttons. */
+let other: Array<{ method: string; body: any }> = [];
+let lookForResults: () => Promise<number> = async () => 0;
+let telegramDown = false;
+let nextMessageId = 5000, update = 700_000_000, messageId = 100;
+const send: TgCall = async (method, body) => {
+  if (telegramDown) throw new Error("fetch failed");
+  if (method !== "sendMessage") { other.push({ method, body }); return { ok: true, result: true }; }
+  const b = body as { chat_id: number; text: string; reply_parameters?: { message_id: number }; reply_markup?: unknown };
+  said.push({ chat_id: b.chat_id, text: b.text, reply_to: b.reply_parameters?.message_id });
+  if (b.reply_markup) other.push({ method: "buttons", body: { ...b, message_id: nextMessageId + 1 } });
+  return { ok: true, result: { message_id: ++nextMessageId } };
+};
+const build = async () => {
+  const a = await buildQueueApp({ queue, tokens: { bot: BOT, agent: AGENT }, before: (x) => { lookForResults = registerQueueBot(x, { db, queue, botToken: BOT, secret: SECRET, send, now: () => new Date(clock), everyMs: 0 }).deliverPending; } });
+  await a.ready();
+  return a;
+};
+/** Telegram delivering one update to the bot's address. */
+async function telegram(u: object, secret = SECRET): Promise<number> {
+  return (await app.inject({ method: "POST", url: "/queue/telegram/webhook", headers: { "content-type": "application/json", "x-telegram-bot-api-secret-token": secret }, payload: JSON.stringify(u) })).statusCode;
+}
+const message = (from: number, text: string | undefined, o: { update_id?: number; chat?: number; message_id?: number } = {}) =>
+  ({ update_id: o.update_id ?? ++update, message: { message_id: o.message_id ?? ++messageId, chat: { id: o.chat ?? from, type: "private" }, from: { id: from, first_name: "X" }, ...(text === undefined ? { photo: [{ file_id: "p" }] } : { text }) } });
+const requests = async () => (await db.query("SELECT * FROM mq_requests ORDER BY created_at, request_id")).rows;
+const logged = async (event: string) => (await queue.audit(undefined, 2000)).filter((a) => a.event === event);
+
+beforeAll(async () => {
+  ({ db, stop } = await startTestDb());
+  queue = new MerchantQueue(db, { now: () => new Date(clock) });
+  await queue.saveMerchant({ merchant_id: "TEST-MERCHANT-01", display_name: "Queue Test Cafe", rezein_ref: "queuetest" });
+  await queue.saveUser({ telegram_user_id: OWNER, merchant_id: "TEST-MERCHANT-01", role: "owner", display_name: "TengSern" });
+  await queue.saveUser({ telegram_user_id: TESTER, merchant_id: "TEST-MERCHANT-01", role: "tester", display_name: "CJ" });
+  app = await build();
+}, 120_000);
+afterAll(async () => { await app?.close(); await stop?.(); });
+beforeEach(() => { said = []; other = []; telegramDown = false; clock += 2 * 3_600_000; });
+
+describe("queue bot: intake and acknowledgement", () => {
+  it("an allowlisted person's message becomes a request and is acknowledged at once with its number, as a reply to their message", async () => {
+    const before = (await requests()).length;
+    expect(await telegram(message(OWNER, "What were my total sales yesterday?", { message_id: 542 }))).toBe(200);
+    expect(await telegram(message(TESTER, "Change Iced Lemon Tea to $3.50", { message_id: 543 }))).toBe(200);
+    const rows = (await requests()).slice(before);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({ status: "queued", type: "unknown", phase: "prepare", merchant_id: "TEST-MERCHANT-01", message_text: "What were my total sales yesterday?" });
+    expect(Number(rows[0].telegram_user_id)).toBe(OWNER);
+    expect(said).toEqual([
+      { chat_id: OWNER, text: T1(rows[0].request_id), reply_to: 542 },
+      { chat_id: TESTER, text: T1(rows[1].request_id), reply_to: 543 },
+    ]);
+    expect(said[0]!.text).toMatch(/^Received — request REQ-\d{6}\. I am working on it and will reply here\.$/);
+    expect(Number((await db.query("SELECT count(*) AS n FROM mq_bot_messages WHERE kind='ack' AND request_id = ANY($1)", [rows.map((r) => r.request_id)])).rows[0].n)).toBe(2);
+  });
+
+  it("someone not on the allowlist gets the neutral refusal, makes no request, and the attempt is logged", async () => {
+    const before = (await requests()).length, log = (await logged("sender_rejected")).length;
+    expect(await telegram(message(STRANGER, "Show me the sales of Queue Test Cafe"))).toBe(200);
+    expect(said).toEqual([{ chat_id: STRANGER, text: T6, reply_to: undefined }]);
+    expect(said[0]!.text).not.toMatch(/queue|agent|request/i); // nothing about what is behind the bot
+    // Every further message gets the same refusal and is logged; none makes a request.
+    await telegram(message(STRANGER, "hello?"));
+    await telegram(message(STRANGER, "/start"));
+    expect(said.map((x) => x.text)).toEqual([T6, T6, T6]);
+    expect((await requests()).length).toBe(before);
+    const rows = await logged("sender_rejected");
+    expect(rows.length).toBe(log + 3);
+    expect(rows.at(-1)).toMatchObject({ request_id: null, actor: "bot", detail: { telegram_user_id: STRANGER } });
+  });
+
+  it("the same Telegram update delivered twice makes one request and one acknowledgement", async () => {
+    const before = (await requests()).length;
+    const u = message(OWNER, "How many items are sold out right now?");
+    expect(await telegram(u)).toBe(200);
+    expect(await telegram(u)).toBe(200);
+    expect((await requests()).length).toBe(before + 1);
+    expect(said).toHaveLength(1);
+  });
+
+  it("if Telegram cannot be reached for the acknowledgement, the update is asked for again and nothing is lost or doubled", async () => {
+    const before = (await requests()).length;
+    const u = message(OWNER, "Mark Chicken Rice sold out");
+    telegramDown = true;
+    expect(await telegram(u)).toBe(500); // Telegram will send it again
+    expect((await requests()).length).toBe(before + 1); // the request is safe in the queue
+    expect(said).toHaveLength(0);
+    telegramDown = false;
+    // The bot service restarts in between: a new one, nothing remembered.
+    await app.close();
+    app = await build();
+    expect(await telegram(u)).toBe(200);
+    expect((await requests()).length).toBe(before + 1);
+    expect(said).toHaveLength(1);
+    expect(said[0]!.text).toBe(T1((await requests()).at(-1)!.request_id));
+    expect(await telegram(u)).toBe(200);
+    expect(said).toHaveLength(1);
+  });
+
+  it("/start, /help and /status answer allowlisted people and make no request", async () => {
+    const before = (await requests()).length;
+    await telegram(message(TESTER, "/start"));
+    await telegram(message(TESTER, "/help"));
+    await telegram(message(TESTER, "/somethingelse now"));
+    expect(said.map((s) => s.text)).toEqual([T0, HELP, HELP]);
+    said = [];
+    await queue.saveUser({ telegram_user_id: 777, merchant_id: "TEST-MERCHANT-01", role: "merchant", display_name: "New" });
+    await telegram(message(777, "/status"));
+    expect(said[0]!.text).toBe("You have no requests in the last 24 hours.");
+    await telegram(message(777, "Rename Ice Lemon Tea to Iced Lemon Tea, it has been spelled wrongly on the menu for weeks"));
+    await telegram(message(777, "/status@RezeinAssistantBot"));
+    const id = (await requests()).at(-1)!.request_id;
+    expect(said.at(-1)!.text).toBe(`Your requests in the last 24 hours:\n${id} — being worked on — "Rename Ice Lemon Tea to Iced Lemon Tea, it has be…"`);
+    expect((await requests()).length).toBe(before + 1);
+  });
+
+  it("a photo or a voice note is not a request: the person is asked to type", async () => {
+    const before = (await requests()).length;
+    await telegram(message(OWNER, undefined, { message_id: 900 }));
+    expect(said).toEqual([{ chat_id: OWNER, text: TEXT_ONLY, reply_to: 900 }]);
+    expect((await requests()).length).toBe(before);
+    said = [];
+    await telegram(message(STRANGER, undefined)); // the allowlist is checked first, whatever was sent
+    expect(said.map((s) => s.text)).toEqual([T6]);
+  });
+
+  it("the 21st request in an hour is not taken, and the person is told once", async () => {
+    await queue.saveUser({ telegram_user_id: 888, merchant_id: "TEST-MERCHANT-01", role: "merchant", display_name: "Busy" });
+    for (let i = 0; i < 20; i++) await telegram(message(888, `request ${i}`));
+    expect(said).toHaveLength(20);
+    said = [];
+    const before = (await requests()).length;
+    await telegram(message(888, "request 21"));
+    await telegram(message(888, "request 22"));
+    expect(said.map((s) => s.text)).toEqual([LIMIT(20)]);
+    expect((await requests()).length).toBe(before);
+    expect((await logged("rate_limited")).length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("edits, buttons and messages from bots are not requests", async () => {
+    const before = (await requests()).length;
+    expect(await telegram({ update_id: ++update, edited_message: { message_id: 1, chat: { id: OWNER, type: "private" }, from: { id: OWNER }, text: "changed my mind" } })).toBe(200);
+    expect(await telegram({ update_id: ++update, message: { message_id: 2, chat: { id: OWNER, type: "private" }, from: { id: 4242, is_bot: true }, text: "I am a bot" } })).toBe(200);
+    expect(await telegram({ update_id: ++update })).toBe(200);
+    expect((await requests()).length).toBe(before);
+    expect(said).toHaveLength(0);
+  });
+
+  it("only Telegram, with the bot's secret, can deliver messages", async () => {
+    const before = (await requests()).length, fails = (await logged("auth_failed")).length;
+    expect(await telegram(message(OWNER, "Change everything"), "wrong".repeat(8))).toBe(401);
+    expect(await telegram(message(OWNER, "Change everything"), "")).toBe(401);
+    expect((await requests()).length).toBe(before);
+    expect(said).toHaveLength(0);
+    expect((await logged("auth_failed")).length).toBe(fails + 2);
+    // The rest of the queue's API still needs its tokens.
+    expect((await app.inject({ method: "GET", url: "/queue/requests?status=queued" })).statusCode).toBe(401);
+  });
+
+  it("the queue bot must be a bot of its own, never the shops' shared bot", () => {
+    const secret = "w".repeat(32);
+    expect(queueBotSettings({})).toBeNull();
+    expect(queueBotSettings({ QUEUE_TELEGRAM_BOT_TOKEN: "123:abc" })).toBeNull();
+    expect(queueBotSettings({ QUEUE_TELEGRAM_BOT_TOKEN: "123:abc", QUEUE_TELEGRAM_WEBHOOK_SECRET: "short" })).toBeNull();
+    expect(queueBotSettings({ QUEUE_TELEGRAM_BOT_TOKEN: "123:abc", QUEUE_TELEGRAM_WEBHOOK_SECRET: secret, TELEGRAM_BOT_TOKEN: "123:abc" })).toBeNull();
+    expect(queueBotSettings({ QUEUE_TELEGRAM_BOT_TOKEN: "123:abc", QUEUE_TELEGRAM_WEBHOOK_SECRET: secret, TELEGRAM_BOT_TOKEN: "999:zzz" })).toEqual({ token: "123:abc", secret });
+  });
+});
+
+/** The agent's part, played by plain calls with the agent's token (no AI). */
+async function agent(path: string, body: object): Promise<any> {
+  const r = await app.inject({ method: "POST", url: path, headers: { authorization: `Bearer ${AGENT}`, "content-type": "application/json" }, payload: JSON.stringify(body) });
+  return JSON.parse(r.body);
+}
+const claimOf = async (id: string) => (await agent(`/queue/requests/${id}/claim`, { agent_run_id: `run-${++update}` })).claim_token as string;
+const PROPOSAL = {
+  summary: "Change the price of Iced Lemon Tea from $3.20 to $3.50",
+  target: { kind: "item", name: "Iced Lemon Tea" },
+  changes: [{ field: "price", current_value: "3.20", new_value: "3.50", currency: "SGD" }],
+  impact: "Applies to the demo menu immediately after you confirm. No other items are affected.",
+};
+/** A person's new request, through Telegram; returns its number and the Telegram message it came in. */
+async function asks(who: number, text: string): Promise<{ id: string; message_id: number }> {
+  await lookForResults(); // whatever earlier tests left to be said (a proposal that has since expired, say) is said first
+  const message_id = ++messageId;
+  await telegram(message(who, text, { message_id }));
+  const id = (await db.query("SELECT request_id FROM mq_requests WHERE telegram_message_id=$1 AND telegram_user_id=$2 ORDER BY created_at DESC LIMIT 1", [message_id, who])).rows[0].request_id as string;
+  said = []; other = [];
+  return { id, message_id };
+}
+const press = (who: number, data: string, onMessage: number, chat = who) =>
+  telegram({ update_id: ++update, callback_query: { id: `cb${update}`, from: { id: who }, data, message: { message_id: onMessage, chat: { id: chat, type: "private" } } } });
+const buttonsOf = () => other.filter((o) => o.method === "buttons").at(-1)!.body as { message_id: number; parse_mode: string; reply_markup: { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> } };
+const notices = () => other.filter((o) => o.method === "answerCallbackQuery").map((o) => o.body.text as string);
+const statusOf = async (id: string) => (await db.query("SELECT status, phase, merchant_decision FROM mq_requests WHERE request_id=$1", [id])).rows[0];
+
+describe("queue bot: the way back (results, proposals with Confirm / Cancel, questions)", () => {
+  it("an answer in the queue is sent as a reply to the merchant's own message, once, and the request becomes delivered", async () => {
+    const { id, message_id } = await asks(OWNER, "What were my total sales yesterday?");
+    expect(await lookForResults()).toBe(0); // nothing in the queue to say yet: the bot stays quiet
+    expect(said).toHaveLength(0);
+    await agent(`/queue/requests/${id}/result`, { claim_token: await claimOf(id), outcome: "done", result: { text: "Yesterday (20 Dec 2026) your total sales were S$412.30 from 38 orders." } });
+    expect(await lookForResults()).toBe(1);
+    expect(said).toEqual([{ chat_id: OWNER, text: `Request ${id} — Yesterday (20 Dec 2026) your total sales were S$412.30 from 38 orders.`, reply_to: message_id }]);
+    expect((await statusOf(id)).status).toBe("delivered");
+    expect(await lookForResults()).toBe(0);
+    expect(said).toHaveLength(1);
+  });
+
+  it("a proposal arrives with Confirm and Cancel; Confirm sends it on to be carried out, and the result says it was checked", async () => {
+    const { id, message_id } = await asks(OWNER, "Change Iced Lemon Tea to $3.50");
+    await agent(`/queue/requests/${id}/proposal`, { claim_token: await claimOf(id), proposal: PROPOSAL });
+    await lookForResults();
+    expect(said).toEqual([{ chat_id: OWNER, reply_to: message_id, text: `Request ${id} — please confirm this change:\n<b>Change the price of Iced Lemon Tea from $3.20 to $3.50.</b>\nImpact: Applies to the demo menu immediately after you confirm. No other items are affected.\nThis confirmation expires in 30 minutes.` }]);
+    const b = buttonsOf();
+    expect(b.parse_mode).toBe("HTML");
+    expect(b.reply_markup.inline_keyboard[0]!.map((x) => x.text)).toEqual(["Confirm", "Cancel"]);
+    expect((await statusOf(id)).status).toBe("awaiting_confirmation"); // sent, and still waiting for the decision
+    said = []; other = [];
+
+    await press(OWNER, b.reply_markup.inline_keyboard[0]![0]!.callback_data, b.message_id);
+    expect(await statusOf(id)).toEqual({ status: "queued", phase: "execute", merchant_decision: "confirmed" });
+    expect(notices()).toEqual(["Confirmed"]);
+    expect(said).toEqual([{ chat_id: OWNER, text: CONFIRMED(id), reply_to: message_id }]);
+    expect(other.some((o) => o.method === "editMessageReplyMarkup" && o.body.message_id === b.message_id)).toBe(true); // the buttons are gone
+    // A second tap changes nothing and says nothing more in the chat.
+    await press(OWNER, b.reply_markup.inline_keyboard[0]![0]!.callback_data, b.message_id);
+    expect(notices().at(-1)).toBe("Already recorded.");
+    expect(said).toHaveLength(1);
+    said = [];
+
+    await agent(`/queue/requests/${id}/result`, { claim_token: await claimOf(id), outcome: "done", result: { text: "Done — Iced Lemon Tea is now $3.50 (was $3.20).", before: { price: "3.20" }, after: { price: "3.50" }, verified: true, error: null } });
+    await lookForResults();
+    expect(said).toEqual([{ chat_id: OWNER, text: `Request ${id} — done. Iced Lemon Tea is now $3.50 (was $3.20). This has been checked and verified.`, reply_to: message_id }]);
+    expect((await statusOf(id)).status).toBe("delivered");
+    expect((await queue.audit(id)).map((a) => `${a.actor}:${a.event}`)).toEqual(["bot:created", "agent:claimed", "agent:proposal", "bot:notified", "merchant:confirmed", "bot:decision_ignored", "agent:claimed", "agent:done", "bot:delivered"]);
+  });
+
+  it("Cancel: nothing is changed, the merchant is told at once, and a later Confirm does nothing", async () => {
+    const { id, message_id } = await asks(TESTER, "Mark Chicken Rice sold out");
+    await agent(`/queue/requests/${id}/proposal`, { claim_token: await claimOf(id), proposal: PROPOSAL });
+    await lookForResults();
+    const b = buttonsOf(); said = [];
+    await press(TESTER, b.reply_markup.inline_keyboard[0]![1]!.callback_data, b.message_id);
+    expect(said).toEqual([{ chat_id: TESTER, text: T4(id), reply_to: message_id }]);
+    expect(await statusOf(id)).toMatchObject({ status: "cancelled", merchant_decision: "cancelled" });
+    await press(TESTER, b.reply_markup.inline_keyboard[0]![0]!.callback_data, b.message_id);
+    expect(await statusOf(id)).toMatchObject({ status: "cancelled" });
+    await lookForResults();
+    expect(said).toHaveLength(1); // told once
+  });
+
+  it("no decision in 30 minutes: Confirm is refused, the merchant is told it expired, and it can never be carried out", async () => {
+    const { id, message_id } = await asks(OWNER, "Change Mushroom Soup to $6");
+    await agent(`/queue/requests/${id}/proposal`, { claim_token: await claimOf(id), proposal: PROPOSAL });
+    await lookForResults();
+    const b = buttonsOf(); said = []; other = [];
+    clock += 31 * 60_000;
+    await press(OWNER, b.reply_markup.inline_keyboard[0]![0]!.callback_data, b.message_id);
+    expect(notices()).toEqual(["This confirmation has expired. Nothing was changed."]);
+    expect(await statusOf(id)).toMatchObject({ status: "expired", merchant_decision: "none" });
+    await lookForResults();
+    expect(said).toEqual([{ chat_id: OWNER, text: T5(id), reply_to: message_id }]);
+    expect((await agent(`/queue/requests/${id}/claim`, { agent_run_id: "late" })).error).toBe("already_claimed");
+  });
+
+  it("someone else pressing Confirm is refused and nothing changes", async () => {
+    const { id } = await asks(OWNER, "Change Iced Lemon Tea to $3.60");
+    await agent(`/queue/requests/${id}/proposal`, { claim_token: await claimOf(id), proposal: PROPOSAL });
+    await lookForResults();
+    const b = buttonsOf(); said = []; other = [];
+    for (const who of [STRANGER, TESTER]) await press(who, b.reply_markup.inline_keyboard[0]![0]!.callback_data, b.message_id, OWNER);
+    expect(notices()).toEqual(["Only the person who asked, or the shop's owner, can decide on this.", "Only the person who asked, or the shop's owner, can decide on this."]);
+    expect((await statusOf(id)).status).toBe("awaiting_confirmation");
+    expect(other.some((o) => o.method === "editMessageReplyMarkup")).toBe(false); // the buttons stay for the person they are for
+    expect(said).toHaveLength(0);
+    await press(OWNER, "mq:c:REQ-999999:1", b.message_id);
+    await press(OWNER, "something else", b.message_id);
+    expect((await statusOf(id)).status).toBe("awaiting_confirmation");
+  });
+
+  it("the agent's question is relayed; the merchant's reply joins the same request and work goes on", async () => {
+    const { id, message_id } = await asks(OWNER, "Change the price");
+    await agent(`/queue/requests/${id}/result`, { claim_token: await claimOf(id), outcome: "needs_info", result: { text: "Which item, and what should the new price be?" } });
+    await lookForResults();
+    expect(said).toEqual([{ chat_id: OWNER, text: T7(id, "Which item, and what should the new price be?"), reply_to: message_id }]);
+    const question = nextMessageId; said = [];
+    const before = Number((await db.query("SELECT count(*) AS n FROM mq_requests")).rows[0].n);
+    const answer = message(OWNER, "Iced Lemon Tea, $3.50");
+    (answer.message as any).reply_to_message = { message_id: question };
+    await telegram(answer);
+    await telegram(answer); // delivered twice by Telegram
+    expect(Number((await db.query("SELECT count(*) AS n FROM mq_requests")).rows[0].n)).toBe(before); // no new request
+    const row = (await db.query("SELECT status, phase, followups FROM mq_requests WHERE request_id=$1", [id])).rows[0];
+    expect(row).toMatchObject({ status: "queued", phase: "prepare" });
+    expect(row.followups.map((f: any) => f.text)).toEqual(["Iced Lemon Tea, $3.50"]);
+    expect(said).toEqual([{ chat_id: OWNER, text: T1(id), reply_to: answer.message.message_id }]);
+  });
+
+  it("a merchant's answer that Telegram has to deliver again (the acknowledgement could not be sent) is still one answer, not a new request", async () => {
+    const { id } = await asks(TESTER, "Change the price");
+    await agent(`/queue/requests/${id}/result`, { claim_token: await claimOf(id), outcome: "needs_info", result: { text: "Which item?" } });
+    await lookForResults(); said = [];
+    const before = Number((await db.query("SELECT count(*) AS n FROM mq_requests")).rows[0].n);
+    const answer = message(TESTER, "Kopi, to $2");
+    telegramDown = true;
+    expect(await telegram(answer)).toBe(500);
+    telegramDown = false;
+    expect(await telegram(answer)).toBe(200);
+    expect(Number((await db.query("SELECT count(*) AS n FROM mq_requests")).rows[0].n)).toBe(before);
+    expect((await db.query("SELECT followups FROM mq_requests WHERE request_id=$1", [id])).rows[0].followups).toHaveLength(1);
+    expect(said).toEqual([{ chat_id: TESTER, text: T1(id), reply_to: answer.message.message_id }]);
+  });
+
+  it("with one question open, the next plain message answers it; with two open, the merchant is asked to reply to the one meant", async () => {
+    await queue.saveUser({ telegram_user_id: 6060, merchant_id: "TEST-MERCHANT-01", role: "merchant", display_name: "Asker" });
+    const a = await asks(6060, "Change the price");
+    const b = await asks(6060, "Rename it");
+    await agent(`/queue/requests/${a.id}/result`, { claim_token: await claimOf(a.id), outcome: "needs_info", result: { text: "Which item?" } });
+    await agent(`/queue/requests/${b.id}/result`, { claim_token: await claimOf(b.id), outcome: "needs_info", result: { text: "Rename which item, to what?" } });
+    await lookForResults(); said = [];
+    const before = Number((await db.query("SELECT count(*) AS n FROM mq_requests")).rows[0].n);
+    await telegram(message(6060, "Iced Lemon Tea"));
+    expect(said.map((x) => x.text)).toEqual([WHICH([a.id, b.id])]);
+    expect((await statusOf(a.id)).status).toBe("needs_info");
+    // Replying to the merchant's own first message also says which request is meant.
+    const reply = message(6060, "Iced Lemon Tea, to $3.50");
+    (reply.message as any).reply_to_message = { message_id: a.message_id };
+    await telegram(reply);
+    expect((await statusOf(a.id)).status).toBe("queued");
+    said = [];
+    await telegram(message(6060, "Ice Lemon Tea to Iced Lemon Tea")); // one question left open: this answers it
+    expect((await statusOf(b.id)).status).toBe("queued");
+    expect(said.map((x) => x.text)).toEqual([T1(b.id)]);
+    expect(Number((await db.query("SELECT count(*) AS n FROM mq_requests")).rows[0].n)).toBe(before);
+    // Nothing open any more: the next message is a new request.
+    await telegram(message(6060, "How many items are sold out?"));
+    expect(Number((await db.query("SELECT count(*) AS n FROM mq_requests")).rows[0].n)).toBe(before + 1);
+  });
+
+  it("the buttons of an earlier summary can never confirm a later, different one", async () => {
+    const { id } = await asks(OWNER, "Change Iced Lemon Tea to $3.50");
+    await agent(`/queue/requests/${id}/proposal`, { claim_token: await claimOf(id), proposal: PROPOSAL });
+    await lookForResults();
+    const old = buttonsOf();
+    await press(OWNER, old.reply_markup.inline_keyboard[0]![0]!.callback_data, old.message_id);
+    // The price had changed meanwhile: the agent asks, the merchant answers, and a new summary is made.
+    await agent(`/queue/requests/${id}/result`, { claim_token: await claimOf(id), outcome: "needs_info", result: { text: "The price is now $3.30, not $3.20. Do you still want $3.50?", error: "stale_proposal" } });
+    await lookForResults();
+    await telegram(message(OWNER, "Yes"));
+    await agent(`/queue/requests/${id}/proposal`, { claim_token: await claimOf(id), proposal: { ...PROPOSAL, summary: "Change the price of Iced Lemon Tea from $3.30 to $3.50", changes: [{ field: "price", current_value: "3.30", new_value: "3.50" }] } });
+    await lookForResults();
+    const fresh = buttonsOf(); said = []; other = [];
+    expect(fresh.message_id).not.toBe(old.message_id);
+    await press(OWNER, old.reply_markup.inline_keyboard[0]![0]!.callback_data, old.message_id);
+    expect(notices()).toEqual(["That was an earlier summary. Please use the newest one."]);
+    expect(await statusOf(id)).toMatchObject({ status: "awaiting_confirmation", merchant_decision: "none" });
+    await press(OWNER, fresh.reply_markup.inline_keyboard[0]![0]!.callback_data, fresh.message_id);
+    expect(await statusOf(id)).toMatchObject({ status: "queued", phase: "execute", merchant_decision: "confirmed" });
+  });
+
+  it("a failure is relayed in the agent's own words; 'Nothing was changed' only where a change had been asked for", async () => {
+    const q = await asks(OWNER, "Show me the sales of the shop next door");
+    const c = await asks(OWNER, "Change Iced Lemon Tea to $3.50");
+    await agent(`/queue/requests/${q.id}/result`, { claim_token: await claimOf(q.id), type: "question", outcome: "failed", result: { text: "I can only help with your own shop", error: "out_of_scope" } });
+    await agent(`/queue/requests/${c.id}/result`, { claim_token: await claimOf(c.id), type: "change_request", outcome: "failed", result: { text: "The demo shop could not be reached.", error: "demo_unreachable" } });
+    await lookForResults();
+    expect(said.map((x) => x.text).sort()).toEqual([
+      `Request ${c.id} — I could not complete this. The demo shop could not be reached. Nothing was changed.`,
+      `Request ${q.id} — I could not complete this. I can only help with your own shop.`,
+    ].sort());
+    expect((await statusOf(q.id)).status).toBe("failed");
+    expect(await lookForResults()).toBe(0);
+  });
+
+  it("Telegram down, or a restart between sending and recording: the result still arrives, exactly once", async () => {
+    const { id } = await asks(OWNER, "List the drinks");
+    await agent(`/queue/requests/${id}/result`, { claim_token: await claimOf(id), outcome: "done", result: { text: "Your drinks: Iced Lemon Tea, Kopi, Teh." } });
+    telegramDown = true;
+    expect(await lookForResults()).toBe(0);
+    expect((await statusOf(id)).status).toBe("done"); // still to be delivered
+    telegramDown = false;
+    await app.close();
+    app = await build(); // the bot service restarts
+    expect(await lookForResults()).toBe(1);
+    expect(said).toHaveLength(1);
+    expect((await statusOf(id)).status).toBe("delivered");
+    // Sent and written down, but the server stopped before the queue was told: nothing is sent a second time.
+    const again = await asks(OWNER, "List the mains");
+    await agent(`/queue/requests/${again.id}/result`, { claim_token: await claimOf(again.id), outcome: "done", result: { text: "Your mains: Chicken Rice." } });
+    await db.query("INSERT INTO mq_bot_messages (request_id, kind, seq, telegram_chat_id, telegram_message_id) VALUES ($1,'done',1,$2,9999)", [again.id, OWNER]);
+    expect(await lookForResults()).toBe(1);
+    expect(said).toHaveLength(0);
+    expect((await statusOf(again.id)).status).toBe("delivered");
+  });
+
+  it("a summary always shows from what and to what, even if the agent's sentence does not", () => {
+    const e: any = { request_id: "REQ-000042", confirmation_expires_at: new Date(clock + 60_000).toISOString(), proposal: { summary: "Update the description of Mushroom <Soup>", target: { kind: "item", name: "Mushroom Soup" }, changes: [{ field: "description", current_value: "Creamy", new_value: "Creamy & rich" }], impact: "Shown on the demo menu" } };
+    expect(proposalText(e, new Date(clock))).toBe("Request REQ-000042 — please confirm this change:\n<b>Update the description of Mushroom &lt;Soup&gt;.</b>\ndescription: Creamy → Creamy &amp; rich\nImpact: Shown on the demo menu.\nThis confirmation expires in 1 minute.");
+  });
+});
+
+describe("queue bot: the Phase 1 chat is a group (TengSern, CJ and the bot)", () => {
+  const GROUP = -1001234567890;
+  const inGroup = (who: number, text: string, extra: object = {}) => { const m = message(who, text, extra); (m.message as any).chat = { id: GROUP, type: "supergroup" }; return m; };
+  it("each person's message in the group is their own request, answered in the group; only the right person can confirm", async () => {
+    await lookForResults(); said = []; other = [];
+    const mine = inGroup(OWNER, "Change Iced Lemon Tea to $3.50");
+    await telegram(mine);
+    const id = (await db.query("SELECT request_id FROM mq_requests WHERE telegram_chat_id=$1 ORDER BY created_at DESC LIMIT 1", [GROUP])).rows[0].request_id as string;
+    expect(said).toEqual([{ chat_id: GROUP, text: T1(id), reply_to: mine.message.message_id }]);
+    await agent(`/queue/requests/${id}/proposal`, { claim_token: await claimOf(id), proposal: PROPOSAL });
+    await lookForResults();
+    const b = buttonsOf(); said = []; other = [];
+    await press(TESTER, b.reply_markup.inline_keyboard[0]![0]!.callback_data, b.message_id, GROUP); // a tester is not the requester nor an owner
+    expect((await statusOf(id)).status).toBe("awaiting_confirmation");
+    await press(OWNER, b.reply_markup.inline_keyboard[0]![0]!.callback_data, b.message_id, GROUP);
+    expect(await statusOf(id)).toEqual({ status: "queued", phase: "execute", merchant_decision: "confirmed" });
+    expect(said).toEqual([{ chat_id: GROUP, text: CONFIRMED(id), reply_to: mine.message.message_id }]);
+    said = [];
+    await telegram(inGroup(STRANGER, "what is this group?"));
+    await telegram(inGroup(TESTER, "/status@RezeinTestBot"));
+    expect(said[0]).toMatchObject({ chat_id: GROUP, text: T6 });
+    expect(said[1]!.chat_id).toBe(GROUP);
+    expect(said[1]!.text).not.toContain(id); // /status shows a person their own requests, not the other person's
+  });
+});

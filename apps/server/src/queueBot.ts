@@ -1,0 +1,310 @@
+import { timingSafeEqual } from "node:crypto";
+import type { FastifyInstance } from "fastify";
+import type { Db } from "./db/pool.js";
+import type { MerchantQueue, QueueEntry } from "./merchantQueue.js";
+
+/**
+ * The Telegram side of the merchant queue (Developer Brief v1, sections 6.2, 7 and 11): the bot service.
+ *
+ * It is deliberately dumb. It takes a message from Telegram, asks the queue whether the sender is on the allowlist, writes the request
+ * into the queue and says "Received" at once. It holds no AI, decides nothing about what a request means, and never speaks to the agent:
+ * it knows the queue only through the queue's API, with the bot's token, exactly as any other bot service would.
+ * Nothing is kept in memory between messages, so a restart loses nothing: Telegram sends again whatever was not answered, the queue
+ * refuses to make the same request twice, and what the bot has already said is on record (mq_bot_messages).
+ *
+ * Phase 1 uses a bot of its own (QUEUE_TELEGRAM_BOT_TOKEN), separate from the shops' shared Rezein bot.
+ */
+
+interface TgUser { id: number; is_bot?: boolean; first_name?: string; username?: string }
+interface TgMessage { message_id: number; chat: { id: number; type: string }; from?: TgUser; text?: string; reply_to_message?: { message_id: number } }
+export interface QueueTgUpdate { update_id: number; message?: TgMessage; edited_message?: TgMessage; callback_query?: { id: string; from: TgUser; message?: TgMessage; data?: string } }
+/** One call to Telegram's bot API. Rejects when Telegram cannot be reached; resolves with Telegram's own answer otherwise. */
+export type TgCall = (method: string, body: object) => Promise<{ ok?: boolean; result?: { message_id?: number } | boolean; description?: string }>;
+/** One call to the queue's API with the bot's token. */
+export type QueueCall = (method: "GET" | "POST", path: string, body?: object) => Promise<{ status: number; json: any }>;
+
+// The brief's wordings (11.3). They are short on purpose: merchants read them on a phone.
+export const T0 = 'Hello, this is the Rezein Assistant. Tell me what you need in plain words — for example "What were my total sales yesterday?" or "Change Iced Lemon Tea to $3.50". For changes, I will always show you a summary and wait for your confirmation before anything is changed.';
+export const T1 = (id: string) => `Received — request ${id}. I am working on it and will reply here.`;
+export const T6 = "Sorry, this assistant is only available to registered Rezein merchants. Please contact Rezein support if you believe this is a mistake.";
+export const HELP = 'I can answer questions about your shop and make changes for you. Just write what you need, for example "How many items are sold out right now?" or "Mark Chicken Rice sold out". For a change I show you a summary first and wait for you to confirm. Send /status to see your requests of the last 24 hours.';
+export const LIMIT = (n: number) => `You have reached the limit of ${n} requests in an hour, so this one was not taken. Please try again later.`;
+export const TEXT_ONLY = "I can only read text messages for now. Please type what you need.";
+export const UNREADABLE = "I could not take that message. Please send it again as a shorter text.";
+export const WHICH = (ids: string[]) => `Requests ${ids.join(", ")} are each waiting for your answer. Please reply directly to the question you are answering (press and hold the question, then Reply).`;
+export const CONFIRMED = (id: string) => `Request ${id} — confirmed. I am making the change now and will reply here.`;
+export const T4 = (id: string) => `Request ${id} — cancelled. Nothing was changed.`;
+export const T5 = (id: string) => `Request ${id} — the confirmation expired, so nothing was changed. Please send the request again if you still want it.`;
+export const T7 = (id: string, question: string) => `Request ${id} — one question before I proceed: ${question}`;
+
+const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const stop = (s: string) => (/[.!?…]$/.test(s.trim()) ? s.trim() : `${s.trim()}.`);
+/**
+ * T2: the summary the merchant confirms. Everything in it is the agent's proposal as the queue holds it; the bot adds nothing of its own.
+ * If the summary does not itself show a value before and after, that change is listed under it, so "from what, to what" is always there.
+ */
+export function proposalText(e: QueueEntry, now: Date): string {
+  const p = e.proposal!;
+  const minutes = Math.max(1, Math.round((new Date(e.confirmation_expires_at!).getTime() - now.getTime()) / 60_000));
+  const missing = p.changes.filter((c) => !(p.summary.includes(c.current_value) && p.summary.includes(c.new_value)));
+  return [
+    `Request ${e.request_id} — please confirm this change:`,
+    `<b>${esc(stop(p.summary))}</b>`,
+    ...missing.map((c) => `${esc(c.field)}: ${esc(c.current_value || "(empty)")} → ${esc(c.new_value || "(empty)")}`),
+    `Impact: ${esc(stop(p.impact))}`,
+    `This confirmation expires in ${minutes} minute${minutes === 1 ? "" : "s"}.`,
+  ].join("\n");
+}
+/** T3 (a change, done and checked) or the answer to a question: the agent's own words, with the request's number in front. */
+export function doneText(e: QueueEntry): string {
+  const words = (e.result?.text ?? "").trim();
+  if (e.type !== "change_request") return `Request ${e.request_id} — ${words}`;
+  const said = words.replace(/^done\s*[—–:.,-]*\s*/i, "");
+  return `Request ${e.request_id} — done. ${stop(said.charAt(0).toUpperCase() + said.slice(1))}${e.result?.verified ? " This has been checked and verified." : ""}`;
+}
+/** T8: the agent's plain reason. "Nothing was changed" is said only where a change had been asked for. */
+export const failedText = (e: QueueEntry) => `Request ${e.request_id} — I could not complete this. ${stop(e.result?.text ?? "Something went wrong")}${e.type === "change_request" ? " Nothing was changed." : ""}`;
+
+const STATE: Record<QueueEntry["status"], string> = {
+  queued: "being worked on", processing: "being worked on", needs_info: "waiting for your answer", awaiting_confirmation: "waiting for your confirmation",
+  done: "done", delivered: "done", cancelled: "cancelled", expired: "confirmation expired", failed: "could not be completed",
+};
+const short = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+
+export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePerHour: number; now: () => Date }) {
+  /** Says something on Telegram; throws when Telegram did not take it, so that whoever asked can try again. Returns the message's number. */
+  async function say(chatId: number, text: string, replyTo?: number, more: object = {}): Promise<number> {
+    const r = await d.send("sendMessage", { chat_id: chatId, text, ...(replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}), link_preview_options: { is_disabled: true }, ...more });
+    const id = typeof r.result === "object" ? r.result?.message_id : undefined;
+    if (!r.ok || !id) throw new Error(`Telegram did not take the message: ${r.description ?? "no answer"}`);
+    return id;
+  }
+  /** Things that only tidy up (a button's little notice, taking buttons off an old message): tried once, never worth failing over. */
+  const quietly = (method: string, body: object) => d.send(method, body).then(() => undefined, () => undefined);
+  /** Has the bot already sent this for the request? */
+  const sent = async (requestId: string, kind: string, seq = 0) => !!(await d.db.query("SELECT 1 FROM mq_bot_messages WHERE request_id=$1 AND kind=$2 AND seq=$3", [requestId, kind, seq])).rows[0];
+  const record = (requestId: string, kind: string, seq: number, chatId: number, messageId: number) =>
+    d.db.query("INSERT INTO mq_bot_messages (request_id, kind, seq, telegram_chat_id, telegram_message_id) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING", [requestId, kind, seq, chatId, messageId]);
+
+  /** The acknowledgement (T1), once per request, as a reply to the merchant's own message. */
+  async function acknowledge(e: QueueEntry): Promise<void> {
+    if (await sent(e.request_id, "ack")) return;
+    const id = await say(e.telegram_chat_id, T1(e.request_id), e.telegram_message_id);
+    await record(e.request_id, "ack", 0, e.telegram_chat_id, id);
+  }
+
+  /** Takes the Confirm / Cancel buttons off the proposals already sent for a request, so that only the current one can be pressed. */
+  async function closeButtons(requestId: string, beforeSeq: number): Promise<void> {
+    const rows = (await d.db.query("SELECT telegram_chat_id, telegram_message_id FROM mq_bot_messages WHERE request_id=$1 AND kind='awaiting_confirmation' AND seq < $2 AND NOT buttons_off", [requestId, beforeSeq])).rows;
+    for (const r of rows) {
+      await quietly("editMessageReplyMarkup", { chat_id: Number(r.telegram_chat_id), message_id: Number(r.telegram_message_id), reply_markup: { inline_keyboard: [] } });
+      await d.db.query("UPDATE mq_bot_messages SET buttons_off=true WHERE request_id=$1 AND kind='awaiting_confirmation' AND telegram_message_id=$2", [requestId, r.telegram_message_id]);
+    }
+  }
+
+  /**
+   * Tell the merchant what the queue now holds for one request: the proposal to confirm, the agent's question, the result, or that it
+   * was cancelled, expired or could not be done. Sent as a reply to the merchant's own message, then reported to the queue as sent.
+   * What was already sent (before a restart, say) is not sent again, only reported.
+   */
+  async function deliver(e: QueueEntry): Promise<void> {
+    const seq = e.notify_seq;
+    if (!(await sent(e.request_id, e.status, seq))) {
+      const text = e.status === "awaiting_confirmation" ? proposalText(e, d.now()) : e.status === "needs_info" ? T7(e.request_id, e.result?.text ?? "")
+        : e.status === "done" ? doneText(e) : e.status === "failed" ? failedText(e) : e.status === "cancelled" ? T4(e.request_id) : e.status === "expired" ? T5(e.request_id) : null;
+      if (text === null) {
+        // It has already moved on (the merchant answered or confirmed before this look): there is nothing to say for this state, and
+        // whatever comes next has a number of its own. Recorded as dealt with, so it is not looked at again.
+        await d.api("POST", `/queue/requests/${e.request_id}/delivered`, { seq });
+        return;
+      }
+      const buttons = e.status === "awaiting_confirmation"
+        ? { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "Confirm", callback_data: `mq:c:${e.request_id}:${seq}` }, { text: "Cancel", callback_data: `mq:x:${e.request_id}:${seq}` }]] } }
+        : {};
+      await closeButtons(e.request_id, seq);
+      const id = await say(e.telegram_chat_id, text, e.telegram_message_id, buttons);
+      await record(e.request_id, e.status, seq, e.telegram_chat_id, id);
+    }
+    const r = await d.api("POST", `/queue/requests/${e.request_id}/delivered`, { seq });
+    if (r.status !== 200) throw new Error(`queue answered ${r.status} to "delivered" for ${e.request_id}`);
+  }
+
+  let looking = false;
+  /** One look at the queue for anything a merchant has not been told yet (every 10 seconds, brief 10.5). One failure does not hold up the rest. */
+  async function deliverPending(): Promise<number> {
+    if (looking) return 0;
+    looking = true;
+    try {
+      const r = await d.api("GET", "/queue/requests?status=awaiting_delivery");
+      if (r.status !== 200) throw new Error(`queue answered ${r.status} to the look for results`);
+      let n = 0;
+      for (const e of r.json.requests as QueueEntry[]) {
+        try { await deliver(e); n++; } catch (err) { console.error(`[queue bot] ${e.request_id} not delivered yet: ${(err as Error).message}`); }
+      }
+      return n;
+    } finally { looking = false; }
+  }
+
+  /** A press on Confirm or Cancel. The queue decides whether it counts (the person, the state, the expiry, and which proposal it was for). */
+  async function pressed(q: NonNullable<QueueTgUpdate["callback_query"]>): Promise<void> {
+    const m = /^mq:([cx]):(REQ-\d+):(\d+)$/.exec(q.data ?? "");
+    const notice = (text: string, alert = false) => quietly("answerCallbackQuery", { callback_query_id: q.id, text, show_alert: alert });
+    if (!m) return notice("");
+    const decision = m[1] === "c" ? "confirmed" : "cancelled", id = m[2]!, seq = Number(m[3]);
+    const r = await d.api("POST", `/queue/requests/${id}/decision`, { decision, telegram_user_id: q.from.id, seq });
+    if (r.status === 403) return notice("Only the person who asked, or the shop's owner, can decide on this.", true);
+    if (r.status === 404) return notice("I cannot find that request.", true);
+    if (r.status !== 200) throw new Error(`queue answered ${r.status} to a decision on ${id}`);
+    const e = r.json as QueueEntry & { changed: boolean; stale?: boolean };
+    // Whatever came of it, this message's buttons have done their work.
+    if (q.message) {
+      await quietly("editMessageReplyMarkup", { chat_id: q.message.chat.id, message_id: q.message.message_id, reply_markup: { inline_keyboard: [] } });
+      await d.db.query("UPDATE mq_bot_messages SET buttons_off=true WHERE request_id=$1 AND telegram_message_id=$2", [id, q.message.message_id]);
+    }
+    if (!e.changed) return notice(e.stale ? "That was an earlier summary. Please use the newest one." : e.status === "expired" ? "This confirmation has expired. Nothing was changed." : "Already recorded.", e.status === "expired");
+    await notice(decision === "confirmed" ? "Confirmed" : "Cancelled");
+    if (decision === "confirmed") {
+      if (!(await sent(id, "confirmed", seq))) await record(id, "confirmed", seq, e.telegram_chat_id, await say(e.telegram_chat_id, CONFIRMED(id), e.telegram_message_id));
+    } else await deliver(e); // "cancelled, nothing was changed", without waiting for the next look
+  }
+
+  /**
+   * Is this message the merchant's answer to a question the agent asked (7.3)? It is when it replies to that question, or when the
+   * person has exactly one request waiting for an answer. Returns true when the message was dealt with here.
+   */
+  async function answered(m: TgMessage, user: number, text: string): Promise<boolean> {
+    const list = await d.api("GET", `/queue/requests?telegram_user_id=${user}`);
+    if (list.status !== 200) throw new Error(`queue answered ${list.status} to the look for open questions`);
+    const mine = (list.json.requests as QueueEntry[]).filter((e) => e.telegram_chat_id === m.chat.id);
+    const followupAck = async (e: QueueEntry) => { if (!(await sent(e.request_id, "followup_ack", m.message_id))) await record(e.request_id, "followup_ack", m.message_id, m.chat.id, await say(m.chat.id, T1(e.request_id), m.message_id)); };
+    // Telegram delivering the same message again: it is already part of a request, and must not become a new one.
+    const already = mine.find((e) => e.followups.some((f) => f.telegram_message_id === m.message_id));
+    if (already) { await followupAck(already); return true; }
+    const waiting = mine.filter((e) => e.status === "needs_info");
+    if (!waiting.length) return false;
+    let target: QueueEntry | undefined;
+    if (m.reply_to_message) {
+      const of = (await d.db.query("SELECT request_id FROM mq_bot_messages WHERE telegram_chat_id=$1 AND telegram_message_id=$2", [m.chat.id, m.reply_to_message.message_id])).rows[0]?.request_id as string | undefined;
+      target = waiting.find((e) => e.request_id === of || e.telegram_message_id === m.reply_to_message!.message_id);
+      if (!target) return false; // a reply to something else: an ordinary new request
+    } else if (waiting.length === 1) target = waiting[0];
+    else { await say(m.chat.id, WHICH(waiting.map((e) => e.request_id).sort()), m.message_id); return true; }
+    const r = await d.api("POST", `/queue/requests/${target!.request_id}/followup`, { telegram_user_id: user, telegram_message_id: m.message_id, text });
+    if (r.status === 403) return false;
+    if (r.status !== 200) throw new Error(`queue answered ${r.status} to a follow-up on ${target!.request_id}`);
+    await followupAck(target!);
+    return true;
+  }
+
+  /** Not on the allowlist: the neutral refusal, every time, with nothing about what is behind the bot (7.4). The queue has logged the attempt. */
+  const refuse = async (chatId: number, _first?: unknown) => { await say(chatId, T6); };
+
+  /**
+   * One update from Telegram. It throws when something could not be finished (the queue or Telegram did not answer): the caller then
+   * tells Telegram so, and Telegram sends the update again. Doing an update twice is safe.
+   */
+  async function handleUpdate(u: QueueTgUpdate): Promise<void> {
+    if (u.callback_query) return pressed(u.callback_query);
+    const m = u.message;
+    if (!m?.from || m.from.is_bot || !Number.isSafeInteger(u.update_id)) return; // edits, channel posts and the like are not requests
+    const user = m.from.id, chat = m.chat.id;
+    const text = (m.text ?? "").trim();
+    const cmd = text.startsWith("/") ? text.split(/\s+/)[0]!.split("@")[0]!.toLowerCase() : "";
+
+    if (!text || cmd) {
+      // A command, or something that is not text (a photo, a voice note): never a request, but the allowlist is checked all the same.
+      const who = await d.api("POST", "/queue/senders/check", { telegram_user_id: user, telegram_chat_id: chat });
+      if (who.status === 403) return refuse(chat, who.json?.first);
+      if (who.status !== 200) throw new Error(`queue answered ${who.status} to the allowlist check`);
+      if (!text) return void (await say(chat, TEXT_ONLY, m.message_id));
+      if (cmd === "/start") return void (await say(chat, T0));
+      if (cmd === "/status") return void (await say(chat, await statusOf(user)));
+      return void (await say(chat, HELP)); // /help, and any command the bot does not have
+    }
+
+    if (await answered(m, user, text)) return;
+    const r = await d.api("POST", "/queue/requests", { source: "telegram", telegram_user_id: user, telegram_chat_id: chat, telegram_message_id: m.message_id, telegram_update_id: u.update_id, message_text: text });
+    if (r.status === 201 || r.status === 200) return acknowledge(r.json as QueueEntry);
+    if (r.status === 403 && r.json?.error === "not_allowlisted") return refuse(chat, r.json.first);
+    if (r.status === 429) { if (r.json?.first === true) await say(chat, LIMIT(d.ratePerHour), m.message_id); return; }
+    if (r.status === 400) return void (await say(chat, UNREADABLE, m.message_id));
+    throw new Error(`queue answered ${r.status} to a new request`);
+  }
+
+  /** /status: the person's own requests of the last 24 hours, read from the queue. */
+  async function statusOf(user: number): Promise<string> {
+    const r = await d.api("GET", `/queue/requests?telegram_user_id=${user}`);
+    if (r.status !== 200) throw new Error(`queue answered ${r.status} to /status`);
+    const list = (r.json.requests as QueueEntry[]).slice(0, 20);
+    if (!list.length) return "You have no requests in the last 24 hours.";
+    return ["Your requests in the last 24 hours:", ...list.map((e) => `${e.request_id} — ${STATE[e.status]} — "${short(e.message_text.replace(/\s+/g, " "), 50)}"`)].join("\n");
+  }
+
+  return { handleUpdate, deliverPending };
+}
+
+/** The test bot's own settings. Both are needed; with neither, there is no bot and the queue's API runs without one. */
+export function queueBotSettings(env: NodeJS.ProcessEnv): { token: string; secret: string } | null {
+  const token = (env.QUEUE_TELEGRAM_BOT_TOKEN ?? "").trim().replace(/^bot/i, ""), secret = (env.QUEUE_TELEGRAM_WEBHOOK_SECRET ?? "").trim();
+  if (!token || !/^[A-Za-z0-9_-]{24,256}$/.test(secret)) return null;
+  // It must be a bot of its own: pointing the shops' shared bot at this address would take that bot away from every shop.
+  if (token === (env.TELEGRAM_BOT_TOKEN ?? "").trim().replace(/^bot/i, "")) { console.error("[queue bot] QUEUE_TELEGRAM_BOT_TOKEN is the shops' own bot: the queue bot was not started. Make a separate bot in BotFather."); return null; }
+  return { token, secret };
+}
+
+export const telegramCall = (token: string): TgCall => async (method, body) => {
+  const r = await fetch(`https://api.telegram.org/bot${token}/${method}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(10_000) });
+  return (await r.json().catch(() => ({}))) as Awaited<ReturnType<TgCall>>;
+};
+
+/** The address Telegram sends the bot's messages to, added to the queue's application. Telegram proves itself with the secret it was given. */
+export function registerQueueBot(app: FastifyInstance, o: { db: Db; queue: MerchantQueue; botToken: string; secret: string; send: TgCall; now?: () => Date; /** How often results are looked for; 0 for never (tests look by hand). */ everyMs?: number }): { deliverPending: () => Promise<number> } {
+  const api: QueueCall = async (method, path, body) => {
+    const r = await app.inject({ method, url: path, headers: { authorization: `Bearer ${o.botToken}`, ...(body ? { "content-type": "application/json" } : {}) }, payload: body ? JSON.stringify(body) : undefined });
+    let json: unknown = null;
+    try { json = r.body ? JSON.parse(r.body) : null; } catch { /* not JSON: the status says enough */ }
+    return { status: r.statusCode, json };
+  };
+  const bot = createQueueBot({ api, send: o.send, db: o.db, ratePerHour: o.queue.rules.ratePerHour, now: o.now ?? (() => new Date()) });
+  // The bot's own look for results, every 10 seconds (brief 10.5): cheap, local, and what makes a reply prompt once a result exists.
+  const every = o.everyMs ?? 10_000;
+  if (every > 0) {
+    const timer = setInterval(() => { void bot.deliverPending().catch((e) => console.error(`[queue bot] look for results failed: ${(e as Error).message}`)); }, every);
+    timer.unref();
+    app.addHook("onClose", async () => clearInterval(timer));
+  }
+  app.post<{ Body: QueueTgUpdate }>("/queue/telegram/webhook", async (req, reply) => {
+    const got = String(req.headers["x-telegram-bot-api-secret-token"] ?? "");
+    if (got.length !== o.secret.length || !timingSafeEqual(Buffer.from(got), Buffer.from(o.secret))) {
+      await o.queue.authFailed({ path: "/queue/telegram/webhook", method: "POST", ip: req.ip, had_token: !!got });
+      return reply.code(401).send({ error: "unauthorized" });
+    }
+    try {
+      await bot.handleUpdate(req.body ?? ({} as QueueTgUpdate));
+      return { ok: true };
+    } catch (e) {
+      // Telegram sends the update again; the queue makes no second request of it.
+      console.error(`[queue bot] update ${req.body?.update_id ?? "?"} not finished: ${(e as Error).message}`);
+      return reply.code(500).send({ error: "try_again" });
+    }
+  });
+  return { deliverPending: bot.deliverPending };
+}
+
+/** Tell Telegram where to send the test bot's messages, and what its commands are. Safe to repeat on every start. */
+export async function setupQueueBotWebhook(o: { send: TgCall; secret: string; publicUrl: string }, log: (m: string) => void = console.log): Promise<void> {
+  let origin = "";
+  try { origin = new URL(o.publicUrl).origin; } catch { /* no address */ }
+  if (!origin.startsWith("https://")) return log("[queue bot] PUBLIC_URL is not an https address, so the webhook was not set");
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    try {
+      const r = await o.send("setWebhook", { url: `${origin}/queue/telegram/webhook`, secret_token: o.secret, allowed_updates: ["message", "callback_query"] });
+      if (!r.ok) return log(`[queue bot] webhook was refused: ${r.description ?? "unknown error"}`);
+      await o.send("setMyCommands", { commands: [{ command: "start", description: "What this assistant does" }, { command: "status", description: "Your requests of the last 24 hours" }, { command: "help", description: "How to ask" }] }).catch(() => undefined);
+      return log(`[queue bot] webhook set to ${origin}/queue/telegram/webhook`);
+    } catch (e) {
+      log(`[queue bot] webhook attempt ${attempt} failed: ${(e as Error).message}`);
+      if (attempt < 5) await new Promise((ok) => setTimeout(ok, attempt * 4000));
+    }
+  }
+}

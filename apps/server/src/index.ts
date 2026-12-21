@@ -18,6 +18,8 @@ import { PrintStore } from "./print.js";
 import { createPool, migrate, waitForDatabase } from "./db/pool.js";
 import { PgEventStore } from "./pgStore.js";
 import { loadSettings } from "./settings.js";
+import { MerchantQueue, buildQueueApp, queueTokens, queueRules } from "./merchantQueue.js";
+import { queueBotSettings, registerQueueBot, setupQueueBotWebhook, telegramCall } from "./queueBot.js";
 import { JsonFileEventStore, type EventStore } from "./store.js";
 import { SHOP_BASE_HEADER, cleanHost, dispatcher, emptyCatalog, listMerchants, type BrandRoute, type Handler, type Merchant } from "./tenants.js";
 
@@ -209,7 +211,22 @@ const bring = async (m: Merchant) => {
   }
 };
 if (db) for (const m of (await listMerchants(db)).filter((x) => x.active && x.id !== first.id)) await bring(m);
-createServer(dispatcher(apps, (req, res) => firstApp.routing(req, res), trustProxy, brands, companySite)).listen(port, "0.0.0.0", () => firstApp.log.info(`listening on ${port} for ${running.size + 1} merchant${running.size ? "s" : ""}`));
+// The Telegram merchant queue's API (merchantQueue.ts) belongs to no shop. It is served only when both of its tokens are set
+// (QUEUE_BOT_TOKEN, QUEUE_AGENT_TOKEN). Only /queue/requests, /queue/senders and /queue/telegram are its own: /queue alone is a staff screen of the shops.
+const queueKeys = db ? queueTokens(process.env) : null;
+const merchantQueue = db && queueKeys ? new MerchantQueue(db, { rules: queueRules(process.env) }) : null;
+// Its Telegram bot is a bot of its own (QUEUE_TELEGRAM_BOT_TOKEN, QUEUE_TELEGRAM_WEBHOOK_SECRET; queueBot.ts), not the shops' shared bot.
+const queueBot = merchantQueue ? queueBotSettings(process.env) : null;
+const queueSend = queueBot ? telegramCall(queueBot.token) : null;
+const queueApp = db && merchantQueue && queueKeys
+  ? await buildQueueApp({ queue: merchantQueue, tokens: queueKeys, trustProxy, before: queueBot && queueSend ? (a) => { registerQueueBot(a, { db, queue: merchantQueue, botToken: queueKeys.bot, secret: queueBot.secret, send: queueSend }); } : undefined })
+  : null;
+if (queueApp) { await queueApp.ready(); firstApp.log.info(`merchant queue API on /queue/requests${queueBot ? ", with its Telegram bot" : ""}`); }
+if (queueApp && queueBot && queueSend) void setupQueueBotWebhook({ send: queueSend, secret: queueBot.secret, publicUrl: process.env.PUBLIC_URL ?? "" });
+// A proposal nobody confirmed in time expires by itself, whether or not anyone is asking the queue just then.
+if (merchantQueue) setInterval(() => { void merchantQueue.sweep().catch(() => undefined); }, 30_000).unref();
+const toShops = dispatcher(apps, (req, res) => firstApp.routing(req, res), trustProxy, brands, companySite);
+createServer((req, res) => (queueApp && /^\/queue\/(requests|senders|telegram)(\/|\?|$)/.test(req.url ?? "") ? queueApp.routing(req, res) : toShops(req, res))).listen(port, "0.0.0.0", () => firstApp.log.info(`listening on ${port} for ${running.size + 1} merchant${running.size ? "s" : ""}`));
 // A merchant added while the server runs is picked up within a minute.
 if (db) setInterval(() => { void listMerchants(db).then(async (list) => { for (const m of list) if (m.active && m.id !== first.id && !running.has(m.id)) await bring(m); }).catch(() => undefined); }, 60_000).unref();
 // If the Telegram bot is set up, tell Telegram where to send messages. Safe to repeat on every start.

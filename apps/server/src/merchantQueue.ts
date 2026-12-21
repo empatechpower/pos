@@ -1,0 +1,556 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
+import type pg from "pg";
+import type { Db } from "./db/pool.js";
+
+/**
+ * The Telegram merchant queue and its API (Developer Brief v1, 21 Dec 2026, sections 8 to 10).
+ *
+ * A merchant's request waits here until the company's AI agent collects it, and the agent's answer waits here until the bot delivers it.
+ * The bot and the agent never speak to each other: everything passes through this queue, so a restart of either loses nothing.
+ * Two clients, two tokens, two sets of rights (10.2): the bot may create requests and record what the merchant decided; the agent may
+ * claim requests and write proposals and results. Neither can do the other's part, so a change is only ever carried out when a
+ * bot-recorded Confirm and an agent's claim are both on the entry.
+ */
+
+export type QueueClient = "bot" | "agent";
+export type QueueStatus = "queued" | "processing" | "done" | "needs_info" | "awaiting_confirmation" | "cancelled" | "expired" | "failed" | "delivered";
+type Actor = "bot" | "watcher" | "agent" | "merchant" | "system";
+
+export interface QueueRules {
+  confirmMinutes: number; // how long a proposal waits for Confirm (O4)
+  stuckMinutes: number; // "processing" for longer than this is stuck (O7)
+  maxAttempts: number; // processing attempts per request (15.5)
+  ratePerHour: number; // requests per user per hour (O8)
+}
+export const DEFAULT_RULES: QueueRules = { confirmMinutes: 30, stuckMinutes: 15, maxAttempts: 3, ratePerHour: 20 };
+
+export interface QueueEntry {
+  request_id: string;
+  source: "telegram";
+  merchant_id: string;
+  telegram_user_id: number;
+  telegram_chat_id: number;
+  telegram_message_id: number;
+  telegram_update_id: number;
+  type: "question" | "change_request" | "unknown";
+  phase: "prepare" | "execute";
+  status: QueueStatus;
+  message_text: string;
+  followups: Array<{ at: string; telegram_message_id: number; text: string }>;
+  proposal: Proposal | null;
+  merchant_decision: "none" | "confirmed" | "cancelled";
+  confirmation_expires_at: string | null;
+  result: Result | null;
+  claimed_at: string | null;
+  attempts: number;
+  created_at: string;
+  updated_at: string;
+  delivered_at: string | null;
+  /** Raised for every state the merchant must see; the bot sends it and reports the number back. */
+  notify_seq: number;
+  notified_seq: number;
+  /** Only in the agent's list: in "processing" for longer than the stuck time. */
+  stuck?: boolean;
+}
+export interface Proposal {
+  summary: string;
+  target: { kind: string; name: string; rezein_ref?: string };
+  changes: Array<{ field: string; current_value: string; new_value: string; currency?: string }>;
+  impact: string;
+}
+export interface Result { text: string; before?: Record<string, unknown> | null; after?: Record<string, unknown> | null; verified?: boolean; error?: string | null }
+
+/** A refusal the API answers with: an HTTP status and a short code. */
+export class QueueError extends Error {
+  constructor(public http: number, public code: string, public extra: Record<string, unknown> = {}) { super(code); }
+}
+
+/**
+ * The two rules the brief calls adjustable (15.5 "configurable"; TC-08 allows a 2-minute expiry for that one test), read from the
+ * server's settings: QUEUE_CONFIRM_MINUTES and QUEUE_RATE_PER_HOUR. Unset or unreadable means the brief's own value (30 and 20).
+ */
+export function queueRules(env: Record<string, string | undefined>): Partial<QueueRules> {
+  const n = (v: string | undefined, max: number) => { const x = Number((v ?? "").trim()); return (v ?? "").trim() && Number.isInteger(x) && x >= 1 && x <= max ? x : undefined; };
+  const confirmMinutes = n(env.QUEUE_CONFIRM_MINUTES, 30), ratePerHour = n(env.QUEUE_RATE_PER_HOUR, 20);
+  return { ...(confirmMinutes ? { confirmMinutes } : {}), ...(ratePerHour ? { ratePerHour } : {}) };
+}
+
+const iso = (v: unknown) => (v ? new Date(v as string | Date).toISOString() : null);
+function entryOf(r: Record<string, unknown>): QueueEntry {
+  return {
+    request_id: r.request_id as string, source: "telegram", merchant_id: r.merchant_id as string,
+    telegram_user_id: Number(r.telegram_user_id), telegram_chat_id: Number(r.telegram_chat_id), telegram_message_id: Number(r.telegram_message_id), telegram_update_id: Number(r.telegram_update_id),
+    type: r.type as QueueEntry["type"], phase: r.phase as QueueEntry["phase"], status: r.status as QueueStatus,
+    message_text: r.message_text as string, followups: (r.followups ?? []) as QueueEntry["followups"], proposal: (r.proposal ?? null) as Proposal | null,
+    merchant_decision: r.merchant_decision as QueueEntry["merchant_decision"], confirmation_expires_at: iso(r.confirmation_expires_at), result: (r.result ?? null) as Result | null,
+    claimed_at: iso(r.claimed_at), attempts: Number(r.attempts), created_at: iso(r.created_at)!, updated_at: iso(r.updated_at)!, delivered_at: iso(r.delivered_at),
+    notify_seq: Number(r.notify_seq), notified_seq: Number(r.notified_seq),
+  }; // the claim token is never part of what is read back: it is given once, to the run that claimed
+}
+
+const text = (v: unknown, max: number): string | null => (typeof v === "string" && v.trim() && v.length <= max ? v : null);
+const whole = (v: unknown): number | null => (typeof v === "number" && Number.isSafeInteger(v) ? v : null);
+
+/** A proposal must say what changes, from what, to what, and the impact (brief 8.4, 13.2); anything less is not a proposal. */
+function proposalOf(v: unknown): Proposal | null {
+  const p = v as Partial<Proposal> | null;
+  if (!p || typeof p !== "object") return null;
+  const summary = text(p.summary, 500), impact = text(p.impact, 500), kind = text(p.target?.kind, 40), name = text(p.target?.name, 200);
+  if (!summary || !impact || !kind || !name || !Array.isArray(p.changes) || !p.changes.length || p.changes.length > 20) return null;
+  const changes: Proposal["changes"] = [];
+  for (const c of p.changes) {
+    const field = text(c?.field, 60);
+    if (!field || typeof c.current_value !== "string" || typeof c.new_value !== "string" || c.current_value.length > 2000 || c.new_value.length > 2000) return null;
+    changes.push({ field, current_value: c.current_value, new_value: c.new_value, ...(text(c.currency, 8) ? { currency: c.currency } : {}) });
+  }
+  const ref = text(p.target?.rezein_ref, 200);
+  return { summary, target: { kind, name, ...(ref ? { rezein_ref: ref } : {}) }, changes, impact };
+}
+
+const plain = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+
+export class MerchantQueue {
+  readonly rules: QueueRules;
+  private now: () => Date;
+  constructor(private db: Db, o: { rules?: Partial<QueueRules>; now?: () => Date } = {}) {
+    this.rules = { ...DEFAULT_RULES, ...o.rules };
+    this.now = o.now ?? (() => new Date());
+  }
+
+  private async tx<T>(work: (c: pg.PoolClient) => Promise<T>): Promise<T> {
+    const c = await this.db.connect();
+    try {
+      await c.query("BEGIN");
+      const out = await work(c);
+      await c.query("COMMIT");
+      return out;
+    } catch (e) {
+      await c.query("ROLLBACK").catch(() => undefined);
+      throw e;
+    } finally { c.release(); }
+  }
+
+  /** One row in the audit log. Written by the server for every write; clients never write it themselves (10.1). */
+  private log(c: pg.PoolClient | Db, requestId: string | null, actor: Actor, event: string, detail: Record<string, unknown> = {}) {
+    return c.query("INSERT INTO mq_audit_log (request_id, at, actor, event, detail) VALUES ($1,$2,$3,$4,$5)", [requestId, this.now(), actor, event, JSON.stringify(detail)]);
+  }
+  /** A refusal is written down before it is answered, outside the work it stopped (which is rolled back). */
+  private async refuse(requestId: string | null, actor: Actor, event: string, detail: Record<string, unknown>, http: number, code: string, extra: Record<string, unknown> = {}): Promise<never> {
+    await this.log(this.db, requestId, actor, event, detail);
+    throw new QueueError(http, code, extra);
+  }
+
+  private async locked(c: pg.PoolClient, id: string): Promise<Record<string, unknown>> {
+    const r = (await c.query("SELECT * FROM mq_requests WHERE request_id=$1 FOR UPDATE", [id])).rows[0];
+    if (!r) throw new QueueError(404, "not_found");
+    return r;
+  }
+  private stuckBefore(): Date { return new Date(this.now().getTime() - this.rules.stuckMinutes * 60_000); }
+
+  // ---- setting up (the command line; never the API) ----
+
+  async saveMerchant(m: { merchant_id: string; display_name: string; rezein_ref: string }): Promise<void> {
+    await this.db.query("INSERT INTO mq_merchants (merchant_id, display_name, rezein_ref) VALUES ($1,$2,$3) ON CONFLICT (merchant_id) DO UPDATE SET display_name=excluded.display_name, rezein_ref=excluded.rezein_ref", [m.merchant_id, m.display_name, m.rezein_ref]);
+    await this.log(this.db, null, "system", "merchant_saved", m);
+  }
+  async saveUser(u: { telegram_user_id: number; merchant_id: string; role: "merchant" | "tester" | "owner"; display_name: string; active?: boolean }): Promise<void> {
+    await this.db.query("INSERT INTO mq_allowed_users (telegram_user_id, merchant_id, role, display_name, active) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (telegram_user_id) DO UPDATE SET merchant_id=excluded.merchant_id, role=excluded.role, display_name=excluded.display_name, active=excluded.active", [u.telegram_user_id, u.merchant_id, u.role, u.display_name, u.active ?? true]);
+    await this.log(this.db, null, "system", "user_saved", { ...u, active: u.active ?? true });
+  }
+  async listMerchants() { return (await this.db.query("SELECT merchant_id, display_name, environment, rezein_ref FROM mq_merchants ORDER BY merchant_id")).rows; }
+  async listUsers() { return (await this.db.query("SELECT telegram_user_id, merchant_id, role, display_name, active FROM mq_allowed_users ORDER BY merchant_id, display_name")).rows.map((r) => ({ ...r, telegram_user_id: Number(r.telegram_user_id) })); }
+  /** The allowlist entry of a Telegram account, if it is on the list and active. */
+  async allowedUser(telegramUserId: number): Promise<{ merchant_id: string; role: string; display_name: string } | null> {
+    return (await this.db.query("SELECT u.merchant_id, u.role, u.display_name FROM mq_allowed_users u JOIN mq_merchants m ON m.merchant_id=u.merchant_id AND m.environment='demo' WHERE u.telegram_user_id=$1 AND u.active", [telegramUserId])).rows[0] ?? null;
+  }
+
+  // ---- the bot's part ----
+
+  /**
+   * Is this Telegram account on the allowlist? Asked for every message, command or button before anything else is done. Someone who is
+   * not gets no request and no hint of what is behind the bot; the attempt is written down (7.4). `first` tells the bot whether this
+   * person has already been told so in the last hour, so that it answers once and not for every message.
+   */
+  async checkSender(b: Record<string, unknown>): Promise<{ merchant_id: string; role: string; display_name: string }> {
+    const user = whole(b.telegram_user_id), chat = whole(b.telegram_chat_id);
+    if (user === null) throw new QueueError(400, "bad_request");
+    const allowed = await this.allowedUser(user);
+    if (allowed) return allowed;
+    const told = Number((await this.db.query("SELECT count(*) AS n FROM mq_audit_log WHERE event='sender_rejected' AND at > $2 AND (detail->>'telegram_user_id')::bigint = $1", [user, new Date(this.now().getTime() - 3_600_000)])).rows[0].n);
+    return this.refuse(null, "bot", "sender_rejected", { telegram_user_id: user, telegram_chat_id: chat }, 403, "not_allowlisted", { first: told === 0 });
+  }
+
+  /**
+   * A new request (intake). The merchant it belongs to is the sender's allowlist binding and nothing else (15.1): a merchant_id sent
+   * along must agree with it. The same Telegram update a second time returns the entry it made the first time and creates nothing (10.4).
+   */
+  async create(b: Record<string, unknown>): Promise<{ entry: QueueEntry; created: boolean }> {
+    const user = whole(b.telegram_user_id), chat = whole(b.telegram_chat_id), message = whole(b.telegram_message_id), update = whole(b.telegram_update_id);
+    const words = text(b.message_text, 4096); // Telegram's own limit for one message
+    if (user === null || chat === null || message === null || update === null || !words) throw new QueueError(400, "bad_request");
+    if (b.source !== undefined && b.source !== "telegram") throw new QueueError(400, "bad_source");
+    const existing = (await this.db.query("SELECT * FROM mq_requests WHERE telegram_update_id=$1", [update])).rows[0];
+    if (existing) {
+      await this.log(this.db, existing.request_id as string, "bot", "duplicate_ignored", { telegram_update_id: update });
+      return { entry: entryOf(existing), created: false };
+    }
+    const allowed = await this.checkSender({ telegram_user_id: user, telegram_chat_id: chat });
+    if (b.merchant_id !== undefined && b.merchant_id !== allowed.merchant_id) return this.refuse(null, "bot", "merchant_mismatch", { telegram_user_id: user, sent: String(b.merchant_id).slice(0, 80), bound: allowed.merchant_id }, 403, "merchant_mismatch");
+    const hourAgo = new Date(this.now().getTime() - 3_600_000);
+    const recent = Number((await this.db.query("SELECT count(*) AS n FROM mq_requests WHERE telegram_user_id=$1 AND created_at > $2", [user, hourAgo])).rows[0].n);
+    if (recent >= this.rules.ratePerHour) {
+      // The bot tells the person once, not for every message over the limit.
+      const told = Number((await this.db.query("SELECT count(*) AS n FROM mq_audit_log WHERE event='rate_limited' AND at > $2 AND (detail->>'telegram_user_id')::bigint = $1", [user, hourAgo])).rows[0].n);
+      return this.refuse(null, "bot", "rate_limited", { telegram_user_id: user, in_last_hour: recent, limit: this.rules.ratePerHour }, 429, "rate_limited", { first: told === 0 });
+    }
+    try {
+      return await this.tx(async (c) => {
+        const at = this.now();
+        const n = Number((await c.query("SELECT nextval('mq_request_seq') AS n")).rows[0].n);
+        const id = `REQ-${String(n).padStart(6, "0")}`;
+        const row = (await c.query(
+          "INSERT INTO mq_requests (request_id, merchant_id, telegram_user_id, telegram_chat_id, telegram_message_id, telegram_update_id, message_text, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8) RETURNING *",
+          [id, allowed.merchant_id, user, chat, message, update, words, at])).rows[0];
+        await this.log(c, id, "bot", "created", { merchant_id: allowed.merchant_id, telegram_user_id: user, by: allowed.display_name });
+        return { entry: entryOf(row), created: true };
+      });
+    } catch (e) {
+      if ((e as { code?: string }).code !== "23505") throw e;
+      // The same update arrived twice at the same moment: the other one made the entry.
+      const row = (await this.db.query("SELECT * FROM mq_requests WHERE telegram_update_id=$1", [update])).rows[0];
+      if (!row) throw e;
+      await this.log(this.db, row.request_id as string, "bot", "duplicate_ignored", { telegram_update_id: update });
+      return { entry: entryOf(row), created: false };
+    }
+  }
+
+  /** May this Telegram account decide on, or add to, this request? Its sender, or another active merchant/owner of the same merchant (15.2). */
+  private async mayActOn(c: pg.PoolClient, row: Record<string, unknown>, telegramUserId: number): Promise<boolean> {
+    if (Number(row.telegram_user_id) === telegramUserId) return !!(await c.query("SELECT 1 FROM mq_allowed_users WHERE telegram_user_id=$1 AND active AND merchant_id=$2", [telegramUserId, row.merchant_id])).rows[0];
+    return !!(await c.query("SELECT 1 FROM mq_allowed_users WHERE telegram_user_id=$1 AND active AND merchant_id=$2 AND role IN ('merchant','owner')", [telegramUserId, row.merchant_id])).rows[0];
+  }
+
+  /**
+   * Confirm or Cancel, from a button (7.2). All three checks every time (15.2): the person may decide on this request, it is still
+   * waiting for a decision, and it has not expired. A decision that arrives for anything else changes nothing: a repeated tap, or a
+   * Confirm after the expiry, can never bring a request back (10.4).
+   */
+  async decision(id: string, b: Record<string, unknown>): Promise<{ entry: QueueEntry; changed: boolean; stale?: boolean }> {
+    const decision = b.decision, user = whole(b.telegram_user_id);
+    // `seq` says which proposal the button belonged to (the request's notify_seq when it was shown). A button of an earlier proposal
+    // of the same request can therefore never confirm a later, different one.
+    const seq = b.seq === undefined ? null : whole(b.seq);
+    if ((decision !== "confirmed" && decision !== "cancelled") || user === null || (b.seq !== undefined && seq === null)) throw new QueueError(400, "bad_request");
+    let refused: { event: string; detail: Record<string, unknown> } | null = null;
+    const out = await this.tx(async (c) => {
+      const row = await this.locked(c, id);
+      if (row.status !== "awaiting_confirmation") {
+        await this.log(c, id, "bot", "decision_ignored", { decision, telegram_user_id: user, status: row.status });
+        return { entry: entryOf(row), changed: false };
+      }
+      if (seq !== null && seq !== Number(row.notify_seq)) {
+        await this.log(c, id, "bot", "decision_ignored", { decision, telegram_user_id: user, reason: "button_of_an_earlier_proposal", seq, current: Number(row.notify_seq) });
+        return { entry: entryOf(row), changed: false, stale: true };
+      }
+      const at = this.now();
+      if (!row.confirmation_expires_at || new Date(row.confirmation_expires_at as string).getTime() <= at.getTime()) {
+        const r = (await c.query("UPDATE mq_requests SET status='expired', notify_seq=notify_seq+1, updated_at=$2 WHERE request_id=$1 RETURNING *", [id, at])).rows[0];
+        await this.log(c, id, "system", "expired", { late_decision: decision, telegram_user_id: user });
+        return { entry: entryOf(r), changed: false };
+      }
+      if (!(await this.mayActOn(c, row, user))) { refused = { event: "decision_refused", detail: { decision, telegram_user_id: user } }; return null; }
+      const r = decision === "confirmed"
+        ? (await c.query("UPDATE mq_requests SET merchant_decision='confirmed', status='queued', phase='execute', claim_token=NULL, claimed_at=NULL, attempts=0, updated_at=$2 WHERE request_id=$1 RETURNING *", [id, at])).rows[0]
+        : (await c.query("UPDATE mq_requests SET merchant_decision='cancelled', status='cancelled', notify_seq=notify_seq+1, updated_at=$2 WHERE request_id=$1 RETURNING *", [id, at])).rows[0];
+      await this.log(c, id, "merchant", decision, { telegram_user_id: user });
+      return { entry: entryOf(r), changed: true };
+    });
+    if (!out) return this.refuse(id, "bot", refused!.event, refused!.detail, 403, "not_your_request");
+    return out;
+  }
+
+  /** The merchant's answer to the agent's question (7.3): added to the same request, which then waits to be worked on again from the start. */
+  async followup(id: string, b: Record<string, unknown>): Promise<{ entry: QueueEntry; changed: boolean }> {
+    const user = whole(b.telegram_user_id), message = whole(b.telegram_message_id), words = text(b.text, 4000);
+    if (user === null || message === null || !words) throw new QueueError(400, "bad_request");
+    let refused = false;
+    const out = await this.tx(async (c) => {
+      const row = await this.locked(c, id);
+      if (((row.followups ?? []) as QueueEntry["followups"]).some((f) => f.telegram_message_id === message)) return { entry: entryOf(row), changed: false }; // the same message again
+      if (row.status !== "needs_info") {
+        await this.log(c, id, "bot", "followup_ignored", { telegram_user_id: user, status: row.status });
+        return { entry: entryOf(row), changed: false };
+      }
+      if (!(await this.mayActOn(c, row, user))) { refused = true; return null; }
+      const at = this.now();
+      // An earlier Confirm never carries over to what is proposed next: the request goes back to the preparing pass.
+      const r = (await c.query(
+        "UPDATE mq_requests SET followups = followups || $2::jsonb, status='queued', phase='prepare', merchant_decision='none', confirmation_expires_at=NULL, claim_token=NULL, claimed_at=NULL, attempts=0, updated_at=$3 WHERE request_id=$1 RETURNING *",
+        [id, JSON.stringify([{ at: at.toISOString(), telegram_message_id: message, text: words }]), at])).rows[0];
+      await this.log(c, id, "merchant", "followup", { telegram_user_id: user, telegram_message_id: message });
+      return { entry: entryOf(r), changed: true };
+    });
+    if (!out) return this.refuse(id, "bot", "followup_refused", { telegram_user_id: user }, 403, "not_your_request");
+    return out;
+  }
+
+  /**
+   * The bot has sent the merchant what state number `seq` had to say. A finished request ("done") becomes "delivered"; any other state
+   * stays what it is, with the sending recorded. If the request has moved on since, what is newer is still ahead and is sent next.
+   */
+  async delivered(id: string, b: Record<string, unknown>): Promise<QueueEntry> {
+    const seq = b.seq === undefined ? null : whole(b.seq);
+    if (b.seq !== undefined && seq === null) throw new QueueError(400, "bad_request");
+    return this.tx(async (c) => {
+      const row = await this.locked(c, id);
+      const upTo = Math.min(seq ?? Number(row.notify_seq), Number(row.notify_seq));
+      if (upTo <= Number(row.notified_seq)) return entryOf(row); // already recorded
+      const at = this.now(), all = upTo === Number(row.notify_seq);
+      const final = all && ["done", "failed", "cancelled", "expired"].includes(row.status as string);
+      const r = (await c.query(
+        "UPDATE mq_requests SET notified_seq=$2, status = CASE WHEN $3 AND status='done' THEN 'delivered' ELSE status END, delivered_at = CASE WHEN $3 THEN $4::timestamptz ELSE delivered_at END, updated_at=$4 WHERE request_id=$1 RETURNING *",
+        [id, upTo, final, at])).rows[0];
+      await this.log(c, id, "bot", all && row.status === "done" ? "delivered" : "notified", { seq: upTo, status: row.status });
+      return entryOf(r);
+    });
+  }
+
+  /** Proposals nobody decided on in time (7.2). Expired is final: such a proposal can never be carried out. */
+  async sweep(): Promise<number> {
+    return this.tx(async (c) => {
+      const at = this.now();
+      const rows = (await c.query("UPDATE mq_requests SET status='expired', notify_seq=notify_seq+1, updated_at=$1 WHERE status='awaiting_confirmation' AND confirmation_expires_at <= $1 RETURNING request_id", [at])).rows;
+      for (const r of rows) await this.log(c, r.request_id as string, "system", "expired", {});
+      return rows.length;
+    });
+  }
+
+  /** What the bot still has to tell a merchant: every request with a state it has not sent yet, oldest first. */
+  async awaitingDelivery(): Promise<QueueEntry[]> {
+    await this.sweep();
+    return (await this.db.query("SELECT * FROM mq_requests WHERE notify_seq > notified_seq ORDER BY updated_at, request_id LIMIT 100")).rows.map(entryOf);
+  }
+  /** A person's own requests of the last hours (the bot's /status). */
+  async recentOf(telegramUserId: number, hours = 24): Promise<QueueEntry[]> {
+    return (await this.db.query("SELECT * FROM mq_requests WHERE telegram_user_id=$1 AND created_at > $2 ORDER BY created_at DESC LIMIT 50", [telegramUserId, new Date(this.now().getTime() - hours * 3_600_000)])).rows.map(entryOf);
+  }
+
+  // ---- the agent's part ----
+
+  /** Work for the agent: what is queued, oldest first, and what has been "processing" for too long (flagged stuck) (10.1). */
+  async work(): Promise<QueueEntry[]> {
+    await this.sweep();
+    const rows = (await this.db.query("SELECT * FROM mq_requests WHERE status='queued' OR (status='processing' AND claimed_at <= $1) ORDER BY created_at, request_id LIMIT 50", [this.stuckBefore()])).rows;
+    return rows.map((r) => ({ ...entryOf(r), ...(r.status === "processing" ? { stuck: true } : {}) }));
+  }
+
+  /**
+   * Take one request (10.3). It succeeds only for a queued request, or one stuck in "processing": the earlier claim's token then stops
+   * working. Two runs asking at once: the database gives it to one. After the allowed number of attempts the request is closed as failed.
+   */
+  async claim(id: string, b: Record<string, unknown>): Promise<{ entry: QueueEntry; claim_token: string }> {
+    const run = text(b.agent_run_id, 200);
+    if (!run) throw new QueueError(400, "bad_request");
+    let refusal: { event: string; detail: Record<string, unknown>; code: string } | null = null;
+    const out = await this.tx(async (c) => {
+      const row = await this.locked(c, id);
+      const stuck = row.status === "processing" && !!row.claimed_at && new Date(row.claimed_at as string).getTime() <= this.stuckBefore().getTime();
+      if (row.status !== "queued" && !stuck) { refusal = { event: "claim_refused", detail: { agent_run_id: run, status: row.status }, code: "already_claimed" }; return null; }
+      const at = this.now();
+      if (row.phase === "execute" && row.merchant_decision !== "confirmed") {
+        // Cannot happen through this API; if it ever does, nothing is carried out.
+        refusal = { event: "claim_refused", detail: { agent_run_id: run, reason: "execute_without_confirmation" }, code: "not_confirmed" }; return null;
+      }
+      if (Number(row.attempts) >= this.rules.maxAttempts) {
+        const result: Result = { text: "I could not complete this after several tries. Please send the request again, or contact Rezein support.", before: null, after: null, verified: false, error: "attempts_exhausted" };
+        await c.query("UPDATE mq_requests SET status='failed', result=$2, claim_token=NULL, notify_seq=notify_seq+1, updated_at=$3 WHERE request_id=$1", [id, JSON.stringify(result), at]);
+        await this.log(c, id, "system", "failed", { reason: "attempts_exhausted", attempts: Number(row.attempts), agent_run_id: run });
+        return "exhausted" as const;
+      }
+      const token = randomBytes(24).toString("hex");
+      const r = (await c.query("UPDATE mq_requests SET status='processing', claim_token=$2, claimed_at=$3, attempts=attempts+1, updated_at=$3 WHERE request_id=$1 RETURNING *", [id, token, at])).rows[0];
+      await this.log(c, id, "agent", stuck ? "claimed_after_stuck" : "claimed", { agent_run_id: run, attempt: Number(r.attempts), phase: r.phase });
+      return { entry: entryOf(r), claim_token: token };
+    });
+    if (out === "exhausted") throw new QueueError(409, "attempts_exhausted");
+    if (!out) return this.refuse(id, "agent", refusal!.event, refusal!.detail, 409, refusal!.code);
+    return out;
+  }
+
+  /** The entry, locked, for the run that holds its claim. Anyone else's write is refused (10.3). */
+  private async claimed(c: pg.PoolClient, id: string, token: unknown): Promise<Record<string, unknown> | null> {
+    const row = await this.locked(c, id);
+    const mine = typeof token === "string" && typeof row.claim_token === "string" && token.length === row.claim_token.length && timingSafeEqual(Buffer.from(token), Buffer.from(row.claim_token));
+    return row.status === "processing" && mine ? row : null;
+  }
+
+  /** The first pass of a change request (7.2): what would change, written down for the merchant to confirm. Nothing has been changed. */
+  async proposal(id: string, b: Record<string, unknown>): Promise<QueueEntry> {
+    const p = proposalOf(b.proposal);
+    if (!p) throw new QueueError(422, "bad_proposal");
+    let why = "";
+    const out = await this.tx(async (c) => {
+      const row = await this.claimed(c, id, b.claim_token);
+      if (!row) { why = "bad_claim"; return null; }
+      if (row.phase !== "prepare") { why = "wrong_phase"; return null; }
+      const at = this.now();
+      const r = (await c.query(
+        "UPDATE mq_requests SET type='change_request', status='awaiting_confirmation', proposal=$2, merchant_decision='none', confirmation_expires_at=$3, claim_token=NULL, notify_seq=notify_seq+1, updated_at=$4 WHERE request_id=$1 RETURNING *",
+        [id, JSON.stringify(p), new Date(at.getTime() + this.rules.confirmMinutes * 60_000), at])).rows[0];
+      await this.log(c, id, "agent", "proposal", { proposal: p });
+      return entryOf(r);
+    });
+    if (!out) return this.refuse(id, "agent", "write_refused", { write: "proposal", reason: why }, 409, why);
+    return out;
+  }
+
+  /**
+   * The agent's outcome (7.1 to 7.4): done, needs_info (one question for the merchant) or failed (a plain reason).
+   * "done" for a change is accepted only in the carrying-out pass, with the merchant's Confirm on the entry, and only as verified with
+   * the values before and after (13.4). In the preparing pass "done" can only be the answer to a question.
+   */
+  async result(id: string, b: Record<string, unknown>): Promise<QueueEntry> {
+    const outcome = b.outcome, r0 = b.result as Partial<Result> | undefined;
+    const words = text(r0?.text, 4000);
+    if ((outcome !== "done" && outcome !== "needs_info" && outcome !== "failed") || !plain(r0) || !words) throw new QueueError(422, "bad_result");
+    if (b.type !== undefined && b.type !== "question" && b.type !== "change_request") throw new QueueError(422, "bad_result");
+    const code = text(r0.error, 60);
+    let why = "";
+    const out = await this.tx(async (c) => {
+      const row = await this.claimed(c, id, b.claim_token);
+      if (!row) { why = "bad_claim"; return null; }
+      const executing = row.phase === "execute";
+      let type = (b.type as string | undefined) ?? (row.type as string);
+      let result: Result;
+      if (outcome === "done") {
+        if (executing) {
+          if (row.merchant_decision !== "confirmed") { why = "not_confirmed"; return null; }
+          if (r0.verified !== true || !plain(r0.before) || !plain(r0.after)) { why = "not_verified"; return null; }
+          type = "change_request";
+          result = { text: words, before: r0.before, after: r0.after, verified: true, error: null };
+        } else {
+          if (type === "change_request") { why = "confirmation_required"; return null; } // a change is never "done" without the merchant's Confirm
+          type = "question";
+          result = { text: words, before: null, after: null, verified: r0.verified === true, error: null };
+        }
+      } else {
+        result = { text: words, before: plain(r0.before) ? r0.before : null, after: plain(r0.after) ? r0.after : null, verified: false, error: outcome === "failed" ? code ?? "failed" : code };
+      }
+      const r = (await c.query(
+        "UPDATE mq_requests SET status=$2, type=$3, result=$4, claim_token=NULL, notify_seq=notify_seq+1, updated_at=$5 WHERE request_id=$1 RETURNING *",
+        [id, outcome, type, JSON.stringify(result), this.now()])).rows[0];
+      await this.log(c, id, "agent", outcome, { result, phase: row.phase });
+      return entryOf(r);
+    });
+    if (!out) return this.refuse(id, "agent", "write_refused", { write: "result", outcome, reason: why }, why === "bad_claim" ? 409 : 422, why);
+    return out;
+  }
+
+  // ---- both ----
+
+  async get(id: string): Promise<QueueEntry> {
+    const r = (await this.db.query("SELECT * FROM mq_requests WHERE request_id=$1", [id])).rows[0];
+    if (!r) throw new QueueError(404, "not_found");
+    return entryOf(r);
+  }
+  /** The audit trail, oldest first: of one request, or the latest rows of everything. */
+  async audit(requestId?: string, limit = 200): Promise<Array<{ id: number; request_id: string | null; at: string; actor: string; event: string; detail: Record<string, unknown> }>> {
+    const rows = requestId
+      ? (await this.db.query("SELECT * FROM mq_audit_log WHERE request_id=$1 ORDER BY id", [requestId])).rows
+      : (await this.db.query("SELECT * FROM (SELECT * FROM mq_audit_log ORDER BY id DESC LIMIT $1) t ORDER BY id", [limit])).rows;
+    return rows.map((r) => ({ id: Number(r.id), request_id: r.request_id, at: iso(r.at)!, actor: r.actor, event: r.event, detail: r.detail }));
+  }
+  /** A token used for the other client's part (10.2): refused, and written down, since it should never happen in normal running. */
+  async notAllowed(client: QueueClient, detail: Record<string, unknown>): Promise<void> { await this.log(this.db, /REQ-\d+/.exec(String(detail.path))?.[0] ?? null, client, "not_allowed", detail).catch(() => undefined); }
+  /** A call with no token, or a wrong one (10.2). */
+  async authFailed(detail: Record<string, unknown>): Promise<void> { await this.log(this.db, null, "system", "auth_failed", detail).catch(() => undefined); }
+}
+
+/** The two tokens, from the server's settings. Both must be set, long, and different, or the queue's API is not served at all. */
+export function queueTokens(env: NodeJS.ProcessEnv): { bot: string; agent: string } | null {
+  const bot = env.QUEUE_BOT_TOKEN?.trim() ?? "", agent = env.QUEUE_AGENT_TOKEN?.trim() ?? "";
+  return bot.length >= 32 && agent.length >= 32 && bot !== agent ? { bot, agent } : null;
+}
+
+const same = (a: string, b: string) => a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
+
+/** The queue's API (brief 10.1), as an application of its own: it belongs to no shop, so no shop's routes can reach it. */
+export async function buildQueueApp(o: {
+  queue: MerchantQueue; tokens: { bot: string; agent: string }; trustProxy?: boolean; logger?: boolean;
+  /** More routes of the queue's own, added before it starts: the bot's Telegram address (queueBot.ts), which Telegram calls with a secret of its own. */
+  before?: (app: FastifyInstance) => void | Promise<void>;
+}): Promise<FastifyInstance> {
+  const { queue, tokens } = o;
+  const app = Fastify({ logger: o.logger ?? false, trustProxy: o.trustProxy ?? false, bodyLimit: 64 * 1024 });
+  const who = new WeakMap<FastifyRequest, QueueClient>();
+
+  app.addHook("onRequest", async (req, reply) => {
+    if (req.url.startsWith("/queue/telegram/")) return; // Telegram's own calls: checked by their own secret, where they are handled
+    const h = String(req.headers.authorization ?? "");
+    const token = h.startsWith("Bearer ") ? h.slice(7).trim() : "";
+    const client: QueueClient | null = token && same(token, tokens.bot) ? "bot" : token && same(token, tokens.agent) ? "agent" : null;
+    if (!client) {
+      await queue.authFailed({ path: req.url.split("?")[0]!.slice(0, 120), method: req.method, ip: req.ip, had_token: !!token });
+      return reply.code(401).send({ error: "unauthorized" });
+    }
+    who.set(req, client);
+  });
+  app.setErrorHandler((err, _req, reply) => {
+    if (err instanceof QueueError) return reply.code(err.http).send({ error: err.code, ...err.extra });
+    const status = (err as { statusCode?: number }).statusCode;
+    if (status && status >= 400 && status < 500) return reply.code(status).send({ error: "bad_request" });
+    app.log.error(err);
+    return reply.code(500).send({ error: "server_error" });
+  });
+  app.setNotFoundHandler((_req, reply) => reply.code(404).send({ error: "not_found" }));
+
+  /** Each call is one client's and only that client's: the other's token is refused here, before anything is read or written. */
+  const only = (client: QueueClient) => async (req: FastifyRequest, reply: FastifyReply) => {
+    if (who.get(req) === client) return;
+    await queue.notAllowed(who.get(req)!, { path: req.url.split("?")[0]!.slice(0, 120), method: req.method });
+    return reply.code(403).send({ error: "not_allowed_for_this_token" });
+  };
+  const body = (req: FastifyRequest) => (plain(req.body) ? req.body : {});
+  type Id = { Params: { id: string } };
+
+  app.post("/queue/requests", { preHandler: only("bot") }, async (req, reply) => {
+    const { entry, created } = await queue.create(body(req));
+    return reply.code(created ? 201 : 200).send(entry);
+  });
+  app.post("/queue/senders/check", { preHandler: only("bot") }, async (req) => ({ allowed: true, ...(await queue.checkSender(body(req))) }));
+  app.post<Id>("/queue/requests/:id/decision", { preHandler: only("bot") }, async (req) => {
+    const { entry, changed, stale } = await queue.decision(req.params.id, body(req));
+    return { ...entry, changed, ...(stale ? { stale: true } : {}) };
+  });
+  app.post<Id>("/queue/requests/:id/followup", { preHandler: only("bot") }, async (req) => {
+    const { entry, changed } = await queue.followup(req.params.id, body(req));
+    return { ...entry, changed };
+  });
+  app.post<Id>("/queue/requests/:id/delivered", { preHandler: only("bot") }, async (req) => queue.delivered(req.params.id, body(req)));
+
+  app.post<Id>("/queue/requests/:id/claim", { preHandler: only("agent") }, async (req) => {
+    const { entry, claim_token } = await queue.claim(req.params.id, body(req));
+    return { ...entry, claim_token };
+  });
+  app.post<Id>("/queue/requests/:id/proposal", { preHandler: only("agent") }, async (req) => queue.proposal(req.params.id, body(req)));
+  app.post<Id>("/queue/requests/:id/result", { preHandler: only("agent") }, async (req) => queue.result(req.params.id, body(req)));
+
+  // Polling. The agent asks for work (?status=queued, which includes what is stuck); the bot asks what it still has to send
+  // (?status=awaiting_delivery) or for one person's recent requests (?telegram_user_id=).
+  app.get<{ Querystring: { status?: string; telegram_user_id?: string } }>("/queue/requests", async (req, reply) => {
+    const client = who.get(req)!, q = req.query;
+    if (client === "agent") {
+      if (q.status !== "queued") { await queue.notAllowed("agent", { path: "/queue/requests", method: "GET", asked: String(q.status ?? "").slice(0, 40) }); return reply.code(403).send({ error: "not_allowed_for_this_token" }); }
+      return { requests: await queue.work() };
+    }
+    if (q.status === "awaiting_delivery") return { requests: await queue.awaitingDelivery() };
+    const user = Number(q.telegram_user_id);
+    if (q.telegram_user_id && Number.isSafeInteger(user)) return { requests: await queue.recentOf(user) };
+    return reply.code(400).send({ error: "bad_request" });
+  });
+  app.get<Id>("/queue/requests/:id", async (req) => queue.get(req.params.id));
+
+  await o.before?.(app);
+  return app;
+}

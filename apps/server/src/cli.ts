@@ -22,6 +22,20 @@
  *   DATABASE_URL=... MERCHANT=soi19 npx tsx src/cli.ts create-staff OWN "Owner Name" owner <pin>
  *   DATABASE_URL=... MERCHANT=soi19 npx tsx src/cli.ts enrollment-code
  *   DATABASE_URL=... MERCHANT=soi19 npx tsx src/cli.ts import-rewardly MBER=<rewardly outlet id> METRO=<id> [--apply]
+ *
+ * The Telegram merchant queue (merchantQueue.ts): who it works for and who may use the bot.
+ *   DATABASE_URL=... npx tsx src/cli.ts queue-merchant <merchant-id> "<name>" <the shop's id on this server>
+ *   DATABASE_URL=... npx tsx src/cli.ts queue-user <telegram user id (a number)> <merchant-id> <merchant|tester|owner> "<name>" [off]
+ *   DATABASE_URL=... npx tsx src/cli.ts queue-list
+ *   DATABASE_URL=... npx tsx src/cli.ts queue-audit [REQ-000123]
+ *   DATABASE_URL=... npx tsx src/cli.ts queue-test-result <REQ-000123> <answer|proposal|question|failed|done> ["text"]
+ *     (a test harness, not the agent: it plays the agent's part on one waiting request, so the bot's replies and buttons can be tried
+ *      before any AI is connected. It changes nothing in any shop.)
+ *   DATABASE_URL=... npx tsx src/cli.ts queue-test-hold <REQ-000123>        (TC-13, TC-14: takes a waiting request as the test harness and
+ *      writes no result, so it stays "processing". A second run shows the second claim refused; after 15 minutes the queue lists it as stuck.)
+ *   DATABASE_URL=... npx tsx src/cli.ts queue-test-duplicate <REQ-000123>   (TC-04: sends that request's own Telegram update to the queue a
+ *      second time, through the queue's API when QUEUE_BOT_TOKEN and PUBLIC_URL are set here, and shows that no second request was made.)
+ *   DATABASE_URL=... npx tsx src/cli.ts queue-export > requests.jsonl       (every request, one JSON object a line, oldest first; no tokens)
  */
 import { PRESETS } from "@pos/core";
 import { createStaff, setStaffPhone, type Role } from "./auth.js";
@@ -29,6 +43,7 @@ import { activeDevices, createEnrollmentCode, deviceLimit, revokeEnrollmentCodes
 import { createPool, migrate } from "./db/pool.js";
 import { ensureDefaultOutlet } from "./tenant.js";
 import { getMerchant, listMerchants, saveMerchant } from "./tenants.js";
+import { MerchantQueue } from "./merchantQueue.js";
 
 const [cmd, code, name, role, pin] = process.argv.slice(2);
 const extra = process.argv.slice(3);
@@ -173,6 +188,81 @@ if (cmd === "add-merchant") {
     const said = await applyRewardlyPlan(db, config.businessId, store, plan, { outletNames: Object.fromEntries(pairs.map((p) => [p.outlet, p.name])), getImage });
     console.log(`Done: ${said.join("; ")}.`);
   }
+} else if (cmd === "queue-merchant" && code && name && role) {
+  if (!(await getMerchant(db, role)) && role !== FIRST) console.error(`not saved: no shop "${role}" on this server (see list-merchants)`);
+  else { await new MerchantQueue(db).saveMerchant({ merchant_id: code, display_name: name, rezein_ref: role }); console.log(`queue merchant ${code} "${name}" works on the demo shop ${role}`); }
+} else if (cmd === "queue-user" && code && name && role && pin) {
+  const id = Number(code), q = new MerchantQueue(db);
+  if (!Number.isSafeInteger(id) || id <= 0) console.error("not saved: the Telegram user id is a number (ask @userinfobot in Telegram), not a username");
+  else if (!["merchant", "tester", "owner"].includes(role)) console.error("not saved: the role is merchant, tester or owner");
+  else if (!(await q.listMerchants()).some((m) => m.merchant_id === name)) console.error(`not saved: no queue merchant "${name}" (add it with queue-merchant first)`);
+  else { await q.saveUser({ telegram_user_id: id, merchant_id: name, role: role as "merchant" | "tester" | "owner", display_name: pin, active: process.argv[7] !== "off" }); console.log(`${pin} (${id}) ${process.argv[7] === "off" ? "may no longer use" : "may use"} the bot for ${name} as ${role}`); }
+} else if (cmd === "queue-list") {
+  const q = new MerchantQueue(db);
+  for (const m of await q.listMerchants()) console.log(`merchant ${m.merchant_id}  "${m.display_name}"  ${m.environment}  shop ${m.rezein_ref}`);
+  for (const u of await q.listUsers()) console.log(`user ${u.telegram_user_id}  "${u.display_name}"  ${u.role}  for ${u.merchant_id}${u.active ? "" : "  (off)"}`);
+} else if (cmd === "queue-audit") {
+  for (const a of await new MerchantQueue(db).audit(code || undefined)) console.log(`${a.at}  ${a.request_id ?? "-"}  ${a.actor}  ${a.event}  ${JSON.stringify(a.detail)}`);
+} else if (cmd === "queue-test-result" && code && name) {
+  const q = new MerchantQueue(db), words = role;
+  try {
+    // Checked before anything is taken, so a wrong word never leaves the request held and waiting.
+    const now = await q.get(code);
+    if (!["answer", "proposal", "question", "failed", "done"].includes(name)) throw new Error("the second word is answer, proposal, question, failed or done");
+    if (now.status !== "queued") throw new Error(`${code} is ${now.status}, not waiting to be worked on (see queue-audit)`);
+    if (name === "done" && now.phase !== "execute") throw new Error("'done' is for a request whose proposal was confirmed: send 'proposal' first and tap Confirm. For a question use 'answer'");
+    if (name === "proposal" && now.phase !== "prepare") throw new Error("this request is already confirmed: send 'done'");
+    const { claim_token } = await q.claim(code, { agent_run_id: "test-harness (not the agent)" });
+    const fakeChange = { before: { price: "3.20" }, after: { price: "3.50" }, verified: true, error: null };
+    const e = name === "proposal"
+      ? await q.proposal(code, { claim_token, proposal: { summary: words ?? "TEST ONLY: change the price of Iced Lemon Tea from $3.20 to $3.50", target: { kind: "item", name: "Iced Lemon Tea" }, changes: [{ field: "price", current_value: "3.20", new_value: "3.50", currency: "SGD" }], impact: "TEST ONLY: this is a made-up summary. Nothing in any shop will change." } })
+      : name === "done" ? await q.result(code, { claim_token, type: "change_request", outcome: "done", result: { text: words ?? "TEST ONLY: Iced Lemon Tea is now $3.50 (was $3.20). Nothing was really changed.", ...fakeChange } })
+      : name === "answer" ? await q.result(code, { claim_token, type: "question", outcome: "done", result: { text: words ?? "TEST ONLY: this is a made-up answer, not real data." } })
+      : name === "question" ? await q.result(code, { claim_token, outcome: "needs_info", result: { text: words ?? "TEST ONLY: which item do you mean?" } })
+      : name === "failed" ? await q.result(code, { claim_token, outcome: "failed", result: { text: words ?? "TEST ONLY: the demo shop could not be reached.", error: "test" } })
+      : null;
+    console.log(e ? `${code} is now ${e.status} (phase ${e.phase}). The bot sends it within 10 seconds.` : "the second word is answer, proposal, question, failed or done");
+  } catch (err) {
+    const why = (err as { code?: string }).code ?? (err as Error).message;
+    console.error(`not done: ${why}${why === "already_claimed" ? " (the request is not waiting to be worked on: see queue-audit)" : why === "not_verified" || why === "confirmation_required" ? " ('done' is for a request whose proposal was confirmed; for a question use 'answer')" : ""}`);
+  }
+} else if (cmd === "queue-test-hold" && code) {
+  const q = new MerchantQueue(db);
+  try {
+    await q.claim(code, { agent_run_id: "test-harness hold (not the agent)" });
+    console.log(`${code} is now held as "processing" by the test harness, with no result. Run this again to see a second claim refused. After 15 minutes the queue lists it as stuck, and the next claim takes it over.`);
+  } catch (err) {
+    const why = (err as { code?: string }).code ?? (err as Error).message;
+    console.error(`claim refused: ${why}${why === "already_claimed" ? " (someone already has it, which is what a second claim must get)" : ""}`);
+  }
+} else if (cmd === "queue-test-duplicate" && code) {
+  const q = new MerchantQueue(db);
+  try {
+    const e = await q.get(code);
+    const count = async () => Number((await db.query("SELECT count(*) AS n FROM mq_requests WHERE telegram_update_id=$1", [e.telegram_update_id])).rows[0].n);
+    const total = async () => Number((await db.query("SELECT count(*) AS n FROM mq_requests")).rows[0].n);
+    const before = await total();
+    const body = { source: "telegram", telegram_user_id: e.telegram_user_id, telegram_chat_id: e.telegram_chat_id, telegram_message_id: e.telegram_message_id, telegram_update_id: e.telegram_update_id, message_text: e.message_text };
+    const url = (process.env.PUBLIC_URL ?? "").trim().replace(/\/+$/, ""), token = (process.env.QUEUE_BOT_TOKEN ?? "").trim();
+    let how: string, got: string;
+    if (url && token) {
+      const r = await fetch(`${url}/queue/requests`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(body) });
+      const j = (await r.json().catch(() => ({}))) as { request_id?: string };
+      how = "POST /queue/requests (the queue's API, as the bot)"; got = `${r.status} ${j.request_id ?? ""}`.trim();
+    } else {
+      const r = await q.create(body);
+      how = "the queue's intake, directly (QUEUE_BOT_TOKEN and PUBLIC_URL are not set here)"; got = `${r.created ? "created" : "existing"} ${r.entry.request_id}`;
+    }
+    const same = await count(), after = await total();
+    console.log(`sent Telegram update ${e.telegram_update_id} again through ${how}\nanswer: ${got}\nrequests with this update: ${same}; all requests before ${before}, after ${after}\n${same === 1 && after === before ? "PASS: no second request was made" : "FAIL: a second request was made"}`);
+  } catch (err) {
+    console.error(`not done: ${(err as { code?: string }).code ?? (err as Error).message}`);
+  }
+} else if (cmd === "queue-export") {
+  // Everything the queue holds about each request, for review and for the later "what do merchants ask" study (brief 22). The claim token is not a field of an entry.
+  const ids = (await db.query("SELECT request_id FROM mq_requests ORDER BY created_at, request_id")).rows.map((r) => r.request_id as string);
+  const q = new MerchantQueue(db);
+  for (const id of ids) console.log(JSON.stringify(await q.get(id)));
 } else if (cmd === "revoke-enrollment-codes" && code) {
   console.log(`ended ${await revokeEnrollmentCodes(db, config.businessId, code)} open code(s) for outlet ${code}`);
 } else usage();
