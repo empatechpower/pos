@@ -857,8 +857,9 @@ function FreezeCredit() {
 
 /** Limited API access for an AI helper or script. The key is shown once, when it is made. */
 function AgentsPanel() {
-  const [agents, setAgents] = useState<Array<{ id: string; name: string; createdAt: string; lastUsedAt: string | null; revoked: boolean }> | null>(null);
+  const [agents, setAgents] = useState<Array<{ id: string; name: string; scope?: "full" | "menu"; createdAt: string; lastUsedAt: string | null; revoked: boolean }> | null>(null);
   const [name, setName] = useState("");
+  const [scope, setScope] = useState<"full" | "menu">("full");
   const [fresh, setFresh] = useState<{ name: string; key: string } | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const load = async () => {
@@ -868,7 +869,7 @@ function AgentsPanel() {
   useEffect(() => { void load(); }, []);
   const make = async () => {
     setMsg(null);
-    const r = await staffFetch("/api/agents", { body: { name } });
+    const r = await staffFetch("/api/agents", { body: { name, scope } });
     if ("problem" in r) return setMsg(r.problem);
     if (!r.res.ok) return setMsg("Could not make it.");
     const j = (await r.res.json()) as { name: string; key: string };
@@ -915,13 +916,18 @@ function AgentsPanel() {
       <p className="muted">Or make a key by hand, for a script or another assistant:</p>
       <div style={{ display: "flex", gap: 8, margin: "10px 0" }}>
         <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Name, for example Muse" maxLength={40} style={{ flex: 1 }} />
+        <select aria-label="What this key may do" value={scope} onChange={(e) => setScope(e.target.value === "menu" ? "menu" : "full")}>
+          <option value="full">Standard</option>
+          <option value="menu">Menu only</option>
+        </select>
         <button className="primary sm" disabled={!name.trim()} onClick={() => void make()}>Make an agent</button>
       </div>
+      <p className="muted" style={{ fontSize: 13, marginTop: 0 }}>{scope === "menu" ? "Menu only: add or change an item (price, sold out, description, name), and read the sales report and the audit log. Nothing else: no credit, no reprints, no other settings." : "Standard: everything described at the top."}</p>
       {msg && <div className="flash">{msg}</div>}
       {agents?.length === 0 && <p className="muted">No agents yet.</p>}
       {agents?.map((a) => (
         <div className="tab" key={a.id}>
-          <div><b>{a.name}</b>{a.revoked && <span className="muted"> · stopped</span>}<div className="muted" style={{ fontSize: 13 }}>{a.lastUsedAt ? `last used ${new Date(a.lastUsedAt).toLocaleString("en-SG", { timeZone: "Asia/Singapore" })}` : "not used yet"}</div></div>
+          <div><b>{a.name}</b>{a.scope === "menu" && <span className="muted"> · menu only</span>}{a.revoked && <span className="muted"> · stopped</span>}<div className="muted" style={{ fontSize: 13 }}>{a.lastUsedAt ? `last used ${new Date(a.lastUsedAt).toLocaleString("en-SG", { timeZone: "Asia/Singapore" })}` : "not used yet"}</div></div>
           {!a.revoked && <div className="tabr"><button className="secondary sm" onClick={() => void revoke(a.id, a.name)}>Stop</button></div>}
         </div>
       ))}

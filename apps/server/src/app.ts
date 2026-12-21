@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { SHOP_BASE_HEADER } from "./tenants.js";
 import { formatMoney, cleanRewards, pointsForPaid, stampsForOrder, outletPricebookIds, mixProfit, outletCodeProblem, withTaxPack, isTaxCountry, TAX_PACKS, DEFAULT_COUNTRY, cleanTenderRounding, taxPackFor, type BuilderSpec, guestCheck, plainText, receipt, type OrderState, replacementSaleBodies, type PrintContext, commissionOf, tabPaymentReceipt, type ProductStock, validateProductStock, isTimeZone, validCoordinates, validateOutletOverride, validateWindows, type MenuWindows, confirmedPaid, hourly, isFullyPaid, productMix, summarize, menuFor, newId, orderTotals, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type ChannelKind, type OptionGroup, type OrderEvent, cleanPromotion, type Promotion, simulateReturn, simulationCode, returnSimulationDoc, promoSettlement, readShopAddress } from "@pos/core";
-import { canDo, permissionsOf, PERMISSION_OPTIONS, loadRolePermissions, rolePermissions, saveRolePermissions, setRolePermissions, CASHIER_TOPUP_LIMIT_CENTS, audit, checkStaffPin, authenticate, authenticateAgent, can, createAgent, createConnectCode, redeemConnectCode, createStaff, listAgents, login, loginByPhone, logout, normalisePhone, setStaffPhone, recentAudit, revokeAgent, type Permission, type Role, type Staff, checkStaffBy, customRoles, setCustomRoles } from "./auth.js";
+import { canDo, permissionsOf, PERMISSION_OPTIONS, loadRolePermissions, rolePermissions, saveRolePermissions, setRolePermissions, CASHIER_TOPUP_LIMIT_CENTS, audit, checkStaffPin, authenticate, authenticateAgent, agentScopeAllows, can, createAgent, createConnectCode, redeemConnectCode, createStaff, listAgents, login, loginByPhone, logout, normalisePhone, setStaffPhone, recentAudit, revokeAgent, type Permission, type Role, type Staff, checkStaffBy, customRoles, setCustomRoles } from "./auth.js";
 import { moneyChecks } from "./moneyChecks.js";
 import type { CatalogStore, ChangeResult, PgCatalogStore } from "./catalog.js";
 import type { Db } from "./db/pool.js";
@@ -566,6 +566,8 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
         return reply.code(401).send({ error: "invalid_agent_key" });
       }
       if (!can(agent.role, permission, merchantId)) return reply.code(403).send({ error: "not_allowed", needs: permission });
+      // A "menu" key reaches a short list of calls and nothing else, whatever the agent role may do.
+      if (!agentScopeAllows(agent.agentScope, req.method, req.routeOptions.url ?? "")) return reply.code(403).send({ error: "not_allowed_for_this_key" });
       req.staff = agent;
       req.agentActor = String(req.headers["x-agent-actor"] ?? "").trim().slice(0, 60) || "unknown";
       return;
@@ -1397,10 +1399,12 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   // ---- agents: limited API access for an AI helper or script (owner only) ---------------------
 
   app.get("/api/agents", { preHandler: needs("staff.manage") }, async () => ({ agents: await listAgents(db, merchantId) }));
-  app.post<{ Body: { name?: string } }>("/api/agents", { preHandler: needs("staff.manage") }, async (req, reply) => {
+  app.post<{ Body: { name?: string; scope?: string } }>("/api/agents", { preHandler: needs("staff.manage") }, async (req, reply) => {
     const name = String(req.body?.name ?? "").trim().slice(0, 40);
     if (!name) return reply.code(400).send({ error: "name is required" });
-    return createAgent(db, merchantId, name, req.staff!.id); // the key is in this answer and nowhere else
+    const scope = req.body?.scope ?? "full";
+    if (scope !== "full" && scope !== "menu") return reply.code(400).send({ error: "scope must be full or menu" });
+    return createAgent(db, merchantId, name, req.staff!.id, scope); // the key is in this answer and nowhere else
   });
   app.delete<{ Params: { id: string } }>("/api/agents/:id", { preHandler: needs("staff.manage") }, async (req, reply) =>
     (await revokeAgent(db, merchantId, req.params.id, req.staff!.id)) ? { ok: true } : reply.code(404).send({ error: "agent_not_found" }));

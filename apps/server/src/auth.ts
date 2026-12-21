@@ -367,18 +367,27 @@ export async function recentAudit(db: Db, merchantId: string, limit = 100) {
 // ---- agent keys -------------------------------------------------------------------------------
 
 /** Make an agent (a limited login nobody can sign in to with a PIN) and its API key. The key is shown once and only its hash is kept. */
-export async function createAgent(db: Db, merchantId: string, name: string, createdBy: string): Promise<{ id: string; name: string; key: string }> {
+export type AgentScope = "full" | "menu";
+/**
+ * The only calls a "menu" key may make, as method and route: add or change an item (price, sold out, description, name), and read the
+ * sales report and the audit log. The menu itself (GET /api/catalog) is open to every till and needs no key. Everything else the agent
+ * role could do (other catalogue calls, credit to read, reprints) is refused for this key.
+ */
+const MENU_KEY_CALLS = new Set(["POST /api/catalog/products", "GET /api/reports/sales", "GET /api/audit"]);
+export const agentScopeAllows = (scope: AgentScope, method: string, route: string): boolean => scope === "full" || MENU_KEY_CALLS.has(`${method.toUpperCase()} ${route}`);
+
+export async function createAgent(db: Db, merchantId: string, name: string, createdBy: string, scope: AgentScope = "full"): Promise<{ id: string; name: string; key: string; scope: AgentScope }> {
   const code = `AG${randomBytes(3).toString("hex").toUpperCase()}`;
   const staff = await createStaff(db, { merchantId, code, name: `Agent: ${name}`, role: "agent", pin: String(10_000_000 + (randomBytes(4).readUInt32BE() % 89_999_999)) });
   const key = `agt_${randomBytes(24).toString("base64url")}`;
-  const r = await db.query("INSERT INTO agent_keys (merchant_id, staff_id, name, key_hash) VALUES ($1,$2,$3,$4) RETURNING id", [merchantId, staff.id, name, sha256(key)]);
-  await audit(db, merchantId, createdBy, "agent.create", { agentId: r.rows[0].id, name });
-  return { id: r.rows[0].id as string, name, key };
+  const r = await db.query("INSERT INTO agent_keys (merchant_id, staff_id, name, key_hash, scope) VALUES ($1,$2,$3,$4,$5) RETURNING id", [merchantId, staff.id, name, sha256(key), scope]);
+  await audit(db, merchantId, createdBy, "agent.create", { agentId: r.rows[0].id, name, scope });
+  return { id: r.rows[0].id as string, name, key, scope };
 }
 
 export async function listAgents(db: Db, merchantId: string) {
-  const r = await db.query("SELECT id, name, created_at, last_used_at, revoked_at FROM agent_keys WHERE merchant_id=$1 ORDER BY created_at", [merchantId]);
-  return r.rows.map((x) => ({ id: x.id as string, name: x.name as string, createdAt: x.created_at as Date, lastUsedAt: (x.last_used_at as Date | null) ?? null, revoked: !!x.revoked_at }));
+  const r = await db.query("SELECT id, name, scope, created_at, last_used_at, revoked_at FROM agent_keys WHERE merchant_id=$1 ORDER BY created_at", [merchantId]);
+  return r.rows.map((x) => ({ id: x.id as string, name: x.name as string, scope: (x.scope === "menu" ? "menu" : "full") as AgentScope, createdAt: x.created_at as Date, lastUsedAt: (x.last_used_at as Date | null) ?? null, revoked: !!x.revoked_at }));
 }
 
 export async function revokeAgent(db: Db, merchantId: string, id: string, by: string): Promise<boolean> {
@@ -390,15 +399,15 @@ export async function revokeAgent(db: Db, merchantId: string, id: string, by: st
 }
 
 /** The agent behind an API key, or null. Revoked keys and deactivated agents never match. */
-export async function authenticateAgent(db: Db, key: string | undefined): Promise<Staff | null> {
+export async function authenticateAgent(db: Db, key: string | undefined): Promise<(Staff & { agentScope: AgentScope }) | null> {
   if (!key || !key.startsWith("agt_")) return null;
   const r = await db.query(
-    `SELECT s.* FROM agent_keys k JOIN staff s ON s.id = k.staff_id WHERE k.key_hash=$1 AND k.revoked_at IS NULL AND s.active`,
+    `SELECT s.*, k.scope AS agent_scope FROM agent_keys k JOIN staff s ON s.id = k.staff_id WHERE k.key_hash=$1 AND k.revoked_at IS NULL AND s.active`,
     [sha256(key)],
   );
   if (!r.rows[0]) return null;
   void db.query("UPDATE agent_keys SET last_used_at = now() WHERE key_hash=$1", [sha256(key)]).catch(() => {});
-  return toStaff(r.rows[0]);
+  return { ...toStaff(r.rows[0]), agentScope: r.rows[0].agent_scope === "menu" ? "menu" : "full" };
 }
 
 // ---- connecting an agent with a one-time code -------------------------------------------------

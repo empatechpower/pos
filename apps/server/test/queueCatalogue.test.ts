@@ -19,6 +19,7 @@ let stop: () => Promise<void>;
 let app: Awaited<ReturnType<typeof buildApp>>;
 let base = "";
 let key = "";
+let fullKey = "";
 let n = 0;
 
 async function agent(url: string, o: { method?: string; body?: object } = {}) {
@@ -39,8 +40,11 @@ beforeAll(async () => {
   await createStaff(db, { merchantId: "qt", code: "OWN1", name: "Olive", role: "owner", pin: "999999" });
   const till = (await enroll(db, "qt", (await createEnrollmentCode(db, { merchantId: "qt", outletId: "EV", createdBy: null })).code, "Owner laptop"))!.token;
   const login = await (await fetch(base + "/api/auth/login", { method: "POST", headers: { "content-type": "application/json", "x-device-token": till }, body: JSON.stringify({ code: "OWN1", pin: "999999" }) })).json() as any;
-  const made = await (await fetch(base + "/api/agents", { method: "POST", headers: { "content-type": "application/json", "x-device-token": till, authorization: `Bearer ${login.token}` }, body: JSON.stringify({ name: "Queue agent" }) })).json() as any;
-  key = made.key;
+  const made = await (await fetch(base + "/api/agents", { method: "POST", headers: { "content-type": "application/json", "x-device-token": till, authorization: `Bearer ${login.token}` }, body: JSON.stringify({ name: "Queue agent", scope: "menu" }) })).json() as any;
+  key = made.key; // the narrow key: the whole catalogue below is done with it
+  expect(made.scope).toBe("menu");
+  fullKey = (await (await fetch(base + "/api/agents", { method: "POST", headers: { "content-type": "application/json", "x-device-token": till, authorization: `Bearer ${login.token}` }, body: JSON.stringify({ name: "Standard agent" }) })).json() as any).key;
+  expect((await fetch(base + "/api/agents", { method: "POST", headers: { "content-type": "application/json", "x-device-token": till, authorization: `Bearer ${login.token}` }, body: JSON.stringify({ name: "X", scope: "everything" }) })).status).toBe(400);
   // The brief's own examples, as items of the test shop.
   for (const p of [{ name: "Iced Lemon Tea", priceCents: 320 }, { name: "Ice Lemon Tea (Large)", priceCents: 420 }, { name: "Chicken Rice", priceCents: 550 }, { name: "Mushroom Soup", priceCents: 600, description: "Creamy" }])
     expect((await agent("/api/catalog/products", { body: { ...p, category: "Queue Test" } })).status).toBe(200);
@@ -104,5 +108,20 @@ describe("the agent's key is enough for the Phase 1 catalogue (brief 13.7)", () 
     expect((await agent("/api/wallet/topup", { body: { customerId: "x", amountCents: 100, idempotencyKey: "q1" } })).status).toBe(403);
     expect((await agent("/api/staff", { body: { code: "Z", name: "Z", pin: "1234", role: "owner" } })).status).toBe(403);
     expect((await agent("/api/agents")).status).toBe(403);
+  });
+
+  it("a menu-only key reaches nothing beyond the catalogue's own calls (brief 12.3: grant exactly this); a standard key still does", async () => {
+    const day = new Date().toISOString().slice(0, 10);
+    const full = async (url: string, method = "GET") => (await fetch(base + url, { method, headers: { "x-agent-key": fullKey, "x-agent-actor": "test", "x-forwarded-for": "198.51.100.251" } })).status;
+    for (const url of [`/api/reports/orders?from=${day}&to=${day}`, "/api/reports/credit", "/api/wallet/reconciliation", "/api/reports/costs", "/api/retention"]) {
+      const r = await agent(url);
+      expect([url, r.status, r.json.error]).toEqual([url, 403, "not_allowed_for_this_key"]);
+      expect([url, await full(url)]).toEqual([url, 200]);
+    }
+    // Other catalogue calls are not on its list either: deleting an item, for one.
+    const p = await item("Mushroom Soup");
+    const del = await agent(`/api/catalog/products/${p.id}`, { method: "DELETE" });
+    expect([del.status, del.json.error]).toEqual([403, "not_allowed_for_this_key"]);
+    expect((await item("Mushroom Soup")).id).toBe(p.id);
   });
 });
