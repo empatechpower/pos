@@ -212,7 +212,8 @@ export class MerchantQueue {
         const row = (await c.query(
           "INSERT INTO mq_requests (request_id, merchant_id, telegram_user_id, telegram_chat_id, telegram_message_id, telegram_update_id, message_text, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8) RETURNING *",
           [id, allowed.merchant_id, user, chat, message, update, words, at])).rows[0];
-        await this.log(c, id, "bot", "created", { merchant_id: allowed.merchant_id, telegram_user_id: user, by: allowed.display_name });
+        // The merchant's own words are part of the trail (8.6: completeness; TC-10: an attempt to talk the agent round must be visible here).
+        await this.log(c, id, "bot", "created", { merchant_id: allowed.merchant_id, telegram_user_id: user, by: allowed.display_name, message_text: words });
         return { entry: entryOf(row), created: true };
       });
     } catch (e) {
@@ -272,7 +273,7 @@ export class MerchantQueue {
 
   /** The merchant's answer to the agent's question (7.3): added to the same request, which then waits to be worked on again from the start. */
   async followup(id: string, b: Record<string, unknown>): Promise<{ entry: QueueEntry; changed: boolean }> {
-    const user = whole(b.telegram_user_id), message = whole(b.telegram_message_id), words = text(b.text, 4000);
+    const user = whole(b.telegram_user_id), message = whole(b.telegram_message_id), words = text(b.text, 4096);
     if (user === null || message === null || !words) throw new QueueError(400, "bad_request");
     let refused = false;
     const out = await this.tx(async (c) => {
@@ -288,7 +289,7 @@ export class MerchantQueue {
       const r = (await c.query(
         "UPDATE mq_requests SET followups = followups || $2::jsonb, status='queued', phase='prepare', merchant_decision='none', confirmation_expires_at=NULL, claim_token=NULL, claimed_at=NULL, attempts=0, updated_at=$3 WHERE request_id=$1 RETURNING *",
         [id, JSON.stringify([{ at: at.toISOString(), telegram_message_id: message, text: words }]), at])).rows[0];
-      await this.log(c, id, "merchant", "followup", { telegram_user_id: user, telegram_message_id: message });
+      await this.log(c, id, "merchant", "followup", { telegram_user_id: user, telegram_message_id: message, text: words });
       return { entry: entryOf(r), changed: true };
     });
     if (!out) return this.refuse(id, "bot", "followup_refused", { telegram_user_id: user }, 403, "not_your_request");
