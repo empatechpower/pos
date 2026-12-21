@@ -1,10 +1,17 @@
 import { randomBytes } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { isKgUnit, optionPriceKey, type Catalog, type ImportItem, type ImportProblem, type OptionGroup } from "@pos/core";
+import { BARCODE, BARCODES_MAX, codesOf, tidyBarcodes, isKgUnit, optionPriceKey, type Catalog, type ImportItem, type ImportProblem, type OptionGroup } from "@pos/core";
 import { audit, type Permission } from "./auth.js";
 import type { PgCatalogStore } from "./catalog.js";
 import type { Db } from "./db/pool.js";
 import { onHandAt } from "./stock.js";
+
+/** A row's other barcodes as sent by the screen: a list of barcodes, or nothing. Null when it is neither. */
+const moreOf = (v: unknown): string[] | null => {
+  if (v === undefined || v === null) return [];
+  if (!Array.isArray(v) || v.length > BARCODES_MAX || v.some((x) => typeof x !== "string" || !BARCODE.test(x))) return null;
+  return tidyBarcodes(v).codes;
+};
 
 /**
  * Bringing in a merchant's item list in one go, and the two figures a grocery needs beside the price: what an item cost, and the
@@ -70,10 +77,16 @@ function withSizes(existing: Existing | undefined, r: ImportItem, oldBase?: numb
   for (const z of r.sizes!) {
     const add = z.priceCents - r.priceCents;
     const c = choices.find((x) => sameSize(x.name, z.name));
-    if (!c) { choices.push({ id: fresh(z.name), name: z.name, priceCents: add, ...(z.barcode ? { barcode: z.barcode } : {}), ...(!g && add === 0 && !choices.some((x) => x.default) ? { default: true } : {}) }); changed = true; said.push(`${z.name} ${money(z.priceCents)}`); continue; }
+    if (!c) { choices.push({ id: fresh(z.name), name: z.name, priceCents: add, ...(z.barcode ? { barcode: z.barcode } : {}), ...(z.moreBarcodes?.length ? { moreBarcodes: z.moreBarcodes } : {}), ...(!g && add === 0 && !choices.some((x) => x.default) ? { default: true } : {}) }); changed = true; said.push(`${z.name} ${money(z.priceCents)}`); continue; }
     if (c.priceCents !== add || (z.barcode && c.barcode !== z.barcode)) { changed = true; said.push(`${z.name} ${money(z.priceCents)}`); }
     c.priceCents = add;
-    if (z.barcode) c.barcode = z.barcode;
+    if (z.barcode) {
+      // The file's first code is the size's main one; the others are added to what the size already carries.
+      const all = tidyBarcodes([z.barcode, ...(z.moreBarcodes ?? []), ...codesOf(c)]).codes.slice(0, BARCODES_MAX);
+      if (all.length !== codesOf(c).length) changed = true;
+      c.barcode = all[0]!;
+      if (all.length > 1) c.moreBarcodes = all.slice(1); else delete c.moreBarcodes;
+    }
   }
   if (!changed) return { options: null };
   const group: OptionGroup = g ? { ...g, choices } : { id: groups.some((x) => x.id === "size") ? `size-${randomBytes(2).toString("hex")}` : "size", name: "Size", kind: "single", required: true, variant: true, choices };
@@ -85,11 +98,13 @@ export function planImport(rows: readonly ImportItem[], catalog: Pick<Catalog, "
   const problems: ImportProblem[] = [];
   const items: PlannedItem[] = [];
   const prices = catalog.pricebooks.find((b) => b.id === catalog.defaultPricebookId)?.prices ?? {};
-  const byCode = new Map(catalog.products.filter((p) => p.barcode).map((p) => [p.barcode!, p]));
+  // Any of an item's barcodes recognises it. (Where one code is on several items, the first of them.)
+  const byCode = new Map<string, (typeof catalog.products)[number]>();
+  for (const p of catalog.products) for (const code of codesOf(p)) if (!byCode.has(code)) byCode.set(code, p);
   const byName = new Map<string, (typeof catalog.products)[number] | null>();
   for (const p of catalog.products) { const k = p.name.trim().toLowerCase(); byName.set(k, byName.has(k) ? null : p); } // null = two items share the name
   // Which item each size's barcode is on.
-  const bySizeCode = new Map(catalog.products.flatMap((p) => (p.options ?? []).filter((g) => g.variant).flatMap((g) => g.choices.filter((c) => c.barcode).map((c) => [c.barcode!, p] as const))));
+  const bySizeCode = new Map(catalog.products.flatMap((p) => (p.options ?? []).filter((g) => g.variant).flatMap((g) => g.choices.flatMap((c) => codesOf(c).map((code) => [code, p] as const)))));
   // The other price lists, by the label a column may carry: the list's name or its id.
   const books = new Map(catalog.pricebooks.flatMap((b) => [[plain(b.name), b], [plain(b.id), b]] as const));
   const noBook = new Set<string>();
@@ -111,7 +126,7 @@ export function planImport(rows: readonly ImportItem[], catalog: Pick<Catalog, "
     const key = r.name.trim().toLowerCase();
     const codes = [...(r.barcode ? [r.barcode] : []), ...(r.sizes ?? []).flatMap((z) => (z.barcode ? [z.barcode] : []))];
     const twice = codes.find((c, n) => seenCode.has(c) || codes.indexOf(c) !== n);
-    if (twice) { bad(`${r.name}: the barcode ${twice} is also on ${seenCode.has(twice) ? `row ${seenCode.get(twice)}` : "another of its sizes"}. One barcode belongs to one item.`); continue; }
+    if (twice) { bad(`${r.name}: the barcode ${twice} is also on ${seenCode.has(twice) ? `row ${seenCode.get(twice)}` : "another of its sizes"}. In a file each row needs a first barcode of its own; a barcode that two items share is added on the item itself.`); continue; }
     if (!r.barcode && seenName.has(key)) { bad(`${r.name}: this name is also on row ${seenName.get(key)}, and neither has a barcode to tell them apart.`); continue; }
     let existing = r.barcode ? byCode.get(r.barcode) : undefined;
     if (r.sizes) {
@@ -125,7 +140,7 @@ export function planImport(rows: readonly ImportItem[], catalog: Pick<Catalog, "
       const n = byName.get(key);
       if (n === null) { bad(`${r.name}: two items on the menu already have this name, so it is not clear which one this row is. Give it a barcode.`); continue; }
       // A row with a barcode never takes over an item that already carries a different barcode.
-      if (n && !(r.barcode && n.barcode && n.barcode !== r.barcode)) existing = n;
+      if (n && !(r.barcode && n.barcode && !codesOf(n).includes(r.barcode))) existing = n;
     }
     if (existing && seenId.has(existing.id)) { bad(`${r.name}: this is the same item as row ${seenId.get(existing.id)}.`); continue; }
     for (const c of codes) seenCode.set(c, r.row);
@@ -184,7 +199,12 @@ export function planImport(rows: readonly ImportItem[], catalog: Pick<Catalog, "
       if (was && !now && existing.bcrs) { extra.deposit = "review"; changes.push("the name no longer says BCRS: the container deposit stays ON unless you choose to turn it off"); }
       if (existing.category !== r.category) changes.push(`category: ${existing.category} to ${r.category}`);
       if (prices[id] !== r.priceCents && !r.openPrice) changes.push(`price: ${prices[id] === undefined ? "none" : money(prices[id]!)} to ${money(r.priceCents)}`);
-      if (r.barcode && existing.barcode !== r.barcode) changes.push(`barcode: ${existing.barcode ?? "none"} to ${r.barcode}`);
+      if (r.barcode) {
+        const had = codesOf(existing), fresh = [r.barcode, ...(r.moreBarcodes ?? [])].filter((code) => !had.some((h) => h.toLowerCase() === code.toLowerCase()));
+        if (existing.barcode !== r.barcode && !existing.barcode) changes.push(`barcode: none to ${r.barcode}`);
+        else if (existing.barcode !== r.barcode) changes.push(`main barcode: ${existing.barcode} to ${r.barcode}`);
+        if (fresh.filter((code) => code !== r.barcode || existing.barcode).length) changes.push(`${fresh.length} more barcode${fresh.length === 1 ? "" : "s"}`);
+      }
       if (r.costCents !== undefined && have.costs[id] !== r.costCents) changes.push(`cost: ${have.costs[id] === undefined ? "none" : money(have.costs[id]!)} to ${money(r.costCents)}`);
       // A weighed item's stock is kept in grams and shown in kg.
       const amount = (n: number | null | undefined, none = ""): string => (n === undefined || n === null ? none : isKgUnit(r.unit) ? `${(n / 1000).toFixed(3)} kg` : String(n));
@@ -235,7 +255,8 @@ export function registerImport(app: FastifyInstance, d: ImportDeps) {
       const name = String(x?.name ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
       const price = int(x?.priceCents, 0, 10_000_000), cost = int(x?.costCents, 0, 10_000_000), stock = int(x?.stockQty, 0, 100_000_000), low = int(x?.lowLevel, 0, 100_000_000);
       const barcode = x?.barcode === undefined || x.barcode === null || x.barcode === "" ? undefined : String(x.barcode);
-      if (!name || price === undefined || [price, cost, stock, low].some((v) => Number.isNaN(v)) || (barcode !== undefined && !/^[A-Za-z0-9._-]{3,40}$/.test(barcode))) return null;
+      const more = moreOf(x?.moreBarcodes);
+      if (!name || price === undefined || [price, cost, stock, low].some((v) => Number.isNaN(v)) || (barcode !== undefined && !/^[A-Za-z0-9._-]{3,40}$/.test(barcode)) || more === null || (more.length && !barcode)) return null;
       const text = (v: unknown, max: number) => (typeof v === "string" && v.trim() ? v.replace(/\s+/g, " ").trim().slice(0, max) : undefined);
       const description = text(x.description, 300);
       // Prices in other price lists: label to whole cents.
@@ -251,20 +272,21 @@ export function registerImport(app: FastifyInstance, d: ImportDeps) {
         for (const z of x.sizes as Array<Record<string, unknown>>) {
           const zn = text(z?.name, 40), zp = int(z?.priceCents, 0, 10_000_000);
           const zb = z?.barcode === undefined || z.barcode === null || z.barcode === "" ? undefined : String(z.barcode);
-          if (!zn || zp === undefined || Number.isNaN(zp) || (zb !== undefined && !/^[A-Za-z0-9._-]{3,40}$/.test(zb))) return null;
+          const zmore = moreOf(z?.moreBarcodes);
+          if (!zn || zp === undefined || Number.isNaN(zp) || (zb !== undefined && !/^[A-Za-z0-9._-]{3,40}$/.test(zb)) || zmore === null || (zmore.length && !zb)) return null;
           let zprices: Record<string, number> | undefined;
           if (z.prices !== undefined && z.prices !== null) {
             if (typeof z.prices !== "object" || Array.isArray(z.prices) || Object.keys(z.prices).length > 20) return null;
             for (const [k, v] of Object.entries(z.prices as Record<string, unknown>)) { if (!k.trim() || k.length > 60 || v === null || Number.isNaN(int(v, 0, 10_000_000))) return null; (zprices ??= {})[k.trim()] = v as number; }
           }
-          sizes.push({ name: zn, priceCents: zp, ...(zb ? { barcode: zb } : {}), ...(zprices ? { prices: zprices } : {}) });
+          sizes.push({ name: zn, priceCents: zp, ...(zb ? { barcode: zb } : {}), ...(zmore.length ? { moreBarcodes: zmore } : {}), ...(zprices ? { prices: zprices } : {}) });
         }
         if (new Set(sizes.map((z) => z.name.toLowerCase())).size !== sizes.length) return null;
       }
       // An item with sizes costs what its cheapest size costs; stock is not counted per size, so it carries no stock figures.
       const addOns = Array.isArray(x.addOns) ? [...new Set((x.addOns as unknown[]).filter((v): v is string => typeof v === "string").map((v) => v.replace(/\s+/g, " ").trim().slice(0, 60)).filter(Boolean))].slice(0, 20) : [];
       const sized = sizes ? { sizes, priceCents: Math.min(...sizes.map((z) => z.priceCents)) } : {};
-      out.push({ row: Number(x.row) || out.length + 2, name, category: String(x.category ?? "").replace(/\s+/g, " ").trim().slice(0, 60), priceCents: price, ...(typeof x.subcategory === "string" && x.subcategory.trim() ? { subcategory: x.subcategory.replace(/\s+/g, " ").trim().slice(0, 60) } : {}), ...(barcode && !sizes ? { barcode } : {}), ...(cost !== undefined ? { costCents: cost } : {}), ...(stock !== undefined && !sizes ? { stockQty: stock } : {}), ...(low !== undefined && !sizes ? { lowLevel: low } : {}), ...(x.unit ? { unit: String(x.unit).slice(0, 12) } : {}), ...(description ? { description } : {}), ...(prices ? { prices } : {}), ...(x.openPrice === true ? { openPrice: true } : {}), ...(addOns.length ? { addOns } : {}), ...sized });
+      out.push({ row: Number(x.row) || out.length + 2, name, category: String(x.category ?? "").replace(/\s+/g, " ").trim().slice(0, 60), priceCents: price, ...(typeof x.subcategory === "string" && x.subcategory.trim() ? { subcategory: x.subcategory.replace(/\s+/g, " ").trim().slice(0, 60) } : {}), ...(barcode && !sizes ? { barcode } : {}), ...(barcode && !sizes && more.length ? { moreBarcodes: more } : {}), ...(cost !== undefined ? { costCents: cost } : {}), ...(stock !== undefined && !sizes ? { stockQty: stock } : {}), ...(low !== undefined && !sizes ? { lowLevel: low } : {}), ...(x.unit ? { unit: String(x.unit).slice(0, 12) } : {}), ...(description ? { description } : {}), ...(prices ? { prices } : {}), ...(x.openPrice === true ? { openPrice: true } : {}), ...(addOns.length ? { addOns } : {}), ...sized });
     }
     return out;
   };
@@ -321,7 +343,7 @@ export function registerImport(app: FastifyInstance, d: ImportDeps) {
            unit = CASE WHEN $6 THEN EXCLUDED.unit ELSE inventory_items.unit END`,
         [merchantId, i.id, i.name, i.byWeight ? "g" : i.unit ?? "pcs", i.lowLevel ?? null, !!i.byWeight]);
     }
-    const r = await d.catalogAdmin.importProducts(todo.map((i) => ({ id: i.id, name: i.name, category: i.category, ...(i.subcategory ? { subcategory: i.subcategory } : {}), priceCents: i.priceCents, barcode: i.barcode, tracked: tracked.includes(i), description: i.description, options: i.options, bookPrices: i.bookPrices, ...(i.optionPrices ? { optionPrices: i.optionPrices } : {}), ...(i.openPrice ? { openPrice: true } : {}), ...(i.byWeight ? { byWeight: true } : {}), ...(i.deposit === "on" ? { bcrs: true } : i.deposit === "review" && depositOff ? { bcrs: false } : {}) })));
+    const r = await d.catalogAdmin.importProducts(todo.map((i) => ({ id: i.id, name: i.name, category: i.category, ...(i.subcategory ? { subcategory: i.subcategory } : {}), priceCents: i.priceCents, barcode: i.barcode, ...(i.moreBarcodes?.length ? { moreBarcodes: i.moreBarcodes } : {}), tracked: tracked.includes(i), description: i.description, options: i.options, bookPrices: i.bookPrices, ...(i.optionPrices ? { optionPrices: i.optionPrices } : {}), ...(i.openPrice ? { openPrice: true } : {}), ...(i.byWeight ? { byWeight: true } : {}), ...(i.deposit === "on" ? { bcrs: true } : i.deposit === "review" && depositOff ? { bcrs: false } : {}) })));
     if (!r.ok) return reply.code(409).send({ error: "not_imported", problems: r.problems.slice(0, 20) });
     for (const i of todo) if (i.costCents !== undefined) await db.query("INSERT INTO product_costs (merchant_id, product_id, cost_cents) VALUES ($1,$2,$3) ON CONFLICT (merchant_id, product_id) DO UPDATE SET cost_cents=EXCLUDED.cost_cents, updated_at=now()", [merchantId, i.id, i.costCents]);
     // The stock figure in the file is a count: recorded as a movement of the difference, like any stocktake.

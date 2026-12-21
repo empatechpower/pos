@@ -230,11 +230,41 @@ describe("a barcode on each variant", () => {
     expect(findByBarcode(menu, "9000000000001")!.variant).toBeUndefined();
     expect(findByBarcode(menu, "nope")).toBeNull();
   });
-  it("one code means one thing across the whole menu, and only a variant carries one", async () => {
+  it("an item carries as many barcodes as it needs, and any of them finds it", async () => {
+    const { findAllByBarcode, codesOf, tidyBarcodes, splitBarcodes } = await import("../src/catalog.js");
+    const c = cat();
+    // A drink bought from 50 origins: 50 codes on the one item.
+    const fifty = Array.from({ length: 50 }, (_, i) => `88800000${String(i).padStart(5, "0")}`);
+    c.products[0]!.moreBarcodes = fifty;
+    c.products[0]!.options![0]!.choices[1]!.moreBarcodes = ["LARGE-MY", "LARGE-TH"];
+    expect(validateCatalog(c)).toEqual([]);
+    const menu = menuFor(c, { outletId: "o", channelId: "dine" });
+    expect(codesOf(menu.find((m) => m.id === "coffee"))).toHaveLength(51);
+    for (const code of [fifty[0]!, fifty[49]!, "9000000000001"]) expect(findAllByBarcode(menu, code).map((x) => x.item.id)).toEqual(["coffee"]);
+    expect(findAllByBarcode(menu, "large-th")[0]).toMatchObject({ item: { id: "coffee" }, code: "LARGE-TH", variant: [{ groupId: "size", choiceId: "l" }] });
+    expect(findAllByBarcode(menu, "nope")).toEqual([]);
+    // A list as typed or read from a sheet: blanks and repeats go, the order stays; something that is not a barcode is named.
+    expect(tidyBarcodes(splitBarcodes("888001, 888002;888001 | 888003\n888002"))).toEqual({ codes: ["888001", "888002", "888003"] });
+    expect(tidyBarcodes(["888001", "a b"])).toEqual({ codes: ["888001"], bad: "a b" });
+  });
+  it("the same barcode may be on several items: all of them are found, for the cashier to choose", async () => {
+    const { findAllByBarcode, findByBarcode } = await import("../src/catalog.js");
+    const c = cat();
+    c.products[1]!.barcode = "9000000000012"; // also the Large coffee's own code
+    c.products[1]!.moreBarcodes = ["9000000000001"]; // also the coffee's own code
+    expect(validateCatalog(c)).toEqual([]);
+    const menu = menuFor(c, { outletId: "o", channelId: "dine" });
+    const both = findAllByBarcode(menu, "9000000000012");
+    expect(both.map((x) => x.item.id).sort()).toEqual(["coffee", c.products[1]!.id].sort());
+    expect(both.find((x) => x.item.id === "coffee")!.variant).toEqual([{ groupId: "size", choiceId: "l" }]);
+    expect(findAllByBarcode(menu, "9000000000001")).toHaveLength(2);
+    expect(findByBarcode(menu, "9000000000012")).not.toBeNull(); // the old single answer is the first of them
+  });
+  it("inside one item a code still means one thing, and only a variant carries one", async () => {
     const { validateCatalog } = await import("../src/catalog.js");
     expect(validateCatalog(cat())).toEqual([]);
     const clash = cat();
-    clash.products[1]!.barcode = "9000000000012";
+    clash.products[0]!.moreBarcodes = ["9000000000012"]; // the item itself and its Large size
     expect(validateCatalog(clash).join(" ")).toContain("is on both");
     const wrong = cat();
     wrong.products[0]!.options![1]!.choices[0]!.barcode = "9000000000099";

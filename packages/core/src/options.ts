@@ -13,6 +13,8 @@ export interface OptionChoice {
   soldOut?: boolean;
   /** A variant's own barcode or SKU (14 Nov handout 1.2: each variant is its own SKU). Scanning it adds the item as this variant. */
   barcode?: string;
+  /** Its other barcodes: the same variant from another origin or supplier carries a different code. Any of them adds this variant. No fixed number. */
+  moreBarcodes?: string[];
   /** Pre-selected for required single-choice groups. */
   default?: boolean;
   /** Combos: the menu item this choice stands for. Its sold-out state follows that item, and a kitchen ticket prints it as its own item. */
@@ -62,6 +64,8 @@ export interface VariantCell {
   priceCents?: Cents;
   /** This combination's own barcode or SKU: scanning it adds the item as exactly this variant. */
   barcode?: string;
+  /** This combination's other barcodes (see OptionChoice.moreBarcodes). */
+  moreBarcodes?: string[];
   /** What this combination costs the shop on top of the item's own cost, in place of the two choices' costs. */
   costCents?: Cents;
   /** The stock this combination uses on top of the item's own, in place of the two choices' own use. */

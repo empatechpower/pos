@@ -32,6 +32,11 @@ export interface Product {
   subcategory?: string;
   /** Its barcode or SKU: the till adds the item when this is scanned or typed. */
   barcode?: string;
+  /**
+   * Its other barcodes. One item can carry many (the same drink from different origins has a different code on each): there is no fixed
+   * number. Any of them adds the item. The same code may also be on more than one item; the till then asks which one.
+   */
+  moreBarcodes?: string[];
   soldOut?: boolean;
   pointsExempt?: boolean;
   /** This item's price already includes tax (overrides the merchant default). */
@@ -502,26 +507,72 @@ export function menuFor(catalog: Catalog, ctx: PriceContext): MenuEntry[] {
 /** What one unit of a menu item costs before options: the member price for a member when there is one, else the price everyone pays. */
 export const basePriceFor = (m: { priceCents: Cents; memberPriceCents?: Cents }, member: boolean): Cents => (member && m.memberPriceCents !== undefined ? m.memberPriceCents : m.priceCents);
 
+/** What a barcode or SKU may be: 3 to 40 letters, digits, dots or dashes. */
+export const BARCODE = /^[A-Za-z0-9._-]{3,40}$/;
+/** The most barcodes one item (or one variant) may carry. Far above any real need; it only stops a runaway list. */
+export const BARCODES_MAX = 500;
+
+/** Every barcode of an item, a variant choice or a combination: its main one first, then the others. */
+export const codesOf = (x: { barcode?: string; moreBarcodes?: readonly string[] } | undefined): string[] => (x ? [...(x.barcode ? [x.barcode] : []), ...(x.moreBarcodes ?? [])] : []);
+
 /**
- * What a scanned or typed code means on this menu: an item, or an item as one of its variants. For a variant, the choices that makes
- * (that variant, plus the usual defaults for the rest) are returned too. Null when no item here carries the code.
+ * A list of barcodes as typed, scanned or read from a sheet, made tidy: blanks dropped, and a code given twice (in any letter case) kept
+ * once, in the order given. `bad` is the first one that is not a barcode at all, when there is one.
  */
-export function findByBarcode<M extends Product>(menu: readonly M[], code: string): { item: M; variant?: ChosenOptionInput[] } | null {
+export function tidyBarcodes(list: readonly unknown[]): { codes: string[]; bad?: string } {
+  const codes: string[] = [], seen = new Set<string>();
+  for (const v of list) {
+    const code = String(v ?? "").trim();
+    if (!code) continue;
+    if (!BARCODE.test(code)) return { codes, bad: code };
+    if (seen.has(code.toLowerCase())) continue;
+    seen.add(code.toLowerCase());
+    codes.push(code);
+  }
+  return { codes };
+}
+
+/** Several barcodes written in one box or one cell of a sheet: separated by commas, semicolons, bars, spaces or new lines. */
+export const splitBarcodes = (text: string): string[] => text.split(/[\s,;|]+/).filter(Boolean);
+
+export interface BarcodeMatch<M> { item: M; variant?: ChosenOptionInput[]; /** The code as the item carries it. */ code: string }
+
+/**
+ * Everything on this menu that a scanned or typed code means: an item, or an item as one of its variants (with the choices that makes:
+ * that variant, plus the usual defaults for the rest). One code can be on several items; an item appears once, as its first match.
+ */
+export function findAllByBarcode<M extends Product>(menu: readonly M[], code: string): BarcodeMatch<M>[] {
   const want = code.trim().toLowerCase();
-  if (!want) return null;
+  if (!want) return [];
+  const has = (x: { barcode?: string; moreBarcodes?: readonly string[] } | undefined) => codesOf(x).find((c) => c.toLowerCase() === want);
+  const out: BarcodeMatch<M>[] = [];
   for (const m of menu) {
-    if (m.barcode?.toLowerCase() === want) return { item: m };
+    const own = has(m);
+    if (own) { out.push({ item: m, code: own }); continue; }
+    let found: BarcodeMatch<M> | undefined;
     for (const g of m.options ?? []) {
-      const c = g.variant ? g.choices.find((x) => x.barcode?.toLowerCase() === want) : undefined;
-      if (c) return { item: m, variant: [...defaultSelection(m.options).filter((s) => s.groupId !== g.id), { groupId: g.id, choiceId: c.id }] };
+      if (!g.variant) continue;
+      for (const c of g.choices) {
+        const hit = has(c);
+        if (hit) { found = { item: m, code: hit, variant: [...defaultSelection(m.options).filter((s) => s.groupId !== g.id), { groupId: g.id, choiceId: c.id }] }; break; }
+      }
+      if (found) break;
     }
     // A combination's own code (Medium + Iced) picks both axes at once.
-    const ax = variantAxes(m.options);
-    if (ax) for (const a of ax[0].choices) for (const [bId, cell] of Object.entries(a.cells ?? {})) {
-      if (cell.barcode?.toLowerCase() === want && ax[1].choices.some((b) => b.id === bId)) return { item: m, variant: [...defaultSelection(m.options).filter((s) => s.groupId !== ax[0].id && s.groupId !== ax[1].id), { groupId: ax[0].id, choiceId: a.id }, { groupId: ax[1].id, choiceId: bId }] };
+    const ax = found ? null : variantAxes(m.options);
+    if (ax) outer: for (const a of ax[0].choices) for (const [bId, cell] of Object.entries(a.cells ?? {})) {
+      const hit = has(cell);
+      if (hit && ax[1].choices.some((b) => b.id === bId)) { found = { item: m, code: hit, variant: [...defaultSelection(m.options).filter((s) => s.groupId !== ax[0].id && s.groupId !== ax[1].id), { groupId: ax[0].id, choiceId: a.id }, { groupId: ax[1].id, choiceId: bId }] }; break outer; }
     }
+    if (found) out.push(found);
   }
-  return null;
+  return out;
+}
+
+/** The first thing on this menu that carries the code, or null. Where a code may be on several items, use findAllByBarcode. */
+export function findByBarcode<M extends Product>(menu: readonly M[], code: string): { item: M; variant?: ChosenOptionInput[] } | null {
+  const first = findAllByBarcode(menu, code)[0];
+  return first ? { item: first.item, ...(first.variant ? { variant: first.variant } : {}) } : null;
 }
 
 export const channelById = (catalog: Catalog, id: string): Channel | undefined => catalog.channels.find((c) => c.id === id);
@@ -534,11 +585,16 @@ export function validateCatalog(c: Catalog): string[] {
   const products = new Set(c.products.map((p) => p.id));
   const byId = new Map(c.products.map((p) => [p.id, p]));
   if (!books.has(c.defaultPricebookId)) problems.push("default pricebook does not exist");
-  // One code means one thing: an item's barcode and every variant's barcode are all different from each other.
-  const codes = new Map<string, string>();
+  // A code may be on more than one item (the till then asks which one). Inside ONE item a code still means one thing: the item itself
+  // or exactly one of its variants.
   for (const p of c.products) {
-    const mine: Array<[string, string]> = [...(p.barcode ? [[p.barcode, p.name] as [string, string]] : []), ...(p.options ?? []).flatMap((g) => g.choices.filter((x) => x.barcode).map((x): [string, string] => [x.barcode!, `${p.name} (${x.name})`])), ...(p.options ?? []).flatMap((g) => g.choices.flatMap((x) => Object.entries(x.cells ?? {}).filter(([, cell]) => cell?.barcode).map(([bId, cell]): [string, string] => [cell.barcode!, `${p.name} (${x.name} + ${(p.options ?? []).flatMap((o) => o.choices).find((o) => o.id === bId)?.name ?? bId})`])))];
-    for (const [code, what] of mine) { const k = code.toLowerCase(); if (codes.has(k)) problems.push(`the barcode ${code} is on both ${codes.get(k)} and ${what}`); else codes.set(k, what); }
+    const lists: Array<[string, { barcode?: string; moreBarcodes?: readonly string[] }]> = [[p.name, p], ...(p.options ?? []).flatMap((g) => g.choices.flatMap((x): Array<[string, { barcode?: string; moreBarcodes?: readonly string[] }]> => [[`${p.name} (${x.name})`, x], ...Object.entries(x.cells ?? {}).map(([bId, cell]): [string, { barcode?: string; moreBarcodes?: readonly string[] }] => [`${p.name} (${x.name} + ${(p.options ?? []).flatMap((h) => h.choices).find((y) => y.id === bId)?.name ?? bId})`, cell])]))];
+    const codes = new Map<string, string>();
+    for (const [what, x] of lists) {
+      const mine = codesOf(x);
+      if (mine.length > BARCODES_MAX) problems.push(`${what}: at most ${BARCODES_MAX} barcodes`);
+      for (const code of mine) { const k = code.toLowerCase(); if (codes.has(k) && codes.get(k) !== what) problems.push(`the barcode ${code} is on both ${codes.get(k)} and ${what}`); else codes.set(k, what); }
+    }
   }
   for (const p of c.products) {
     if (p.containersPerUnit !== undefined && packPer(p.containersPerUnit) !== p.containersPerUnit) problems.push(`${p.name}: containers in each must be a whole number from 1 to 20`);
@@ -651,6 +707,7 @@ export function validateOptions(productId: string, groups: readonly OptionGroup[
         if (cell.priceCents !== undefined && (!Number.isSafeInteger(cell.priceCents) || cell.priceCents < 0)) at(`${what}: the price must be an amount of 0 or more`);
         if (cell.costCents !== undefined && (!Number.isSafeInteger(cell.costCents) || cell.costCents < 0)) at(`${what}: the cost must be an amount of 0 or more`);
         if (cell.barcode !== undefined && !/^[A-Za-z0-9._-]{3,40}$/.test(cell.barcode)) at(`${what}: a barcode is 3 to 40 letters, digits, dots or dashes`);
+        if (cell.moreBarcodes !== undefined && (!Array.isArray(cell.moreBarcodes) || cell.moreBarcodes.length > BARCODES_MAX || cell.moreBarcodes.some((b) => typeof b !== "string" || !BARCODE.test(b)))) at(`${what}: a barcode is 3 to 40 letters, digits, dots or dashes`);
         if (cell.uses !== undefined && (!Array.isArray(cell.uses) || cell.uses.length > 20 || cell.uses.some((u) => !u || typeof u.itemId !== "string" || !u.itemId || !Number.isInteger(u.qty) || u.qty <= 0 || u.qty > 1_000_000))) at(`${what}: stock use is a list of up to 20 stock items, each a whole number above 0`);
         for (const k of ["soldOut", "off"] as const) if (cell[k] !== undefined && typeof cell[k] !== "boolean") at(`${what}: ${k} is true or false`);
       }
@@ -694,6 +751,7 @@ export function validateOptions(productId: string, groups: readonly OptionGroup[
       if (!Number.isSafeInteger(c.priceCents) || c.priceCents < 0) at(`choice "${c.name}" has an invalid price`);
       if (c.prefix !== undefined && !OPTION_PREFIXES.includes(c.prefix)) at(`choice "${c.name}" has an unknown prefix`);
       if (c.barcode !== undefined && (!g.variant || !/^[A-Za-z0-9._-]{3,40}$/.test(c.barcode))) at(`choice "${c.name}": a barcode is 3 to 40 letters, digits, dots or dashes, and only a variant has one`);
+      if (c.moreBarcodes !== undefined && (!g.variant || !Array.isArray(c.moreBarcodes) || c.moreBarcodes.length > BARCODES_MAX || c.moreBarcodes.some((b) => typeof b !== "string" || !BARCODE.test(b)))) at(`choice "${c.name}": a barcode is 3 to 40 letters, digits, dots or dashes, and only a variant has one`);
       if (c.maxEach !== undefined && (g.kind !== "qty" || !Number.isInteger(c.maxEach) || c.maxEach < 1)) at(`choice "${c.name}": its own most is a whole number of 1 or more, in a "how many" group only`);
       if (c.default) defaults++;
     }

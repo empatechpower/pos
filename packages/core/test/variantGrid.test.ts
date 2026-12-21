@@ -116,8 +116,8 @@ describe("the variant grid", () => {
     // Every combination switched off leaves nothing to sell.
     const allOff = [{ ...size, choices: size.choices.map((c) => ({ ...c, cells: { hot: { off: true }, iced: { off: true } } })) }, temp];
     expect(validateOptions("coffee", allOff).join()).toContain("every combination");
-    // One code means one thing across the whole menu, combinations included.
-    const twice: Catalog = { version: 1, products: [{ id: "coffee", name: "Coffee", category: "Drinks", options: groups }, { id: "tea", name: "Tea", category: "Drinks", barcode: "COF-M-ICED" }], channels: [], assignments: [], defaultPricebookId: "base", pricebooks: [{ id: "base", name: "Standard", prices: { coffee: 300, tea: 200 } }] } as unknown as Catalog;
+    // Inside one item a code means one thing, combinations included (another item may share it: the till then asks which).
+    const twice: Catalog = { version: 1, products: [{ id: "coffee", name: "Coffee", category: "Drinks", barcode: "COF-M-ICED", options: groups }, { id: "tea", name: "Tea", category: "Drinks", barcode: "COF-M-ICED" }], channels: [], assignments: [], defaultPricebookId: "base", pricebooks: [{ id: "base", name: "Standard", prices: { coffee: 300, tea: 200 } }] } as unknown as Catalog;
     expect(validateCatalog(twice).join()).toContain("the barcode COF-M-ICED is on both");
   });
 });

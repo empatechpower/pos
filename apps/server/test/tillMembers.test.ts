@@ -166,18 +166,40 @@ describe("the till's other actions", () => {
     expect((await call("/api/promos/check", { body: { code: "WELCOME3", subtotalCents: 2500 }, staff: cashier })).status).toBe(200); // the use came back
   });
 
-  it("an item gets a barcode; the same code cannot be on two items", async () => {
+  it("an item gets as many barcodes as it needs, and the same code may be on two items (whoever saves it is told)", async () => {
     const cat = (await call("/api/catalog")).json;
     const [a, b] = cat.products as any[];
-    expect((await call(`/api/catalog/products/${a.id}/barcode`, { method: "PUT", body: { barcode: "8888001234567" }, staff: mgr })).status).toBe(200);
-    expect(((await call("/api/catalog")).json.products as any[]).find((p) => p.id === a.id).barcode).toBe("8888001234567");
-    const dup = await call(`/api/catalog/products/${b.id}/barcode`, { method: "PUT", body: { barcode: "8888001234567" }, staff: mgr });
-    expect(dup.status).toBe(400);
-    expect(dup.json.problems[0]).toContain("already on");
-    expect((await call(`/api/catalog/products/${a.id}/barcode`, { method: "PUT", body: { barcode: "no spaces" }, staff: mgr })).status).toBe(400);
-    expect((await call(`/api/catalog/products/${a.id}/barcode`, { method: "PUT", body: { barcode: "X1" }, staff: cashier })).status).toBe(403);
-    expect((await call(`/api/catalog/products/${a.id}/barcode`, { method: "PUT", body: { barcode: null }, staff: mgr })).status).toBe(200);
-    expect(((await call("/api/catalog")).json.products as any[]).find((p) => p.id === a.id).barcode).toBeUndefined();
+    const of = async (id: string) => ((await call("/api/catalog")).json.products as any[]).find((p) => p.id === id);
+    const put = (id: string, body: object, staff = mgr) => call(`/api/catalog/products/${id}/barcode`, { method: "PUT", body, staff });
+    expect((await put(a.id, { barcode: "8888001234567" })).status).toBe(200);
+    expect((await of(a.id)).barcode).toBe("8888001234567");
+    // The same drink from 50 origins: 50 more codes on the one item. The first stays its main one.
+    const fifty = Array.from({ length: 50 }, (_, i) => `95550000${String(i).padStart(5, "0")}`);
+    const many = await put(a.id, { barcodes: ["8888001234567", ...fifty, fifty[0], " "] });
+    expect(many.status).toBe(200);
+    expect(many.json.barcodes).toHaveLength(51); // a repeat and a blank are dropped
+    expect((await of(a.id)).barcode).toBe("8888001234567");
+    expect((await of(a.id)).moreBarcodes).toEqual(fifty);
+    // The same code on a second item is kept, and the answer names where else it is.
+    const dup = await put(b.id, { barcodes: ["7777000000001", fifty[7]] });
+    expect(dup.status).toBe(200);
+    expect(dup.json.alsoOn).toEqual([{ code: fifty[7], name: a.name }]);
+    expect((await of(b.id)).moreBarcodes).toEqual([fifty[7]]);
+    // The old single-code call changes the main code only; the others stay.
+    expect((await put(a.id, { barcode: "8888009999999" })).status).toBe(200);
+    expect((await of(a.id)).barcode).toBe("8888009999999");
+    expect((await of(a.id)).moreBarcodes).toEqual(fifty);
+    expect((await put(a.id, { barcode: "no spaces" })).status).toBe(400);
+    expect((await put(a.id, { barcodes: ["8888001234567", "x"] })).status).toBe(400);
+    expect((await put(a.id, { barcodes: "8888001234567" })).status).toBe(400);
+    expect((await put(a.id, { barcodes: Array.from({ length: 501 }, (_, i) => `C${1000 + i}`) })).status).toBe(400);
+    expect((await of(a.id)).moreBarcodes).toEqual(fifty); // a refused change changes nothing
+    expect((await put(a.id, { barcode: "X1" }, cashier)).status).toBe(403);
+    // An empty list takes every code off.
+    expect((await put(a.id, { barcodes: [] })).status).toBe(200);
+    expect((await of(a.id)).barcode).toBeUndefined();
+    expect((await of(a.id)).moreBarcodes).toBeUndefined();
+    expect((await put(b.id, { barcodes: [] })).status).toBe(200);
   });
 
   it("taking over another person's order is written to the audit log", async () => {

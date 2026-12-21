@@ -1682,7 +1682,13 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       },
     );
 
-    app.put<{ Params: { id: string }; Body: { barcode?: string | null } }>("/api/catalog/products/:id/barcode", manage, async (req, reply) => {
+    app.put<{ Params: { id: string }; Body: { barcode?: string | null; barcodes?: unknown } }>("/api/catalog/products/:id/barcode", manage, async (req, reply) => {
+      // `barcodes` is the item's whole list (as many as it needs, the first being its main one); `barcode` alone sets just the main one.
+      const list = req.body?.barcodes;
+      if (list !== undefined) {
+        if (!Array.isArray(list) || list.some((x) => typeof x !== "string")) return bad(reply, "barcodes is a list of text");
+        return changed(req, reply, "product.barcode", () => cat.setBarcodes(req.params.id, list as string[]));
+      }
       const b = req.body?.barcode;
       if (b !== null && typeof b !== "string") return bad(reply, "barcode is text, or null to remove it");
       return changed(req, reply, "product.barcode", () => cat.setBarcode(req.params.id, b === null || b.trim() === "" ? null : b));

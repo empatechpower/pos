@@ -118,13 +118,36 @@ describe("bringing in a merchant's item list", () => {
     const f = sheet("Name,Category,Price,Barcode\nSalt 500g,Salt,0.90,8888001000055\nPepper 100g,Spices,2.10,8888001000055\nTea Bags,Tea,3.00,\nTea Bags,Tea,3.50,\nSoy Sauce 640ml,Sauces,3.20,7777000000001");
     const p = (await importRows(f.items)).json;
     expect(p.problems.map((x: any) => `${x.row}: ${x.text}`)).toEqual([
-      "3: Pepper 100g: the barcode 8888001000055 is also on row 2. One barcode belongs to one item.",
+      "3: Pepper 100g: the barcode 8888001000055 is also on row 2. In a file each row needs a first barcode of its own; a barcode that two items share is added on the item itself.",
       "5: Tea Bags: this name is also on row 4, and neither has a barcode to tell them apart.",
     ]);
     // Soy Sauce is on the menu under another barcode: a row with a different barcode is a different item, not a takeover.
     expect(p.items.map((i: any) => `${i.name}:${i.what}`)).toEqual(["Salt 500g:new", "Tea Bags:new", "Soy Sauce 640ml:new"]);
     expect((await call("/api/catalog/import", { body: { rows: [{ name: "X", priceCents: 1.5 }] }, ...as(mgr) })).status).toBe(400);
     expect((await call("/api/catalog/import", { body: { rows: "nope" }, ...as(mgr) })).status).toBe(400);
+  });
+});
+
+describe("several barcodes for one item in a file", () => {
+  it("one Barcode cell holds them all; a later file adds its codes and takes none away; any of them recognises the item", async () => {
+    const first = sheet('Name,Category,Price,Barcode\nRoot Beer 330ml,Soft,1.50,"9556000000011, 9556000000028;9556000000035"\nCream Soda 330ml,Soft,1.60,9556000000097');
+    expect(first.problems).toEqual([]);
+    expect(first.items[0]).toMatchObject({ barcode: "9556000000011", moreBarcodes: ["9556000000028", "9556000000035"] });
+    expect((await importRows(first.items, true)).json).toMatchObject({ applied: true, counts: { new: 2 } });
+    const cola = async () => (await menu()).products.find((p: any) => p.name === "Root Beer 330ml");
+    expect(await cola()).toMatchObject({ barcode: "9556000000011", moreBarcodes: ["9556000000028", "9556000000035"] });
+    // The same file again: nothing to do.
+    expect((await importRows(first.items)).json.counts).toMatchObject({ new: 0, change: 0 });
+    // Another supplier's file knows the item by one of its other codes and brings one more.
+    const second = sheet("Name,Category,Price,Barcode\nRoot Beer 330ml,Soft,1.50,9556000000028|8850000000044");
+    const plan = (await importRows(second.items)).json;
+    expect(plan.items.map((i: any) => `${i.name}:${i.what}`)).toEqual(["Root Beer 330ml:change"]);
+    expect((await importRows(second.items, true)).json.applied).toBe(true);
+    const after = await cola();
+    expect([after.barcode, ...after.moreBarcodes].sort()).toEqual(["8850000000044", "9556000000011", "9556000000028", "9556000000035"]);
+    expect((await menu()).products.filter((p: any) => p.name === "Root Beer 330ml")).toHaveLength(1);
+    // Something in the cell that is not a barcode stops that row and says which.
+    expect(sheet("Name,Category,Price,Barcode\nLime Soda,Soft,1.50,\"9556000000059, a?b\"").problems[0].text).toContain('the barcode "a?b"');
   });
 });
 

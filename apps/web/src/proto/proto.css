@@ -261,3 +261,13 @@
 .proto .actionstrip.arranging{flex-wrap:wrap}.proto .actionstrip.arranging .payaction{display:none}.proto .action{position:relative}.proto .actionbar{flex:1 1 100%;display:flex;align-items:center;gap:calc(.5 * var(--u));margin-bottom:calc(.375 * var(--u));font-weight:700;color:#0b5f85}.proto .actionbar .sp{flex:1}.proto .actionbar button{min-height:calc(2 * var(--u));padding:calc(.25 * var(--u)) calc(.75 * var(--u))}.proto .actionpage.arrange{flex-wrap:wrap;overflow:visible;align-content:flex-start}.proto .actionpage.arrange .action{flex:0 0 calc(4.25 * var(--u))}.proto .action.sel>button:first-of-type{box-shadow:0 0 0 calc(.1875 * var(--u)) #ffbf47}.proto .actx{position:absolute;top:calc(-.4375 * var(--u));right:calc(-.25 * var(--u));width:calc(1.375 * var(--u));height:calc(1.375 * var(--u));min-height:0;border-radius:50%;background:#d33;color:#fff;font-weight:800;line-height:1;padding:0;z-index:2}
 
 .proto .ldetail{display:flex;justify-content:space-between;gap:calc(.5 * var(--u));padding:calc(.125 * var(--u)) 0 calc(.125 * var(--u)) calc(.875 * var(--u));font-size:calc(.75 * var(--u));line-height:1.35;color:#4d6d80}.proto .ldetail .ld-amt{font-weight:700;color:#33586b}.proto .ldetail.meta{color:#7a97a8;padding-top:0}.proto button.lmore{background:none;border:0;cursor:pointer;font-size:calc(.6875 * var(--u));color:#5b7a8c;padding:0 0 0 calc(.25 * var(--u));line-height:1;min-height:0}
+
+/* An item's barcodes (Manage item) and the till's "which item?" list for a code that several items share. */
+.proto .codes{list-style:none;margin:calc(.375 * var(--u)) 0;padding:0;display:flex;flex-direction:column;gap:calc(.25 * var(--u));max-height:calc(14 * var(--u));overflow-y:auto}
+.proto .codes li{display:flex;align-items:center;gap:calc(.5 * var(--u))}
+.proto .codes .code{flex:1;font-family:ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+.proto .codes-add{display:flex;gap:calc(.5 * var(--u))}.proto .codes-add input{flex:1;min-width:0}
+.proto .codes-read{overflow-wrap:anywhere;text-align:right}
+.proto .code-choices{display:flex;flex-direction:column;gap:calc(.5 * var(--u));max-height:60vh;overflow-y:auto;margin:calc(.5 * var(--u)) 0}
+.proto .code-choice{display:flex;justify-content:space-between;align-items:center;gap:calc(1 * var(--u));text-align:left;min-height:calc(3.5 * var(--u));padding:calc(.5 * var(--u)) calc(.875 * var(--u))}
+.proto .code-choice .cc-name{display:flex;flex-direction:column;gap:calc(.125 * var(--u))}

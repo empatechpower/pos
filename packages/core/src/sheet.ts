@@ -12,6 +12,7 @@
 // ---- 1. the file as a table ---------------------------------------------------------------------
 
 /** CSV text as rows of cells. Quoted cells may hold commas, quotes ("") and line breaks. A leading byte-order mark is dropped. */
+import { BARCODES_MAX, tidyBarcodes } from "./catalog.js";
 export function parseCsv(text: string): string[][] {
   const s = text.replace(/^﻿/, "");
   // Excel in some countries saves with semicolons: taken when the first line has more of them than commas.
@@ -180,7 +181,7 @@ export function findPriceColumns(header: readonly string[]): Array<{ col: number
 /** A unit of kg (or "per kg") means sold by weight: the price in the file is per kg, and its stock figures are in kg. */
 export const isKgUnit = (unit: string | undefined): boolean => /^(kg|kgs|kilo|kilos|kilogram|kilograms|per ?kg|\/kg)$/i.test((unit ?? "").trim());
 
-export interface ImportSize { name: string; priceCents: number; barcode?: string; /** What this size costs in another price list, when its step up there is not the main list's. By the label. */ prices?: Record<string, number> }
+export interface ImportSize { name: string; priceCents: number; barcode?: string; /** Its other barcodes, when the cell held several. */ moreBarcodes?: string[]; /** What this size costs in another price list, when its step up there is not the main list's. By the label. */ prices?: Record<string, number> }
 export interface ImportItem {
   /** The row in the file, counting the heading as row 1, for telling the merchant where a problem is. */
   row: number;
@@ -192,6 +193,8 @@ export interface ImportItem {
   /** The price in the main price list. For an item with sizes, the lowest of them. */
   priceCents: number;
   barcode?: string;
+  /** Its other barcodes, when the cell held several (separated by commas, semicolons, bars or new lines). */
+  moreBarcodes?: string[];
   costCents?: number;
   /** How many are in stock now. Given = the item is counted. */
   stockQty?: number;
@@ -303,10 +306,15 @@ export function rowsToItems(table: readonly (readonly string[])[], cols: Partial
     const sub = get(r, "subcategory").replace(/\s+/g, " ").slice(0, 60);
     if (sub) item.subcategory = sub;
     // A barcode column wins; a SKU is used as the code to scan when there is no barcode.
-    const code = (get(r, "barcode") || get(r, "sku")).replace(/\s+/g, "");
-    if (code && code !== "0") {
-      if (!/^[A-Za-z0-9._-]{3,40}$/.test(code)) { bad(`${label}: the barcode "${code}" must be 3 to 40 letters, digits, dots or dashes.`); continue; }
-      item.barcode = code;
+    // One cell may hold several codes for the one item (the same drink from different origins): separated by commas, semicolons, bars
+    // or new lines. The first is the item's main code. Spaces inside a code are dropped, as before.
+    const cell = (get(r, "barcode") || get(r, "sku")).split(/[,;|\n]+/).map((x) => x.replace(/\s+/g, "")).filter((x) => x && x !== "0");
+    if (cell.length) {
+      const { codes, bad: wrong } = tidyBarcodes(cell);
+      if (wrong !== undefined) { bad(`${label}: the barcode "${wrong}" must be 3 to 40 letters, digits, dots or dashes.`); continue; }
+      if (codes.length > BARCODES_MAX) { bad(`${label}: at most ${BARCODES_MAX} barcodes on one item.`); continue; }
+      item.barcode = codes[0]!;
+      if (codes.length > 1) item.moreBarcodes = codes.slice(1);
     }
     if (get(r, "cost") !== "") { const c = money(get(r, "cost")); if (c === null || c < 0 || c > 10_000_000) { bad(`${label}: the cost "${get(r, "cost")}" is not a number.`); continue; } item.costCents = c; }
     if (get(r, "unit")) item.unit = get(r, "unit").slice(0, 12);
@@ -403,12 +411,12 @@ export function rowsToItems(table: readonly (readonly string[])[], cols: Partial
     }
     for (const x of g) done.add(x);
     const first = g[0]!;
-    const { variant: _v, barcode: _b, prices: _p, stockQty, lowLevel, unit: _u, types: _ty, soldAs: _sa, ...head } = first;
+    const { variant: _v, barcode: _b, moreBarcodes: _mb, prices: _p, stockQty, lowLevel, unit: _u, types: _ty, soldAs: _sa, ...head } = first;
     const item: ImportItem = {
       ...head,
       priceCents: Math.min(...g.map((x) => x.priceCents)),
       ...(g.find((x) => x.description) ? { description: g.find((x) => x.description)!.description } : {}),
-      sizes: g.map((x) => ({ name: x.variant, priceCents: x.priceCents, ...(x.barcode ? { barcode: x.barcode } : {}) })),
+      sizes: g.map((x) => ({ name: x.variant, priceCents: x.priceCents, ...(x.barcode ? { barcode: x.barcode } : {}), ...(x.moreBarcodes?.length ? { moreBarcodes: x.moreBarcodes } : {}) })),
     };
     // Another price list holds one price for the item: what its cheapest size costs there. A size whose step up is different in that
     // list keeps its own price there (the price list's own price for that size).

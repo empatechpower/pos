@@ -477,6 +477,27 @@ export function BarcodeDialog({ find, onClose }: { /** Adds the item with that c
   );
 }
 
+/**
+ * One scanned code that is on more than one item (the same barcode can stand for several SKUs): the cashier taps the one in their hand.
+ * Nothing goes onto the order until they do; closing adds nothing.
+ */
+export function BarcodeChoiceDialog({ code, choices, onPick, onClose }: { code: string; choices: Array<{ key: string; name: string; detail: string; category: string; soldOut: boolean }>; onPick: (key: string) => void; onClose: () => void }) {
+  return (
+    <Proto title="Which item?" onClose={onClose}>
+      <p className="muted">{choices.length} items share the code {code}. Tap the one you are selling.</p>
+      <div className="code-choices" role="list">
+        {choices.map((c) => (
+          <button key={c.key} role="listitem" className="code-choice" disabled={c.soldOut} onClick={() => onPick(c.key)}>
+            <span className="cc-name">{c.name}<small className="muted">{c.category}</small></span>
+            <strong>{c.soldOut ? "Sold out" : c.detail}</strong>
+          </button>
+        ))}
+      </div>
+      <div className="actions"><button onClick={onClose}>Cancel</button></div>
+    </Proto>
+  );
+}
+
 /** Print Invoice: the order as it stands, before payment, for the customer to take. Printed through the browser's print window. */
 export function InvoiceDialog({ title, lines, onClose }: { title: string; lines: string[]; onClose: () => void }) {
   const print = () => { document.body.classList.add("print-invoice"); const done = () => { document.body.classList.remove("print-invoice"); window.removeEventListener("afterprint", done); }; window.addEventListener("afterprint", done); window.print(); };

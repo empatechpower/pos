@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import type { Catalog, Product } from "@pos/core";
+import { codesOf, type Catalog, type Product } from "@pos/core";
 
 /**
  * A long list of items, folded by category so the page stays short: open one category, or search across all of them.
@@ -10,7 +10,7 @@ export function ItemGroups({ catalog, head, note, children }: { catalog: Catalog
   const find = q.trim().toLowerCase();
   const groups = new Map<string, Product[]>();
   for (const p of catalog.products) {
-    if (find && !`${p.name} ${p.category} ${p.barcode ?? ""}`.toLowerCase().includes(find)) continue;
+    if (find && !`${p.name} ${p.category} ${codesOf(p).join(" ")}`.toLowerCase().includes(find)) continue;
     groups.set(p.category, [...(groups.get(p.category) ?? []), p]);
   }
   return (

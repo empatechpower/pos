@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { SET_PACKAGING, setPackagingOf, type SetPackaging, CELL_SEP, PART_SEP, optionPriceKey, subcategoryKey, validateCatalog, variantAxes, withComboAvailability, type BuilderSpec, type Catalog, type Channel, type ChannelKind, type OptionGroup, type PricebookAssignment, type PriceChange, type PriceOverride, type PriceZone, type Product, type TaxGroup, type TaxRule, validateTax, type ProductStock, type Promotion, validatePromotion } from "@pos/core";
+import { BARCODES_MAX, tidyBarcodes, SET_PACKAGING, setPackagingOf, type SetPackaging, CELL_SEP, PART_SEP, optionPriceKey, subcategoryKey, validateCatalog, variantAxes, withComboAvailability, type BuilderSpec, type Catalog, type Channel, type ChannelKind, type OptionGroup, type PricebookAssignment, type PriceChange, type PriceOverride, type PriceZone, type Product, type TaxGroup, type TaxRule, validateTax, type ProductStock, type Promotion, validatePromotion } from "@pos/core";
 import { MAX_IMAGE_BYTES, sniffImage } from "./brand.js";
 import type pg from "pg";
 import type { Db } from "./db/pool.js";
@@ -95,7 +95,7 @@ export class PgCatalogStore implements CatalogStore {
     const m = this.merchantId;
     const [meta, products, books, prices, channels, assigns, offs, catNames, zoneRows, zoneOutlets, zoneBooks, overrideRows, changeRows, promoRows, outletDates, taxGroupRows, taxRuleRows, optionPriceRows] = await Promise.all([
       q.query("SELECT version, default_pricebook_id FROM catalog_meta WHERE merchant_id=$1", [m]),
-      q.query("SELECT barcode,id,name,category,subcategory,sold_out,points_exempt,description,alt_name,options,image_version,bcrs,bcrs_units,names,builder,tax_inclusive,tax_group,stock,by_weight,packaging_product_id,containers_per_unit,system_managed,set_packaging,open_price,notice,extract(epoch from sell_from)*1000 AS sell_from_ms,extract(epoch from sell_until)*1000 AS sell_until_ms FROM products WHERE merchant_id=$1 ORDER BY sort", [m]),
+      q.query("SELECT barcode,more_barcodes,id,name,category,subcategory,sold_out,points_exempt,description,alt_name,options,image_version,bcrs,bcrs_units,names,builder,tax_inclusive,tax_group,stock,by_weight,packaging_product_id,containers_per_unit,system_managed,set_packaging,open_price,notice,extract(epoch from sell_from)*1000 AS sell_from_ms,extract(epoch from sell_until)*1000 AS sell_until_ms FROM products WHERE merchant_id=$1 ORDER BY sort", [m]),
       q.query("SELECT id,name,missing FROM pricebooks WHERE merchant_id=$1 ORDER BY name", [m]),
       q.query("SELECT pricebook_id, product_id, price_cents, member_price_cents FROM pricebook_prices WHERE merchant_id=$1", [m]),
       q.query("SELECT id,name,kind,service_charge,active,commission_rate_pct,packaging FROM channels WHERE merchant_id=$1 ORDER BY sort", [m]),
@@ -160,6 +160,7 @@ export class PgCatalogStore implements CatalogStore {
           bcrs: p.bcrs || undefined,
           ...(p.bcrs && Number(p.bcrs_units) > 1 ? { bcrsUnits: Number(p.bcrs_units) } : {}),
           ...(p.barcode ? { barcode: p.barcode as string } : {}),
+          ...((p.more_barcodes as string[] | null)?.length ? { moreBarcodes: p.more_barcodes as string[] } : {}),
           description: p.description ?? undefined,
           altName: p.alt_name ?? undefined,
           ...(p.names && Object.keys(p.names).length ? { names: p.names as Record<string, string> } : {}),
@@ -233,18 +234,37 @@ export class PgCatalogStore implements CatalogStore {
     }
   }
 
-  /** Give an item its barcode or SKU (letters, digits, dashes), or take it off (null). One code belongs to one item. */
+  /**
+   * An item's barcodes or SKUs (each 3 to 40 letters, digits, dots or dashes): as many as it needs, the first being its main one, which a
+   * receipt prints. An empty list takes them all off. The same code may be on other items too (the till then asks which one): `alsoOn`
+   * names them, so whoever saved it sees that and can decide whether it was meant.
+   */
+  setBarcodes(productId: string, barcodes: readonly unknown[]) {
+    return this.change((c) => this.putBarcodes(c, productId, barcodes));
+  }
+
+  /** The item's main barcode alone (what this call always did): the given code becomes the main one, or null takes the main one off. Its other codes stay. */
   setBarcode(productId: string, barcode: string | null) {
     return this.change(async (c) => {
-      const m = this.merchantId;
-      if (!(await c.query("SELECT 1 FROM products WHERE merchant_id=$1 AND id=$2", [m, productId])).rowCount) throw new ChangeError("item not found");
-      const code = barcode === null ? null : barcode.trim();
-      if (code !== null && !/^[A-Za-z0-9._-]{3,40}$/.test(code)) throw new ChangeError("a barcode is 3 to 40 letters, digits, dots or dashes");
-      const other = code ? (await c.query("SELECT name FROM products WHERE merchant_id=$1 AND barcode=$2 AND id<>$3", [m, code, productId])).rows[0] : undefined;
-      if (other) throw new ChangeError(`that barcode is already on ${other.name}`);
-      await c.query("UPDATE products SET barcode=$3 WHERE merchant_id=$1 AND id=$2", [m, productId, code]);
-      return { productId, barcode: code };
+      const row = (await c.query("SELECT more_barcodes FROM products WHERE merchant_id=$1 AND id=$2", [this.merchantId, productId])).rows[0];
+      if (!row) throw new ChangeError("item not found");
+      return this.putBarcodes(c, productId, [...(barcode === null ? [] : [barcode]), ...((row.more_barcodes as string[] | null) ?? [])]);
     });
+  }
+
+  private async putBarcodes(c: pg.PoolClient, productId: string, barcodes: readonly unknown[]): Promise<Record<string, unknown>> {
+    const m = this.merchantId;
+    if (!(await c.query("SELECT 1 FROM products WHERE merchant_id=$1 AND id=$2", [m, productId])).rowCount) throw new ChangeError("item not found");
+    const { codes, bad } = tidyBarcodes(barcodes);
+    if (bad !== undefined) throw new ChangeError(`"${bad.slice(0, 60)}" is not a barcode: a barcode is 3 to 40 letters, digits, dots or dashes`);
+    if (codes.length > BARCODES_MAX) throw new ChangeError(`an item can carry at most ${BARCODES_MAX} barcodes`);
+    await c.query("UPDATE products SET barcode=$3, more_barcodes=$4 WHERE merchant_id=$1 AND id=$2", [m, productId, codes[0] ?? null, codes.slice(1)]);
+    const lower = codes.map((x) => x.toLowerCase());
+    const others = lower.length
+      ? (await c.query("SELECT name, barcode, more_barcodes FROM products WHERE merchant_id=$1 AND id<>$2 AND (lower(barcode) = ANY($3) OR EXISTS (SELECT 1 FROM unnest(more_barcodes) b WHERE lower(b) = ANY($3))) ORDER BY name", [m, productId, lower])).rows
+      : [];
+    const alsoOn = others.flatMap((o) => [o.barcode as string | null, ...((o.more_barcodes as string[] | null) ?? [])].filter((b): b is string => !!b && lower.includes(b.toLowerCase())).map((code) => ({ code, name: o.name as string })));
+    return { productId, barcode: codes[0] ?? null, barcodes: codes, alsoOn };
   }
 
   /** Set a product's price in a pricebook, or remove it (null) so it falls through to the next book. */
@@ -680,7 +700,7 @@ export class PgCatalogStore implements CatalogStore {
    * menu is checked once at the end, not once per item, and either every item goes in or none does. A barcode is set where given;
    * `tracked` items get a finished-stock link to the stock item of the same id (made by the caller).
    */
-  importProducts(list: ReadonlyArray<{ id: string; name: string; category: string; subcategory?: string; priceCents: number; barcode?: string; tracked?: boolean; description?: string; options?: OptionGroup[]; bookPrices?: Record<string, number>; /** A size's own price in another price list; null = back to the size's usual step. */ optionPrices?: Array<{ pricebookId: string; groupId: string; choiceId: string; cents: number | null }>; /** The cashier types the price at each sale. */ openPrice?: boolean; byWeight?: boolean; bcrsUnits?: number; /** Set the container deposit on an item already here (a rename brought "BCRS" in, or the importer chose to turn it off). Missing = left as it is. */ bcrs?: boolean }>) {
+  importProducts(list: ReadonlyArray<{ id: string; name: string; category: string; subcategory?: string; priceCents: number; barcode?: string; moreBarcodes?: string[]; tracked?: boolean; description?: string; options?: OptionGroup[]; bookPrices?: Record<string, number>; /** A size's own price in another price list; null = back to the size's usual step. */ optionPrices?: Array<{ pricebookId: string; groupId: string; choiceId: string; cents: number | null }>; /** The cashier types the price at each sale. */ openPrice?: boolean; byWeight?: boolean; bcrsUnits?: number; /** Set the container deposit on an item already here (a rename brought "BCRS" in, or the importer chose to turn it off). Missing = left as it is. */ bcrs?: boolean }>) {
     return this.change(async (c) => {
       const m = this.merchantId;
       const def = (await c.query("SELECT default_pricebook_id FROM catalog_meta WHERE merchant_id=$1", [m])).rows[0].default_pricebook_id as string;
@@ -700,9 +720,12 @@ export class PgCatalogStore implements CatalogStore {
           [m, def, p.id, p.priceCents],
         );
         if (p.barcode) {
-          const other = (await c.query("SELECT name FROM products WHERE merchant_id=$1 AND barcode=$2 AND id<>$3", [m, p.barcode, p.id])).rows[0];
-          if (other) throw new ChangeError(`the barcode ${p.barcode} is already on ${other.name}`);
-          await c.query("UPDATE products SET barcode=$3 WHERE merchant_id=$1 AND id=$2", [m, p.id, p.barcode]);
+          // The file's first code becomes the item's main one; its other codes are ADDED to what the item already carries (a second
+          // supplier's file never takes the first supplier's codes off).
+          const had = (await c.query("SELECT barcode, more_barcodes FROM products WHERE merchant_id=$1 AND id=$2", [m, p.id])).rows[0];
+          const { codes } = tidyBarcodes([p.barcode, ...(p.moreBarcodes ?? []), ...(had?.barcode ? [had.barcode as string] : []), ...((had?.more_barcodes as string[] | null) ?? [])]);
+          if (codes.length > BARCODES_MAX) throw new ChangeError(`${p.name}: an item can carry at most ${BARCODES_MAX} barcodes`);
+          await c.query("UPDATE products SET barcode=$3, more_barcodes=$4 WHERE merchant_id=$1 AND id=$2", [m, p.id, codes[0], codes.slice(1)]);
         }
         // Given = written; not in the file = left as it is.
         if (p.description !== undefined) await c.query("UPDATE products SET description=$3 WHERE merchant_id=$1 AND id=$2", [m, p.id, p.description]);
@@ -843,7 +866,7 @@ export class PgCatalogStore implements CatalogStore {
       if (!src) throw new ChangeError("product not found");
       const id = shortId("item");
       const def = (await c.query("SELECT default_pricebook_id FROM catalog_meta WHERE merchant_id=$1", [m])).rows[0].default_pricebook_id as string;
-      const options = (src.options as OptionGroup[] | null)?.map((g) => ({ ...g, choices: g.choices.map(({ barcode: _b, ...ch }) => ch) })) ?? null;
+      const options = (src.options as OptionGroup[] | null)?.map((g) => ({ ...g, choices: g.choices.map(({ barcode: _b, moreBarcodes: _mb, cells, ...ch }) => ({ ...ch, ...(cells ? { cells: Object.fromEntries(Object.entries(cells).map(([k, { barcode: _cb, moreBarcodes: _cm, ...cell }]) => [k, cell])) } : {}) })) })) ?? null;
       // Stock: a recipe's ingredients come with it; an item counted as itself (its own stock item) starts uncounted.
       const stock = src.stock && (src.stock as ProductStock).basis !== "finished" ? src.stock : null;
       await c.query(

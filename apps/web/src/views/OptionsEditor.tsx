@@ -1,6 +1,6 @@
-import { Fragment, useEffect, useState } from "react";
+import { Fragment, useEffect, useState, type CSSProperties } from "react";
 import { staffFetch } from "../auth";
-import { OPTION_PREFIXES, PREFIX_LABEL, SPLIT_MAX_PARTS, SPLIT_MIN_PARTS, cellChoiceId, comboSaving, formatMoney, isCombo, optionPriceKey, validateOptions, variantAxes, type Catalog, type OptionChoice, type OptionGroup, type Product, type VariantCell } from "@pos/core";
+import { codesOf, splitBarcodes, OPTION_PREFIXES, PREFIX_LABEL, SPLIT_MAX_PARTS, SPLIT_MIN_PARTS, cellChoiceId, comboSaving, formatMoney, isCombo, optionPriceKey, validateOptions, variantAxes, type Catalog, type OptionChoice, type OptionGroup, type Product, type VariantCell } from "@pos/core";
 
 const uid = (p: string) => `${p}${Math.random().toString(36).slice(2, 7)}`;
 const toCents = (t: string): number | null => {
@@ -252,7 +252,7 @@ export function OptionsEditor({ product, catalog, onSave, onClose }: Props) {
                   )}
                   <span className="oe-plus">+<input inputMode="decimal" placeholder="0.00" aria-label="Top-up price" value={prices[`${g.id}/${c.id}`] ?? (c.priceCents ? (c.priceCents / 100).toFixed(2) : "")}
                     onChange={(e) => { setPrices((p) => ({ ...p, [`${g.id}/${c.id}`]: e.target.value })); const v = toCents(e.target.value); if (v !== null) patchChoice(gi, ci, (x) => ({ ...x, priceCents: v })); }} /></span>
-                  {g.variant && <input className="oe-code" style={{ width: 130 }} placeholder="Barcode / SKU" maxLength={40} aria-label={`Barcode for ${c.name || "this choice"}`} title="This variant's own barcode: scanning it adds the item as this variant." value={c.barcode ?? ""} onChange={(e) => patchChoice(gi, ci, (x) => { const v = e.target.value.trim(); const { barcode: _b, ...rest } = x; return v ? { ...rest, barcode: v } : rest; })} />}
+                  {g.variant && <CodesInput className="oe-code" style={{ width: 150 }} label={`Barcodes for ${c.name || "this choice"}`} title="This variant's own barcodes: scanning any of them adds the item as this variant. For more than one, separate them with commas." codes={codesOf(c)} onChange={(list) => patchChoice(gi, ci, (x) => { const { barcode: _b, moreBarcodes: _m, ...rest } = x; void _b; void _m; return list.length ? { ...rest, barcode: list[0]!, ...(list.length > 1 ? { moreBarcodes: list.slice(1) } : {}) } : rest; })} />}
                   {g.variant && anySplit && (
                     <input style={{ width: 74 }} inputMode="numeric" placeholder="Parts" aria-label={`Parts for ${c.name || "this size"}`} title="How many parts an item of this size is cut into, when it differs from the number set on the split group (a small cake in 4, a large one in 8). Leave empty to use that number."
                       value={c.splitParts ?? ""} onChange={(e) => patchChoice(gi, ci, (x) => { const n = Math.floor(Number(e.target.value.replace(/\D/g, "")) || 0); const { splitParts: _p, ...rest } = x; void _p; return n ? { ...rest, splitParts: n } : rest; })} />
@@ -329,8 +329,8 @@ export function OptionsEditor({ product, catalog, onSave, onClose }: Props) {
                               <span className="oe-plus">+<input inputMode="decimal" disabled={!!cell.off} placeholder={((a.priceCents + b.priceCents) / 100).toFixed(2)} aria-label={`Price of ${what}`} title="What this combination adds to the item's price. Empty = the two choices added together."
                                 value={cellPrices[k] ?? (cell.priceCents !== undefined ? (cell.priceCents / 100).toFixed(2) : "")}
                                 onChange={(e) => { const t = e.target.value; setCellPrices((p) => ({ ...p, [k]: t })); if (t.trim() === "") set((c) => { const { priceCents: _p, ...rest } = c; void _p; return rest; }); else { const v = toCents(t); if (v !== null) set((c) => ({ ...c, priceCents: v })); } }} /></span>
-                              <input disabled={!!cell.off} placeholder="Barcode / SKU" maxLength={40} aria-label={`Barcode for ${what}`} title="This combination's own barcode: scanning it adds the item as exactly this variant." value={cell.barcode ?? ""}
-                                onChange={(e) => { const code = e.target.value.trim(); set((c) => { const { barcode: _b, ...rest } = c; void _b; return code ? { ...rest, barcode: code } : rest; }); }} />
+                              <CodesInput disabled={!!cell.off} label={`Barcodes for ${what}`} title="This combination's own barcodes: scanning any of them adds the item as exactly this variant. For more than one, separate them with commas." codes={codesOf(cell)}
+                                onChange={(list) => set((c) => { const { barcode: _b, moreBarcodes: _m, ...rest } = c; void _b; void _m; return list.length ? { ...rest, barcode: list[0]!, ...(list.length > 1 ? { moreBarcodes: list.slice(1) } : {}) } : rest; })} />
                               <label className="oe-so"><input type="checkbox" checked={!!cell.off} onChange={(e) => set((c) => { const { off: _o, ...rest } = c; void _o; return e.target.checked ? { ...rest, off: true } : rest; })} /> Not sold</label>
                               {!cell.off && <label className="oe-so"><input type="checkbox" checked={!!cell.soldOut} onChange={(e) => set((c) => { const { soldOut: _s, ...rest } = c; void _s; return e.target.checked ? { ...rest, soldOut: true } : rest; })} /> Sold out</label>}
                               {!cell.off && (
@@ -421,4 +421,16 @@ export function OptionsEditor({ product, catalog, onSave, onClose }: Props) {
       </div>
     </div>
   );
+}
+
+/**
+ * A variant's barcodes in one box: one code, or several separated by commas (the same variant from different origins). What is typed is
+ * kept as typed; the list handed on is the tidy one (blanks and repeats dropped). There is no fixed number of codes.
+ */
+function CodesInput({ codes, onChange, label, title, className, style, disabled }: { codes: string[]; onChange: (codes: string[]) => void; label: string; title: string; className?: string; style?: CSSProperties; disabled?: boolean }) {
+  const [text, setText] = useState(codes.join(", "));
+  const tidy = (t: string) => { const out: string[] = []; for (const c of splitBarcodes(t)) if (!out.some((x) => x.toLowerCase() === c.toLowerCase())) out.push(c); return out; };
+  // Changed from outside (another row removed, the item reloaded): show that, but never fight the person typing here.
+  useEffect(() => { if (tidy(text).join("|") !== codes.join("|")) setText(codes.join(", ")); }, [codes.join("|")]); // eslint-disable-line react-hooks/exhaustive-deps
+  return <input className={className} style={style} disabled={disabled} placeholder="Barcode / SKU" aria-label={label} title={title} value={text} onChange={(e) => { setText(e.target.value); onChange(tidy(e.target.value)); }} />;
 }

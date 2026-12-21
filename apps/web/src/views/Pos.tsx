@@ -9,7 +9,7 @@ import { WaffleMemberCard, WaffleVoid } from "../till/WaffleDialogs";
 import { cachedPolicy, loadDiscountPolicy, needsApproval } from "../discountPolicy";
 import { WaffleOptions } from "../till/WaffleOptions";
 import QRCode from "qrcode";
-import { lineIdOfKey, nameOfKey, packCents, promoShares, qualifies, rekeyLine, rekeyPromos, ownPartsOf, ownUnits, promotionsForBasket, toOrderPromos, weighedPrice, confirmedPaid, formatMoney, formatQueueNumber, newId, nextQueueCounter, orderTotals, splitEqual, priceOrder, fulfilmentOf, checkStanding, paymentKey, paymentLabel, nextCourse, reduceOrder, COURSE_NAMES, menuFor, optionLines, findByBarcode, roundTotal, findOrderByCode, totalsLines, basePriceFor, RECORDED_TENDERS, recordedTender, comboSaving, isCombo, priceRange, resolveOptions, staffDiscountCents, feeCentsOf, type StaffDiscount, type BusinessConfig, type ChosenOption, type ChosenOptionInput, type Catalog, type MenuEntry, type PaymentMethod, type OrderState, type OrderEventBody, VOUCHER_MESSAGES } from "@pos/core";
+import { lineIdOfKey, nameOfKey, packCents, promoShares, qualifies, rekeyLine, rekeyPromos, ownPartsOf, ownUnits, promotionsForBasket, toOrderPromos, weighedPrice, confirmedPaid, formatMoney, formatQueueNumber, newId, nextQueueCounter, orderTotals, splitEqual, priceOrder, fulfilmentOf, checkStanding, paymentKey, paymentLabel, nextCourse, reduceOrder, COURSE_NAMES, menuFor, optionLines, findByBarcode, findAllByBarcode, type BarcodeMatch, roundTotal, findOrderByCode, totalsLines, basePriceFor, RECORDED_TENDERS, recordedTender, comboSaving, isCombo, priceRange, resolveOptions, staffDiscountCents, feeCentsOf, type StaffDiscount, type BusinessConfig, type ChosenOption, type ChosenOptionInput, type Catalog, type MenuEntry, type PaymentMethod, type OrderState, type OrderEventBody, VOUCHER_MESSAGES } from "@pos/core";
 import { hasPerm, staffFetch, useStaff } from "../auth";
 import { allEvents, deviceId, getDeviceCode, record, unsynced } from "../db";
 import { useOrders } from "../hooks";
@@ -31,7 +31,7 @@ import { ActionStrip, type Action } from "../till/ActionStrip";
 import { DeliverySlipDialog, slipTitle, type Slip, type SlipPick } from "../till/DeliverySlipDialog";
 import { PayPanel, type Tender, type TenderOption } from "../till/PayPanel";
 import { ManageItem } from "../till/ManageItem";
-import { CancelOrderDialog, OpenPriceDialog, CustomerDialog, GiftCardDialog, DiningDialog, DoneDialog, ExtraItemDialog, FeeDialog, GuestsDialog, HeldDialog, QuantityDialog, TaxDialog, loadMember, BarcodeDialog, CouponDialog, HandoverDialog, InvoiceDialog, couponCents, memberVoucherCoupon, type HandoverOrder, type MemberSummary, type TillCoupon , type TillVoucher } from "../till/Dialogs";
+import { CancelOrderDialog, OpenPriceDialog, CustomerDialog, GiftCardDialog, DiningDialog, DoneDialog, ExtraItemDialog, FeeDialog, GuestsDialog, HeldDialog, QuantityDialog, TaxDialog, loadMember, BarcodeDialog, BarcodeChoiceDialog, CouponDialog, HandoverDialog, InvoiceDialog, couponCents, memberVoucherCoupon, type HandoverOrder, type MemberSummary, type TillCoupon , type TillVoucher } from "../till/Dialogs";
 import { TEXT_SCALE, loadPrefs, setLayout, usePrefs } from "../prefs";
 import { arrange, arrangeAll, loadTillSettings, openCustomAction, saveTill, useTillSettings, actionsPref, tendersPref, ACTION_POOL } from "../till/tillSettings";
 import { onRouteChange, queryParams } from "../nav";
@@ -364,6 +364,8 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   }
 
   const [picking, setPicking] = useState<MenuEntry | null>(null);
+  /** A scanned code that is on more than one item, waiting for the cashier to say which. */
+  const [codeChoice, setCodeChoice] = useState<{ code: string; matches: BarcodeMatch<MenuEntry>[] } | null>(null);
   // "Make it a meal?": the combos offered for an item just tapped, and the choices a chosen meal starts from.
   const [meal, setMeal] = useState<{ item: MenuEntry; offers: UpsellOffer[] } | null>(null);
   const [pickStart, setPickStart] = useState<ChosenOptionInput[] | undefined>(undefined);
@@ -477,9 +479,19 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     setOrderNote(`${slipTitle(slip)}${slip.totalCents !== null ? ` · slip total ${formatMoney(slip.totalCents)}` : ""}`.slice(0, 200));
     return byHand;
   };
+  /** What a variant's own code picked, in words: "Large Iced". Empty for the item itself. */
+  const variantWords = (found: BarcodeMatch<MenuEntry>): string => { const r = found.variant ? resolveOptions(found.item.options, found.variant) : null; return r?.ok ? r.options.filter((o) => o.variant).map((o) => o.name).join(" ") : ""; };
   const addByBarcode = (code: string): string => {
-    const found = findByBarcode(menu, code);
-    if (!found) return findByBarcode(catalog.products, code) ? `That item is not sold in ${channel.name}.` : `No item has the code ${code}.`;
+    // A scan while the cashier is still choosing for the one before would be lost, or worse, taken as the answer: it waits.
+    if (codeChoice) return "Choose which item the last scan was first.";
+    const all = findAllByBarcode(menu, code);
+    if (!all.length) return findByBarcode(catalog.products, code) ? `That item is not sold in ${channel.name}.` : `No item has the code ${code}.`;
+    // The same code on more than one item: the cashier says which one is in their hand.
+    if (all.length > 1) { setDialog(null); setCodeChoice({ code: code.trim(), matches: all }); return ""; }
+    return addFound(all[0]!);
+  };
+  /** One item found by its code goes onto the order (its options, weight or price are asked for when it needs them). */
+  const addFound = (found: BarcodeMatch<MenuEntry>): string => {
     const hit = found.item;
     if (hit.soldOut) return `${hit.name} is sold out.`;
     // A variant's own code says exactly which one: it goes straight in when nothing else has to be chosen.
@@ -1655,6 +1667,9 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       {managing && <ManageItem readOnly={!hasPerm(staff, "catalog.manage")} item={managing} catalog={catalog} outletId={config.outletName} channels={channels.map((c) => ({ id: c.id, name: c.name }))} onClose={() => setManaging(null)} />}
       {dialog === "coupon" && <CouponDialog vouchers={vouchers} onVoucher={(v) => setVouchers((cur) => (cur.some((x) => x.code === v.code) ? cur : [...cur, v]))} current={coupon} subtotalCents={priced.subtotal - priced.promoDiscount} memberId={isMember ? memberInfo!.member.id : null} onSet={setCoupon} onClose={() => setDialog(null)} />}
       {dialog === "barcode" && <BarcodeDialog find={addByBarcode} onClose={() => setDialog(null)} />}
+      {codeChoice && <BarcodeChoiceDialog code={codeChoice.code} onClose={() => setCodeChoice(null)}
+        choices={codeChoice.matches.map((f, i) => { const r = resolveOptions(f.item.options, f.variant ?? []); const words = variantWords(f); return { key: `${f.item.id}:${i}`, name: words ? `${f.item.name} (${words})` : f.item.name, detail: f.item.byWeight ? `${formatMoney(f.item.priceCents)} per kg` : f.item.openPrice ? "Price at the till" : formatMoney(f.item.priceCents + (f.variant && r.ok ? r.extraCents : 0)), category: f.item.category, soldOut: !!f.item.soldOut }; })}
+        onPick={(key) => { const f = codeChoice.matches.find((m, i) => `${m.item.id}:${i}` === key); setCodeChoice(null); if (f) { const said = addFound(f); if (said) notify(said); } }} />}
       {dialog === "slips" && <DeliverySlipDialog menu={menuFor(catalog, { outletId: config.outletName, channelId: slipChannel(null).id })} busyOrder={bag.length || orderId ? "Finish or hold the order on the ticket first: a slip starts a new order." : ""} onLoad={loadSlip} onClose={() => setDialog(null)} />}
       {dialog === "invoice" && <InvoiceDialog title={`Invoice · ${linked?.queueNumber ? `Order ${linked.queueNumber}` : spot && channel.kind === "dine_in" ? spot : "New order"}`} lines={invoiceLines()} onClose={() => setDialog(null)} />}
       {dialog === "giftcards" && <GiftCardDialog canSwitch={hasPerm(staff, "wallet.refund")} onClose={() => setDialog(null)} />}

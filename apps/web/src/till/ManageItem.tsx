@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { formatMoney, menuFor, type Catalog, type MenuEntry, type OptionChoice, type OptionGroup } from "@pos/core";
+import { BARCODE, BARCODES_MAX, codesOf, formatMoney, menuFor, splitBarcodes, type Catalog, type MenuEntry, type OptionChoice, type OptionGroup } from "@pos/core";
 import { authHeader, staffFetch } from "../auth";
 import { refreshReference } from "../sync";
 import { ProtoModal } from "../proto/ProtoDialog";
@@ -12,7 +12,36 @@ import { ProtoModal } from "../proto/ProtoDialog";
 export function ManageItem({ item, catalog, outletId, channels, onClose, readOnly }: { item: MenuEntry; catalog: Catalog; outletId: string; channels: Array<{ id: string; name: string }>; onClose: () => void; readOnly?: boolean }) {
   const product = catalog.products.find((p) => p.id === item.id) ?? item;
   const [desc, setDesc] = useState(product.description ?? "");
-  const [code, setCode] = useState(product.barcode ?? "");
+  // The item's barcodes: as many as it needs (the same drink from different origins has a different code on each). The first is its main one.
+  const [codes, setCodes] = useState<string[]>(() => codesOf(product));
+  const [entry, setEntry] = useState("");
+  const savedCodes = codesOf(product);
+  const codesChanged = codes.length !== savedCodes.length || codes.some((c, i) => c !== savedCodes[i]);
+  /** What is in the box goes onto the list. Several at once are fine (pasted, or separated by commas or spaces). A scanner types one and presses Enter. */
+  const addCodes = () => {
+    const typed = splitBarcodes(entry);
+    if (!typed.length) return;
+    const wrong = typed.find((c) => !BARCODE.test(c));
+    if (wrong !== undefined) return setMsg(`"${wrong}" is not a barcode: 3 to 40 letters, digits, dots or dashes.`);
+    const next = [...codes];
+    for (const c of typed) if (!next.some((x) => x.toLowerCase() === c.toLowerCase())) next.push(c);
+    if (next.length > BARCODES_MAX) return setMsg(`An item can carry at most ${BARCODES_MAX} barcodes.`);
+    setMsg(next.length === codes.length ? "That barcode is already on this item." : "");
+    setCodes(next); setEntry("");
+  };
+  const saveCodes = async () => {
+    let also: Array<{ code: string; name: string }> = [];
+    await run("Barcodes", async () => {
+      const r = await staffFetch(`/api/catalog/products/${encodeURIComponent(item.id)}/barcode`, { method: "PUT", body: { barcodes: codes } });
+      if (!("res" in r)) return r;
+      const j = (await r.res.clone().json().catch(() => ({}))) as { problems?: string[]; alsoOn?: Array<{ code: string; name: string }> };
+      if (r.res.status === 400 && j.problems?.[0]) return { problem: j.problems[0] };
+      also = j.alsoOn ?? [];
+      return r.res;
+    });
+    // The same code on another item is allowed; whoever saved it is told, so a slip of the hand is noticed.
+    if (also.length) setMsg(`Barcodes saved. ${also.slice(0, 3).map((a) => `${a.code} is also on ${a.name}`).join("; ")}${also.length > 3 ? `; and ${also.length - 3} more` : ""}. When it is scanned, the till will ask which item.`);
+  };
   const [soldOut, setSoldOut] = useState(!!product.soldOut);
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
@@ -87,7 +116,7 @@ export function ManageItem({ item, catalog, outletId, channels, onClose, readOnl
   if (readOnly) return (
     <ProtoModal title={`Manage · ${item.name}`} wide onClose={onClose}>
       <p className="muted">{product.description || "No description for this item."}</p>
-      {product.barcode && <div className="row"><span>Barcode or SKU</span><span>{product.barcode}</span></div>}
+      {savedCodes.length > 0 && <div className="row"><span>{savedCodes.length > 1 ? `Barcodes or SKUs (${savedCodes.length})` : "Barcode or SKU"}</span><span className="codes-read">{savedCodes.join(", ")}</span></div>}
       <div className="row"><span>Availability</span><strong>{product.soldOut ? "Sold out" : "On sale"}</strong></div>
       {optionPart}
       <h3>Price</h3>
@@ -101,8 +130,24 @@ export function ManageItem({ item, catalog, outletId, channels, onClose, readOnl
   return (
     <ProtoModal title={`Manage · ${item.name}`} wide onClose={onClose}>
       {msg && <div className="error warn" role="status">{msg}</div>}
-      <label className="field">Barcode or SKU<input value={code} maxLength={40} aria-label="Barcode or SKU" placeholder="Scan or type the code" onChange={(e) => setCode(e.target.value.trim())} /></label>
-      <div className="actions" style={{ justifyContent: "flex-start" }}><button disabled={busy || code === (product.barcode ?? "")} onClick={() => void run("Barcode", async () => { const r = await staffFetch(`/api/catalog/products/${encodeURIComponent(item.id)}/barcode`, { method: "PUT", body: { barcode: code || null } }); if ("res" in r && r.res.status === 400) { const j = (await r.res.clone().json().catch(() => ({}))) as { problems?: string[] }; if (j.problems?.[0]) setMsg(j.problems[0]); } return "res" in r ? r.res : r; })}>Save barcode</button></div>
+      <div className="field">
+        <span>Barcodes or SKUs{codes.length ? ` (${codes.length})` : ""}</span>
+        {codes.length > 0 && <ul className="codes" aria-label="This item's barcodes">
+          {codes.map((c, i) => (
+            <li key={c}>
+              <span className="code">{c}</span>
+              {i === 0 ? <small className="muted" title="The code a receipt prints">main</small> : <button className="secondary sm" disabled={busy} title="Make this the code a receipt prints" onClick={() => setCodes([c, ...codes.filter((x) => x !== c)])}>Make main</button>}
+              <button className="secondary sm" disabled={busy} aria-label={`Remove ${c}`} onClick={() => setCodes(codes.filter((x) => x !== c))}>Remove</button>
+            </li>
+          ))}
+        </ul>}
+        <div className="codes-add">
+          <input value={entry} aria-label="Add a barcode or SKU" placeholder={codes.length ? "Scan or type another code" : "Scan or type the code"} autoComplete="off" onChange={(e) => setEntry(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addCodes(); } }} />
+          <button className="secondary" disabled={busy || !entry.trim()} onClick={addCodes}>Add</button>
+        </div>
+        <small className="muted">An item can have as many as it needs. The same code can be on another item too: the till then asks which one.</small>
+      </div>
+      <div className="actions" style={{ justifyContent: "flex-start" }}><button disabled={busy || !codesChanged || !!entry.trim()} title={entry.trim() ? "Press Add first, or clear the box" : undefined} onClick={() => void saveCodes()}>Save barcodes</button></div>
       <label className="field">Description<textarea rows={2} maxLength={200} value={desc} onChange={(e) => setDesc(e.target.value)} /></label>
       <div className="actions" style={{ justifyContent: "flex-start" }}><button disabled={busy || desc === (product.description ?? "")} onClick={() => void save({ description: desc })}>Save description</button></div>
       <div className="row"><span>Availability</span><button className={soldOut ? "selected" : ""} disabled={busy} onClick={() => { const next = !soldOut; setSoldOut(next); void save({ soldOut: next }); }}>{soldOut ? "Sold out (tap to put back on sale)" : "On sale (tap to mark sold out)"}</button></div>
