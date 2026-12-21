@@ -23,6 +23,9 @@ export type TgCall = (method: string, body: object) => Promise<{ ok?: boolean; r
 /** One call to the queue's API with the bot's token. */
 export type QueueCall = (method: "GET" | "POST", path: string, body?: object) => Promise<{ status: number; json: any }>;
 
+/** The kinds of message a person can send that carry no text of their own. */
+const SENT_WITHOUT_TEXT = ["photo", "voice", "audio", "video", "video_note", "document", "sticker", "animation", "contact", "location", "venue", "poll", "dice"];
+
 // The brief's wordings (11.3). They are short on purpose: merchants read them on a phone.
 export const T0 = 'Hello, this is the Rezein Assistant. Tell me what you need in plain words — for example "What were my total sales yesterday?" or "Change Iced Lemon Tea to $3.50". For changes, I will always show you a summary and wait for your confirmation before anything is changed.';
 export const T1 = (id: string) => `Received — request ${id}. I am working on it and will reply here.`;
@@ -209,6 +212,9 @@ export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePe
     if (!m?.from || m.from.is_bot || !Number.isSafeInteger(u.update_id)) return; // edits, channel posts and the like are not requests
     const user = m.from.id, chat = m.chat.id;
     const text = (m.text ?? "").trim();
+    // Telegram's own notices in a group (someone was added, the group was made or renamed, a message was pinned) are not something a
+    // person sent to the bot: they get no reply at all. Only a real message without text (a photo, a voice note) is asked to be typed.
+    if (!text && !SENT_WITHOUT_TEXT.some((k) => k in m)) return;
     const cmd = text.startsWith("/") ? text.split(/\s+/)[0]!.split("@")[0]!.toLowerCase() : "";
 
     if (!text || cmd) {

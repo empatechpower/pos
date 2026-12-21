@@ -453,6 +453,11 @@ describe("queue bot: the Phase 1 chat is a group (TengSern, CJ and the bot)", ()
     expect(await statusOf(id)).toEqual({ status: "queued", phase: "execute", merchant_decision: "confirmed" });
     expect(said).toEqual([{ chat_id: GROUP, text: CONFIRMED(id), reply_to: mine.message.message_id }]);
     said = [];
+    // Telegram's own notices in the group (a member added, the group renamed) are nobody's message: no reply to anyone.
+    const notice = (who: number, what: object) => ({ update_id: ++update, message: { message_id: ++messageId, chat: { id: GROUP, type: "supergroup" }, from: { id: who, first_name: "X" }, ...what } });
+    await telegram(notice(OWNER, { new_chat_members: [{ id: 42 }] }));
+    await telegram(notice(STRANGER, { new_chat_title: "Rezein Queue Test" }));
+    expect(said).toHaveLength(0);
     await telegram(inGroup(STRANGER, "what is this group?"));
     await telegram(inGroup(TESTER, "/status@RezeinTestBot"));
     expect(said[0]).toMatchObject({ chat_id: GROUP, text: T6 });
