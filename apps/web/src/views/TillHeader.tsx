@@ -40,6 +40,8 @@ export function TillHeader({ route, config, connected, pending, newOnline, hasTa
             <button onClick={() => go("/pos?dialog=shift")}>Drawer</button>
             <button onClick={() => go("/pos?dialog=reports")}>Reports</button>
             {till.dashboard && <button onClick={() => go("/dashboard")}>Home</button>}
+            {/* Ours, not the prototype's: a manager or owner had no way from the till screens to Manager except typing the address. */}
+            {staff.role !== "cashier" && route !== "manager" && <button onClick={() => go("/manager")}>Manager</button>}
             {hasTables && <button onClick={() => go("/pos?view=tables")}>Table Map</button>}
             {deviceRole() === "kitchen" && <button onClick={() => go("/kitchen")}>Kitchen</button>}
             {newOnline > 0 && <button onClick={() => go("/online")}>Online ({newOnline})</button>}
