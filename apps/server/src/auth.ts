@@ -367,7 +367,9 @@ export async function recentAudit(db: Db, merchantId: string, limit = 100) {
 // ---- agent keys -------------------------------------------------------------------------------
 
 /** Make an agent (a limited login nobody can sign in to with a PIN) and its API key. The key is shown once and only its hash is kept. */
-export type AgentScope = "full" | "menu";
+export type AgentScope = "full" | "menu" | "queue";
+export const AGENT_SCOPES: readonly AgentScope[] = ["full", "menu", "queue"];
+const scopeOf = (v: unknown): AgentScope => (v === "menu" || v === "queue" ? v : "full");
 /**
  * The only calls a "menu" key may make, as method and route: add or change an item (price, sold out, description, name), and read the
  * sales report and the audit log. The menu itself (GET /api/catalog) is open to every till and needs no key. Everything else the agent
@@ -375,6 +377,36 @@ export type AgentScope = "full" | "menu";
  */
 const MENU_KEY_CALLS = new Set(["POST /api/catalog/products", "GET /api/reports/sales", "GET /api/audit"]);
 export const agentScopeAllows = (scope: AgentScope, method: string, route: string): boolean => scope === "full" || MENU_KEY_CALLS.has(`${method.toUpperCase()} ${route}`);
+
+/**
+ * A "queue" key is the Telegram merchant queue's agent (Developer Brief v1). It reaches the same short list of calls as a "menu" key, and
+ * on top of that the shop itself refuses a change unless the merchant has confirmed it: the call must name a request (x-agent-actor:
+ * "REQ-000123 via Telegram") that belongs to this shop, is being worked on in its execute pass, and carries the merchant's Confirm. Where
+ * the confirmed proposal names its item, the change must be to that item. So "no confirmation, no change" (brief 7.2, hard rule 2) holds
+ * in the shop as well as in the queue, and does not rest on the agent following its instructions.
+ * Answers null when the change may go ahead, else the reason. Every refusal is written to the queue's audit log.
+ */
+export async function queueChangeRefusal(db: Db, shop: string, actor: string, itemId: unknown): Promise<null | "request_required" | "confirmation_required" | "wrong_item"> {
+  const requestId = /^(REQ-\d{6,})(?![\w-])/.exec(actor.trim())?.[1] ?? null;
+  const r = requestId
+    ? await db.query(
+      `SELECT q.status, q.phase, q.merchant_decision, q.proposal FROM mq_requests q JOIN mq_merchants m ON m.merchant_id = q.merchant_id
+       WHERE q.request_id=$1 AND m.rezein_ref=$2`, [requestId, shop])
+    : { rows: [] as Array<Record<string, unknown>> };
+  const row = r.rows[0] as { status: string; phase: string; merchant_decision: string; proposal: { target?: { rezein_ref?: string } } | null } | undefined;
+  const target = row?.proposal?.target?.rezein_ref;
+  const why = !row ? "request_required"
+    : !(row.status === "processing" && row.phase === "execute" && row.merchant_decision === "confirmed") ? "confirmation_required"
+    : typeof itemId !== "string" || !itemId || (target && target !== itemId) ? "wrong_item"
+    : null;
+  if (why) {
+    await db.query("INSERT INTO mq_audit_log (request_id, actor, event, detail) VALUES ($1,'system','shop_change_refused',$2)", [
+      row ? requestId : null,
+      JSON.stringify({ reason: why, shop, named: actor.slice(0, 60), item: typeof itemId === "string" ? itemId.slice(0, 80) : null, ...(row ? { status: row.status, phase: row.phase, merchant_decision: row.merchant_decision } : {}) }),
+    ]).catch(() => {});
+  }
+  return why;
+}
 
 export async function createAgent(db: Db, merchantId: string, name: string, createdBy: string, scope: AgentScope = "full"): Promise<{ id: string; name: string; key: string; scope: AgentScope }> {
   const code = `AG${randomBytes(3).toString("hex").toUpperCase()}`;
@@ -387,7 +419,17 @@ export async function createAgent(db: Db, merchantId: string, name: string, crea
 
 export async function listAgents(db: Db, merchantId: string) {
   const r = await db.query("SELECT id, name, scope, created_at, last_used_at, revoked_at FROM agent_keys WHERE merchant_id=$1 ORDER BY created_at", [merchantId]);
-  return r.rows.map((x) => ({ id: x.id as string, name: x.name as string, scope: (x.scope === "menu" ? "menu" : "full") as AgentScope, createdAt: x.created_at as Date, lastUsedAt: (x.last_used_at as Date | null) ?? null, revoked: !!x.revoked_at }));
+  return r.rows.map((x) => ({ id: x.id as string, name: x.name as string, scope: scopeOf(x.scope), createdAt: x.created_at as Date, lastUsedAt: (x.last_used_at as Date | null) ?? null, revoked: !!x.revoked_at }));
+}
+
+/** Change what an existing key may reach, by the agent's name (the newest key of that name that is still working). */
+export async function setAgentScope(db: Db, merchantId: string, name: string, scope: AgentScope, by: string | null): Promise<boolean> {
+  const r = await db.query(
+    `UPDATE agent_keys SET scope=$3 WHERE id = (SELECT id FROM agent_keys WHERE merchant_id=$1 AND name=$2 AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 1) RETURNING id`,
+    [merchantId, name, scope]);
+  if (!r.rowCount) return false;
+  await audit(db, merchantId, by, "agent.scope", { agentId: r.rows[0].id, name, scope });
+  return true;
 }
 
 export async function revokeAgent(db: Db, merchantId: string, id: string, by: string): Promise<boolean> {
@@ -407,7 +449,7 @@ export async function authenticateAgent(db: Db, key: string | undefined): Promis
   );
   if (!r.rows[0]) return null;
   void db.query("UPDATE agent_keys SET last_used_at = now() WHERE key_hash=$1", [sha256(key)]).catch(() => {});
-  return { ...toStaff(r.rows[0]), agentScope: r.rows[0].agent_scope === "menu" ? "menu" : "full" };
+  return { ...toStaff(r.rows[0]), agentScope: scopeOf(r.rows[0].agent_scope) };
 }
 
 // ---- connecting an agent with a one-time code -------------------------------------------------

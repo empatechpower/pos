@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { SHOP_BASE_HEADER } from "./tenants.js";
 import { formatMoney, cleanRewards, pointsForPaid, stampsForOrder, outletPricebookIds, mixProfit, outletCodeProblem, withTaxPack, isTaxCountry, TAX_PACKS, DEFAULT_COUNTRY, cleanTenderRounding, taxPackFor, type BuilderSpec, guestCheck, plainText, receipt, type OrderState, replacementSaleBodies, type PrintContext, commissionOf, tabPaymentReceipt, type ProductStock, validateProductStock, isTimeZone, validCoordinates, validateOutletOverride, validateWindows, type MenuWindows, confirmedPaid, hourly, isFullyPaid, productMix, summarize, menuFor, newId, orderTotals, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type ChannelKind, type OptionGroup, type OrderEvent, cleanPromotion, type Promotion, simulateReturn, simulationCode, returnSimulationDoc, promoSettlement, readShopAddress } from "@pos/core";
-import { canDo, permissionsOf, PERMISSION_OPTIONS, loadRolePermissions, rolePermissions, saveRolePermissions, setRolePermissions, CASHIER_TOPUP_LIMIT_CENTS, audit, checkStaffPin, authenticate, authenticateAgent, agentScopeAllows, can, createAgent, createConnectCode, redeemConnectCode, createStaff, listAgents, login, loginByPhone, logout, normalisePhone, setStaffPhone, recentAudit, revokeAgent, type Permission, type Role, type Staff, checkStaffBy, customRoles, setCustomRoles } from "./auth.js";
+import { canDo, permissionsOf, PERMISSION_OPTIONS, loadRolePermissions, rolePermissions, saveRolePermissions, setRolePermissions, CASHIER_TOPUP_LIMIT_CENTS, audit, checkStaffPin, authenticate, authenticateAgent, agentScopeAllows, queueChangeRefusal, AGENT_SCOPES, type AgentScope, can, createAgent, createConnectCode, redeemConnectCode, createStaff, listAgents, login, loginByPhone, logout, normalisePhone, setStaffPhone, recentAudit, revokeAgent, type Permission, type Role, type Staff, checkStaffBy, customRoles, setCustomRoles } from "./auth.js";
 import { moneyChecks } from "./moneyChecks.js";
 import type { CatalogStore, ChangeResult, PgCatalogStore } from "./catalog.js";
 import type { Db } from "./db/pool.js";
@@ -570,6 +570,11 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       if (!agentScopeAllows(agent.agentScope, req.method, req.routeOptions.url ?? "")) return reply.code(403).send({ error: "not_allowed_for_this_key" });
       req.staff = agent;
       req.agentActor = String(req.headers["x-agent-actor"] ?? "").trim().slice(0, 60) || "unknown";
+      // The queue's agent: the shop itself refuses a change the merchant has not confirmed (auth.ts, queueChangeRefusal).
+      if (agent.agentScope === "queue" && req.method !== "GET" && req.method !== "HEAD") {
+        const why = await queueChangeRefusal(db, merchantId, req.agentActor, (req.body as { id?: unknown } | undefined)?.id);
+        if (why) return reply.code(403).send({ error: why });
+      }
       return;
     }
     const denied = await needsDevice(req, reply);
@@ -1403,8 +1408,8 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     const name = String(req.body?.name ?? "").trim().slice(0, 40);
     if (!name) return reply.code(400).send({ error: "name is required" });
     const scope = req.body?.scope ?? "full";
-    if (scope !== "full" && scope !== "menu") return reply.code(400).send({ error: "scope must be full or menu" });
-    return createAgent(db, merchantId, name, req.staff!.id, scope); // the key is in this answer and nowhere else
+    if (!AGENT_SCOPES.includes(scope as AgentScope)) return reply.code(400).send({ error: "scope must be full, menu or queue" });
+    return createAgent(db, merchantId, name, req.staff!.id, scope as AgentScope); // the key is in this answer and nowhere else
   });
   app.delete<{ Params: { id: string } }>("/api/agents/:id", { preHandler: needs("staff.manage") }, async (req, reply) =>
     (await revokeAgent(db, merchantId, req.params.id, req.staff!.id)) ? { ok: true } : reply.code(404).send({ error: "agent_not_found" }));

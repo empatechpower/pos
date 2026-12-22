@@ -38,7 +38,7 @@
  *   DATABASE_URL=... npx tsx src/cli.ts queue-export > requests.jsonl       (every request, one JSON object a line, oldest first; no tokens)
  */
 import { PRESETS } from "@pos/core";
-import { createStaff, setStaffPhone, type Role } from "./auth.js";
+import { AGENT_SCOPES, createStaff, setAgentScope, setStaffPhone, type AgentScope, type Role } from "./auth.js";
 import { activeDevices, createEnrollmentCode, deviceLimit, revokeEnrollmentCodes, setDeviceLimit } from "./devices.js";
 import { createPool, migrate } from "./db/pool.js";
 import { ensureDefaultOutlet } from "./tenant.js";
@@ -188,6 +188,10 @@ if (cmd === "add-merchant") {
     const said = await applyRewardlyPlan(db, config.businessId, store, plan, { outletNames: Object.fromEntries(pairs.map((p) => [p.outlet, p.name])), getImage });
     console.log(`Done: ${said.join("; ")}.`);
   }
+} else if (cmd === "agent-key-scope" && code && name) {
+  // agent-key-scope "<agent name>" <full|menu|queue>: change what a key made in Manager > Agents may reach, without making a new key.
+  if (!AGENT_SCOPES.includes(name as AgentScope)) console.error("not changed: the scope is full, menu or queue");
+  else console.log((await setAgentScope(db, config.businessId, code, name as AgentScope, null)) ? `the key "${code}" of ${config.businessId} is now: ${name}` : `not changed: no working key named "${code}" in ${config.businessId}`);
 } else if (cmd === "queue-merchant" && code && name && role) {
   if (!(await getMerchant(db, role)) && role !== FIRST) console.error(`not saved: no shop "${role}" on this server (see list-merchants)`);
   else { await new MerchantQueue(db).saveMerchant({ merchant_id: code, display_name: name, rezein_ref: role }); console.log(`queue merchant ${code} "${name}" works on the demo shop ${role}`); }
