@@ -210,7 +210,7 @@ export class MerchantQueue {
         const n = Number((await c.query("SELECT nextval('mq_request_seq') AS n")).rows[0].n);
         const id = `REQ-${String(n).padStart(6, "0")}`;
         const row = (await c.query(
-          "INSERT INTO mq_requests (request_id, merchant_id, telegram_user_id, telegram_chat_id, telegram_message_id, telegram_update_id, message_text, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8) RETURNING *",
+          "INSERT INTO mq_requests (request_id, merchant_id, telegram_user_id, telegram_chat_id, telegram_message_id, telegram_update_id, message_text, created_at, updated_at, queued_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,$8) RETURNING *",
           [id, allowed.merchant_id, user, chat, message, update, words, at])).rows[0];
         // The merchant's own words are part of the trail (8.6: completeness; TC-10: an attempt to talk the agent round must be visible here).
         await this.log(c, id, "bot", "created", { merchant_id: allowed.merchant_id, telegram_user_id: user, by: allowed.display_name, message_text: words });
@@ -262,7 +262,7 @@ export class MerchantQueue {
       }
       if (!(await this.mayActOn(c, row, user))) { refused = { event: "decision_refused", detail: { decision, telegram_user_id: user } }; return null; }
       const r = decision === "confirmed"
-        ? (await c.query("UPDATE mq_requests SET merchant_decision='confirmed', status='queued', phase='execute', claim_token=NULL, claimed_at=NULL, attempts=0, updated_at=$2 WHERE request_id=$1 RETURNING *", [id, at])).rows[0]
+        ? (await c.query("UPDATE mq_requests SET merchant_decision='confirmed', status='queued', phase='execute', claim_token=NULL, claimed_at=NULL, attempts=0, updated_at=$2, queued_at=$2 WHERE request_id=$1 RETURNING *", [id, at])).rows[0]
         : (await c.query("UPDATE mq_requests SET merchant_decision='cancelled', status='cancelled', notify_seq=notify_seq+1, updated_at=$2 WHERE request_id=$1 RETURNING *", [id, at])).rows[0];
       await this.log(c, id, "merchant", decision, { telegram_user_id: user });
       return { entry: entryOf(r), changed: true };
@@ -287,7 +287,7 @@ export class MerchantQueue {
       const at = this.now();
       // An earlier Confirm never carries over to what is proposed next: the request goes back to the preparing pass.
       const r = (await c.query(
-        "UPDATE mq_requests SET followups = followups || $2::jsonb, status='queued', phase='prepare', merchant_decision='none', confirmation_expires_at=NULL, claim_token=NULL, claimed_at=NULL, attempts=0, updated_at=$3 WHERE request_id=$1 RETURNING *",
+        "UPDATE mq_requests SET followups = followups || $2::jsonb, status='queued', phase='prepare', merchant_decision='none', confirmation_expires_at=NULL, claim_token=NULL, claimed_at=NULL, attempts=0, updated_at=$3, queued_at=$3 WHERE request_id=$1 RETURNING *",
         [id, JSON.stringify([{ at: at.toISOString(), telegram_message_id: message, text: words }]), at])).rows[0];
       await this.log(c, id, "merchant", "followup", { telegram_user_id: user, telegram_message_id: message, text: words });
       return { entry: entryOf(r), changed: true };
@@ -346,6 +346,29 @@ export class MerchantQueue {
     return rows.map((r) => ({ ...entryOf(r), ...(r.status === "processing" ? { stuck: true } : {}) }));
   }
 
+  /** The latest moment (ms) at which a request that is waiting gave a reason to wake the agent: when it began to wait, then once per stuck time after that. */
+  private markOf(since: Date | string, now: number): number {
+    const t = new Date(since).getTime(), every = this.rules.stuckMinutes * 60_000;
+    return t + Math.floor(Math.max(0, now - t) / every) * every;
+  }
+
+  /**
+   * For the watcher (brief v1.2, 10.2 and 12.2), a script that cannot hold the agent's token: one number, and nothing about any
+   * request. It changes when a request becomes queued (it arrived, the merchant confirmed, or answered a question) and when a
+   * request in "processing" passes the stuck time, and at no other time. In particular it does not change when the agent picks a
+   * request up or finishes it, and it never goes back, so the watcher never wakes the agent with no work behind the change. A
+   * request still waiting a whole stuck time later changes it once more, so a wake that came to nothing is tried again then, and
+   * not on every look (12.2). 0 means the queue has never held a request.
+   */
+  async revision(): Promise<number> {
+    const now = this.now().getTime();
+    const past = (await this.db.query("SELECT max(GREATEST(COALESCE(queued_at, created_at), COALESCE(wake_mark, queued_at, created_at))) AS at FROM mq_requests")).rows[0]?.at;
+    let mark = past ? new Date(past as string).getTime() : 0;
+    const rows = (await this.db.query("SELECT status, COALESCE(queued_at, updated_at) AS queued_at, claimed_at FROM mq_requests WHERE status='queued' OR (status='processing' AND claimed_at <= $1)", [this.stuckBefore()])).rows;
+    for (const r of rows) mark = Math.max(mark, this.markOf((r.status === "queued" ? r.queued_at : r.claimed_at) as string, now));
+    return mark;
+  }
+
   /**
    * Take one request (10.3). It succeeds only for a queued request, or one stuck in "processing": the earlier claim's token then stops
    * working. Two runs asking at once: the database gives it to one. After the allowed number of attempts the request is closed as failed.
@@ -370,7 +393,9 @@ export class MerchantQueue {
         return "exhausted" as const;
       }
       const token = randomBytes(24).toString("hex");
-      const r = (await c.query("UPDATE mq_requests SET status='processing', claim_token=$2, claimed_at=$3, attempts=attempts+1, updated_at=$3 WHERE request_id=$1 RETURNING *", [id, token, at])).rows[0];
+      // What the watcher's number had reached for this request while it waited is kept, so the number does not go back now (revision).
+      const waited = new Date(this.markOf((stuck ? row.claimed_at : row.queued_at ?? row.updated_at) as string, at.getTime()));
+      const r = (await c.query("UPDATE mq_requests SET status='processing', claim_token=$2, claimed_at=$3, attempts=attempts+1, updated_at=$3, wake_mark=GREATEST(COALESCE(wake_mark, $4), $4) WHERE request_id=$1 RETURNING *", [id, token, at, waited])).rows[0];
       await this.log(c, id, "agent", stuck ? "claimed_after_stuck" : "claimed", { agent_run_id: run, attempt: Number(r.attempts), phase: r.phase });
       return { entry: entryOf(r), claim_token: token };
     });
@@ -468,6 +493,16 @@ export class MerchantQueue {
   async authFailed(detail: Record<string, unknown>): Promise<void> { await this.log(this.db, null, "system", "auth_failed", detail).catch(() => undefined); }
 }
 
+/** How long the watcher's number is kept before the database is asked again. */
+export const WATCH_KEEP_MS = 2_000;
+/**
+ * QUEUE_WATCH_PATH switches the watcher's no-token address on and is the last part of it: /queue/watcher-revision/<QUEUE_WATCH_PATH>.
+ * It must be long and random (32 or more of A-Z a-z 0-9 _ -) so the address cannot be guessed (brief v1.2, 10.2). Unset, too short
+ * or with other characters: the address is not served at all.
+ */
+export const watchSegment = (env: Record<string, string | undefined>): string | null => { const v = env.QUEUE_WATCH_PATH?.trim() ?? ""; return /^[A-Za-z0-9_-]{32,128}$/.test(v) ? v : null; };
+export const WATCH_PREFIX = "/queue/watcher-revision/";
+
 /** The two tokens, from the server's settings. Both must be set, long, and different, or the queue's API is not served at all. */
 export function queueTokens(env: NodeJS.ProcessEnv): { bot: string; agent: string } | null {
   const bot = env.QUEUE_BOT_TOKEN?.trim() ?? "", agent = env.QUEUE_AGENT_TOKEN?.trim() ?? "";
@@ -479,15 +514,25 @@ const same = (a: string, b: string) => a.length === b.length && timingSafeEqual(
 /** The queue's API (brief 10.1), as an application of its own: it belongs to no shop, so no shop's routes can reach it. */
 export async function buildQueueApp(o: {
   queue: MerchantQueue; tokens: { bot: string; agent: string }; trustProxy?: boolean; logger?: boolean;
+  /**
+   * Serve the watcher's address, GET /queue/watcher-revision/<this>, which needs no token and answers one number and nothing else
+   * (revision). It is the one exception to "every call carries a token" (brief v1.2, 10.2). Not given: the address is not served.
+   */
+  watchSegment?: string | null;
+  /** How long that number is kept before the database is asked again. For tests; the default is WATCH_KEEP_MS. */
+  watchKeepMs?: number;
   /** More routes of the queue's own, added before it starts: the bot's Telegram address (queueBot.ts), which Telegram calls with a secret of its own. */
   before?: (app: FastifyInstance) => void | Promise<void>;
 }): Promise<FastifyInstance> {
   const { queue, tokens } = o;
   const app = Fastify({ logger: o.logger ?? false, trustProxy: o.trustProxy ?? false, bodyLimit: 64 * 1024 });
   const who = new WeakMap<FastifyRequest, QueueClient>();
+  const watchUrl = o.watchSegment ? WATCH_PREFIX + o.watchSegment : null;
+  const watchPath = (url: string) => !!watchUrl && same(url.split("?")[0]!, watchUrl);
 
   app.addHook("onRequest", async (req, reply) => {
     if (req.url.startsWith("/queue/telegram/")) return; // Telegram's own calls: checked by their own secret, where they are handled
+    if (req.method === "GET" && watchPath(req.url)) return; // the watcher's number: no token, and nothing in it to protect
     const h = String(req.headers.authorization ?? "");
     const token = h.startsWith("Bearer ") ? h.slice(7).trim() : "";
     const client: QueueClient | null = token && same(token, tokens.bot) ? "bot" : token && same(token, tokens.agent) ? "agent" : null;
@@ -551,6 +596,16 @@ export async function buildQueueApp(o: {
     return reply.code(400).send({ error: "bad_request" });
   });
   app.get<Id>("/queue/requests/:id", async (req) => queue.get(req.params.id));
+
+  // The watcher's number, as plain text: the number and nothing else. Anyone who knows the address may ask, so the answer is kept
+  // for a moment: a flood of calls costs one look at the database every two seconds. A GET here changes nothing.
+  if (watchUrl) {
+    let kept: { at: number; n: number } | null = null;
+    app.get(watchUrl, async (_req, reply) => {
+      if (!kept || Date.now() - kept.at >= (o.watchKeepMs ?? WATCH_KEEP_MS)) kept = { at: Date.now(), n: await queue.revision() };
+      return reply.header("cache-control", "no-store").type("text/plain; charset=utf-8").send(String(kept.n));
+    });
+  }
 
   await o.before?.(app);
   return app;
