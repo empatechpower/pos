@@ -256,3 +256,17 @@
 /* The payment screen is its own white card, so its figures and notes read clearly whatever colour the menu panel behind it is. */
 .proto .catalog > .paypanel { background: #fff; color: #303b40; border-radius: calc(0.75 * var(--u)); box-shadow: 0 1px 4px rgba(0, 0, 0, .12); }
 .proto .catalog > .paypanel .paypanel-head .muted { color: #5b6a70; }
+
+/* The Card button where the outlet has a card terminal: a white tile with the four card marks, whatever state it is in (TengSern, 22 Dec 2026). */
+.proto .paypanel .choices button.marks { background: #fff; display: grid; place-items: center; }
+.proto .paypanel .choices button.marks.selected { background: #fff; box-shadow: 0 0 0 calc(0.19 * var(--u)) var(--blue) inset; }
+.cardmarks { margin: 0 auto; max-width: 100%; }
+/* A payment sent to the card terminal: the cashier waits here until the terminal answers. */
+.tp-overlay { position: fixed; inset: 0; background: rgba(0, 0, 0, .55); display: grid; place-items: center; z-index: 50; }
+.tp-card { background: var(--bg, #fff); color: var(--fg, #111); border-radius: 14px; padding: 22px 20px; width: min(92vw, 420px); text-align: center; }
+.tp-card h3 { margin: 0 0 6px; }
+.tp-card .tp-amount { font-size: 34px; font-weight: 800; margin: 6px 0 10px; }
+.tp-card .tp-spin { width: 34px; height: 34px; margin: 14px auto; border-radius: 50%; border: 4px solid #d5dde0; border-top-color: #078dbe; animation: tp-spin 1s linear infinite; }
+@keyframes tp-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .tp-card .tp-spin { animation: none; } }
+.tp-card .tp-actions { display: grid; gap: 8px; margin-top: 14px; }

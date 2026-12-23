@@ -41,6 +41,7 @@ import { registerPlatform } from "./platform.js";
 import { registerTerminals, Terminals, type TerminalDeps } from "./terminals.js";
 import { loadTill } from "./tillSettings.js";
 import { watchYeahpay } from "./yeahpayWatch.js";
+import { registerCardTerminals, type CardTerminals } from "./cardTerminals.js";
 import { refundYeahpay, sendMail, type Integrations } from "./integrations.js";
 import { registerProviderKeys } from "./providerKeys.js";
 import { DeliverySlips, claudeSlipReader, registerDeliverySlips, type SlipReader } from "./deliverySlips.js";
@@ -853,6 +854,8 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   const reasonOf = (b: { reason?: unknown }) => (typeof b.reason === "string" ? b.reason.trim().slice(0, 200) : "");
   const remainingOn = (o: NonNullable<ReturnType<typeof reduceOrder>>, paymentId: string, amount: number) => amount - (o.refunds ?? []).filter((r) => r.paymentId === paymentId).reduce((n, r) => n + r.amountCents, 0);
 
+  /** Card terminals the till sends payments to (cardTerminals.ts). Set up further down, once everything it needs exists. */
+  let cardTerminals: CardTerminals | null = null;
   /**
    * Gives one payment's money back where the system can: member credit goes back to the wallet, a YeahPay payment is reversed with YeahPay.
    * Cash, a card machine, a direct PayNow transfer and Stripe cannot be pushed from here, so `manual` tells staff to hand it back themselves.
@@ -870,6 +873,9 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       const r = await refund(db, { merchantId, customerId: o.memberId, amountCents: cents, idempotencyKey: `order-refund:${refundId}`, orderId: o.orderId, deviceId: "server", outletId: config.outletName, note: "Order refund" });
       return r.ok ? { ok: true, manual: false } : { ok: false, error: "credit_could_not_be_returned" };
     }
+    // A payment a card terminal took is given back through the terminal's own channel, unless the shop chose its YeahPay online account for that.
+    const viaTerminal = await cardTerminals?.refund({ paymentId: p.paymentId, cents, refundId });
+    if (viaTerminal) return viaTerminal.ok ? { ok: true, manual: false } : viaTerminal;
     if (p.paymentId.startsWith("yeahpay:")) {
       if (cents !== p.amountCents) return { ok: false, error: "card_payments_are_refunded_in_full_only" };
       const leshuaOrderId = p.paymentId.slice("yeahpay:".length), key = `refund${refundId}`.replace(/[^A-Za-z0-9]/g, "").slice(0, 48);
@@ -1485,6 +1491,24 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   if (db) app.get("/api/retention", { preHandler: needs("audit.read") }, async () => retentionView(db, merchantId));
   if (db && platform?.adminCodes.length) registerPlatform(app, { db, firstId: merchantId, needs, ...platform });
   if (db && terminals) registerTerminals(app, terminals, terminalDeps!);
+  if (db) {
+    cardTerminals = registerCardTerminals(app, {
+      db, merchantId, env, fetch: integrations?.fetch ?? fetch, now: () => (now ?? Date.now)(), needs, ingest, tell: tellManagers,
+      brandWide: async (req) => (await visibleOutletIds(db, merchantId, req.staff!)) === null,
+      outlets: async () => (await listOutlets(db, merchantId)).map((o) => ({ id: o.id, name: o.name })),
+      order: async (orderId) => {
+        const events = await store.eventsForOrder(orderId);
+        if (!events.length) return null;
+        const order = reduceOrder(orderId, events), outletId = (await store.outletOfOrder?.(orderId)) ?? null;
+        if (!order) return null;
+        return { order, dueCents: orderTotals(order, configFor(outletId)).total - confirmedPaid(order), outletId };
+      },
+    });
+    // Payments and refunds YeahPay has not given a clear answer on are asked about until it does.
+    const cardTimer = setInterval(() => void cardTerminals!.check().catch((e) => console.error("[card-terminal] check failed:", (e as Error).message)), 5_000);
+    cardTimer.unref();
+    app.addHook("onClose", async () => clearInterval(cardTimer));
+  }
   if (kds) {
     registerKds(app, {
       kds, needs, needsDevice,

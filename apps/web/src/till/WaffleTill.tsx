@@ -12,6 +12,7 @@ const variantOf = (l: BagLine): string[] => (l.item.options ?? []).filter((g) =>
 const nameOf = (l: BagLine) => { const v = variantOf(l); return v.length ? `${l.item.name} (${v.join(", ")})` : l.item.name; };
 import { lineDetails } from "./TicketPanel";
 import type { Tender, TenderOption } from "./PayPanel";
+import { CardMarks } from "./CardMarks";
 import "./waffle.css";
 
 /**
@@ -74,6 +75,8 @@ export interface WaffleTillProps {
   onCash: (receivedCents: number) => void;
   /** PayNow QR goes straight to the QR for the exact amount, as in the prototype: there is nothing to type or choose first. */
   onQr?: () => void;
+  /** A way of paying the card terminal takes: sent there at once, with nothing more to fill in. */
+  onTerminal?: (t: Tender) => void;
   onPayBack: () => void;
   /** Vouchers already taken on this payment screen (the amount due is what is left after them), and taking another. */
   taken: WaffleRow[];
@@ -175,7 +178,8 @@ export function WaffleTill(p: WaffleTillProps) {
     const others = p.tenders.filter((t) => t.id !== "cash");
     const hasCash = p.tenders.some((t) => t.id === "cash" && !t.disabled);
     // A part can be taken in cash or by a method the cashier records by hand (card terminal, bank transfer, a delivery platform).
-    const partWays = others.filter((t) => (t.group ?? "custom") === "custom" && !t.disabled && t.id !== "giftcard");
+    // So can a part on the card terminal: the terminal takes it at once, and the cashier comes back for the rest.
+    const partWays = others.filter((t) => ((t.group ?? "custom") === "custom" || t.terminal) && !t.disabled && t.id !== "giftcard");
     return (
       <div className="wt wt-pay">
         <aside className="wt-payleft">
@@ -213,7 +217,7 @@ export function WaffleTill(p: WaffleTillProps) {
                   <div key={g}>
                     <div className="wt-psec">{title}</div>
                     <div className="wt-pgrid">
-                      {list.map((t) => <button key={t.id} className="wt-pbtn" disabled={!!t.disabled || p.busy} title={t.why} onClick={() => (t.id === "qr" && p.onQr ? p.onQr() : g !== "voucher" ? setOther(t.id) : t.valueCents ? p.onVoucher(t.id, t.valueCents) : setVAsk({ id: t.id, label: t.label, value: "" }))}>{t.label}{t.disabled && t.why ? <small>{t.why}</small> : null}</button>)}
+                      {list.map((t) => <button key={t.id} className="wt-pbtn" disabled={!!t.disabled || p.busy} title={t.why} aria-label={t.label} onClick={() => (t.id === "qr" && p.onQr ? p.onQr() : t.terminal && p.onTerminal ? p.onTerminal(t.id) : g !== "voucher" ? setOther(t.id) : t.valueCents ? p.onVoucher(t.id, t.valueCents) : setVAsk({ id: t.id, label: t.label, value: "" }))}>{t.marks === "cards" ? <CardMarks height={24} /> : t.label}{t.disabled && t.why ? <small>{t.why}</small> : null}</button>)}
                     </div>
                   </div>
                 ) : null;

@@ -1,9 +1,13 @@
 import { useState } from "react";
 import { formatMoney, recordedTender, roundTotal } from "@pos/core";
+import { CardMarks } from "./CardMarks";
 
-/** Cash, member credit, a PayNow QR, practice, or a recorded tender (card, debit, manualcard, check, giftcard: taken outside the till). */
-export type Tender = "cash" | "credit" | "qr" | "mock" | "card" | "debit" | "manualcard" | "check" | "giftcard" | `ct-${string}`;
-export interface TenderOption { id: Tender; label: string; disabled?: boolean; why?: string; /** Off until a manager shows it in Settings. */ optional?: boolean; /** Where it sits on a payment screen that groups its methods: the till handles it itself, the till only records it, or it is a voucher. */ group?: "integrated" | "custom" | "voucher"; /** A voucher with a face value: what one of it pays. */ valueCents?: number }
+/**
+ * Cash, member credit, a PayNow QR, practice, a recorded tender (card, debit, manualcard, check, giftcard: taken outside the till),
+ * or a wallet the till sends to the card terminal (`tp-…`). `card` is sent to the card terminal too where the outlet has one.
+ */
+export type Tender = "cash" | "credit" | "qr" | "mock" | "card" | "debit" | "manualcard" | "check" | "giftcard" | `ct-${string}` | `tp-${string}`;
+export interface TenderOption { id: Tender; label: string; /** The till sends this one to the outlet's card terminal: nothing is typed, the terminal takes the payment. */ terminal?: boolean; /** Show the card schemes' marks on its button in place of its name. */ marks?: "cards"; disabled?: boolean; why?: string; /** Off until a manager shows it in Settings. */ optional?: boolean; /** Where it sits on a payment screen that groups its methods: the till handles it itself, the till only records it, or it is a voucher. */ group?: "integrated" | "custom" | "voucher"; /** A voucher with a face value: what one of it pays. */ valueCents?: number }
 
 /**
  * Payment replaces the menu area while the ticket stays in view. Cash has a keypad and shows the change; the other ways of paying ask for
@@ -14,7 +18,9 @@ export function PayPanel({ totalCents, title, venue, tenders, busy, onBack, onDo
   const [value, setValue] = useState("");
   /** The trace or reference number from the card terminal or the customer's payment screen, for a payment the till only records. */
   const [reference, setReference] = useState("");
-  const recorded = !!recordedTender(tender) || tender.startsWith("ct-");
+  const cur = tenders.find((t) => t.id === tender);
+  // A tender the card terminal takes is not "recorded": there is no reference to type, the terminal answers for it.
+  const recorded = !cur?.terminal && (!!recordedTender(tender) || tender.startsWith("ct-"));
   // What is asked for with this tender: rounded by the outlet's rule for it (cash to five cents, say). On a check of a split bill the amount
   // given here is what the check still owes before rounding, so each check rounds on its own.
   const step = rounding?.[tender] ?? 0;
@@ -30,7 +36,6 @@ export function PayPanel({ totalCents, title, venue, tenders, busy, onBack, onDo
     if (k === ".") return setValue((v) => (v.includes(".") ? v : (v || "0") + "."));
     setValue((v) => ((v.split(".")[1] ?? "").length < 2 && v.length < 10 ? (v === "0" ? k : v + k) : v));
   };
-  const cur = tenders.find((t) => t.id === tender);
   // A voucher: one with a face value pays that much; one without asks what it is worth (empty = the whole balance). No change is given.
   const isVoucher = cur?.group === "voucher";
   const [worth, setWorth] = useState("");
@@ -58,17 +63,17 @@ export function PayPanel({ totalCents, title, venue, tenders, busy, onBack, onDo
           </>
         ) : (
           <>
-            <div className="tender-card">{tender === "credit" ? "Member credit" : tender === "qr" ? "PayNow QR" : recordedTender(tender)?.label ?? (tender.startsWith("ct-") ? cur?.label : undefined) ?? "Card / PayNow (practice)"} payment</div>
+            <div className="tender-card">{cur?.terminal ? cur.label : tender === "credit" ? "Member credit" : tender === "qr" ? "PayNow QR" : recordedTender(tender)?.label ?? (tender.startsWith("ct-") ? cur?.label : undefined) ?? "Card / PayNow (practice)"} payment</div>
             {isVoucher && (cur?.valueCents ? <p className="connectionnote">One {cur.label} voucher pays {formatMoney(Math.min(cur.valueCents, totalCents))}. No change is given on a voucher.</p> : <label className="cash-entry">Voucher amount<input type="text" inputMode="decimal" autoComplete="off" placeholder={(totalCents / 100).toFixed(2)} aria-label="Voucher amount" value={worth} onChange={(e) => setWorth(e.target.value.replace(/[^0-9.]/g, ""))} /></label>)}
             {recorded && <label className="cash-entry">{tender === "giftcard" ? "Gift card code" : "Reference"}<input type="text" autoComplete="off" autoCapitalize="characters" maxLength={40} placeholder={tender === "giftcard" ? "Scan or type the card's code" : "Trace or reference number"} aria-label="Payment reference" value={reference} onChange={(e) => setReference(e.target.value)} /></label>}
-            <p className="connectionnote">{cur?.why ?? (tender === "qr" ? "A QR for the exact amount is shown next." : tender === "credit" ? "The member's credit is charged when you press Done." : tender === "giftcard" ? "Scan or type the card's code. The card is charged this amount when you press Done." : recordedTender(tender) ? `Take the ${recordedTender(tender)!.label.toLowerCase()} payment for the full amount first. Press Done only once it has gone through: the till records it and does not charge anything itself.` : isVoucher ? `Recorded as ${cur?.label ?? "a voucher"}. The till does not charge anything itself.` : tender.startsWith("ct-") ? `Recorded as ${cur?.label ?? "this payment type"} for the full amount. The till does not charge anything itself.` : "Practice only: no money moves.")}</p>
+            <p className="connectionnote">{cur?.why ?? (cur?.terminal ? "Press Done to send the amount to the card terminal. The customer pays there." : tender === "qr" ? "A QR for the exact amount is shown next." : tender === "credit" ? "The member's credit is charged when you press Done." : tender === "giftcard" ? "Scan or type the card's code. The card is charged this amount when you press Done." : recordedTender(tender) ? `Take the ${recordedTender(tender)!.label.toLowerCase()} payment for the full amount first. Press Done only once it has gone through: the till records it and does not charge anything itself.` : isVoucher ? `Recorded as ${cur?.label ?? "a voucher"}. The till does not charge anything itself.` : tender.startsWith("ct-") ? `Recorded as ${cur?.label ?? "this payment type"} for the full amount. The till does not charge anything itself.` : "Practice only: no money moves.")}</p>
           </>
         )}
         {taken?.length ? <p className="connectionnote" role="status">Already taken: {taken.map((v) => `${v.label} ${formatMoney(v.cents)}`).join(", ")}. The balance is what is left.</p> : null}
         {totalCents !== exactCents && <p className="connectionnote" role="status">Rounded to the nearest {step} cents: {formatMoney(exactCents)} becomes {formatMoney(totalCents)}.</p>}
         </div>
         <div className="payment-bottom">
-          <div className="choices">{tenders.map((t) => <button key={t.id} className={t.id === tender ? "selected" : ""} disabled={t.disabled} title={t.why} onClick={() => setTender(t.id)}>{t.label}</button>)}</div>
+          <div className="choices">{tenders.map((t) => <button key={t.id} className={`${t.id === tender ? "selected" : ""}${t.marks ? " marks" : ""}`} disabled={t.disabled} title={t.why} aria-label={t.label} onClick={() => setTender(t.id)}>{t.marks === "cards" ? <CardMarks height={22} /> : t.label}</button>)}</div>
           <button className="primary donepay" disabled={busy || (tender === "cash" ? !cashOk : !!cur?.disabled) || (tender === "giftcard" && !reference.trim()) || (isVoucher && !worthOk)} onClick={() => onDone(tender, tender === "cash" ? received : isVoucher && !cur?.valueCents && worthCents > 0 ? worthCents : totalCents, recorded && reference.trim() ? reference.trim() : undefined)} aria-label="Complete payment">Done</button>
         </div>
         <div className="actions"><button onClick={onBack}>← Back / Cancel</button>{onSplit && <button onClick={onSplit}>Split Bill</button>}</div>

@@ -219,6 +219,113 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     if (how !== "done") void syncNow();
   }
 
+  // The card terminal (cardTerminals.ts on the server): what this outlet has, and the ways of paying the shop sends to it. The till
+  // sends the order to the server first, the server sends the amount to the terminal, and the till waits for the server's word.
+  const [tpOptions, setTpOptions] = useState<{ terminals: Array<{ id: string; name: string }>; methods: Array<{ id: string; label: string }> }>({ terminals: [], methods: [] });
+  const [tpPay, setTpPay] = useState<null | { orderId: string; keep: boolean; held: string[]; method: string; label: string; /** One check of a split bill. */ checkId?: string; /** A part of what is owed; the rest is paid another way. */ partCents?: number; /** What the order still owes once this is paid. */ leftCents?: number; paymentId?: string; amountCents?: number; terminal?: string; state: "sending" | "choose" | "waiting" | "checking" | "paid" | "failed" | "unknown"; message?: string }>(null);
+  const tpPart = useRef<number | null>(null);
+  useEffect(() => {
+    if (!staff || !online || training) { setTpOptions({ terminals: [], methods: [] }); return; }
+    let alive = true;
+    void staffFetch("/api/payments/terminal/options").then(async (r) => { if (alive && "res" in r && r.res.ok) setTpOptions((await r.res.json()) as typeof tpOptions); });
+    return () => { alive = false; };
+  }, [staff, online, training]);
+  /** The terminal's way of paying behind a tender on the payment panel, if the outlet's terminal takes it. */
+  const terminalMethod = (t: Tender): { id: string; label: string } | null => tpOptions.methods.find((m) => (t === "card" ? m.id === "card" : t === `tp-${m.id}`)) ?? null;
+  useEffect(() => {
+    if (!tpPay?.paymentId || (tpPay.state !== "waiting" && tpPay.state !== "checking")) return;
+    const id = tpPay.paymentId;
+    const poll = window.setInterval(async () => {
+      const r = await staffFetch(`/api/payments/terminal/status/${id}`);
+      if (!("res" in r) || !r.res.ok) return; // no answer from our own server: keep waiting, the payment is not lost
+      const j = (await r.res.json()) as { state: "waiting" | "checking" | "paid" | "failed" | "unknown"; message?: string; leftCents?: number };
+      if (j.state === "paid") await syncNow(); // the payment is on the order at the server: fetch it before the till goes on
+      setTpPay((p) => (p && p.paymentId === id ? { ...p, state: j.state, message: j.message, leftCents: j.leftCents } : p));
+    }, 1500);
+    return () => window.clearInterval(poll);
+  }, [tpPay?.paymentId, tpPay?.state]);
+  // A payment the terminal took ends like any other. One that settles the order: the completion window, with the receipt. A part of
+  // an order, or one check of a split bill with others still to pay: back to where the rest is paid (TengSern, 23 Dec 2026).
+  useEffect(() => {
+    if (tpPay?.state !== "paid") return;
+    const o = orders.find((x) => x.orderId === tpPay.orderId), left = tpPay.leftCents ?? 0, paid = formatMoney(tpPay.amountCents ?? 0);
+    if (left <= 0) {
+      if (tpPay.checkId) { setPayView(false); setPayCheckId(null); resetOrder(); setView("order"); }
+      setDone({ orderId: tpPay.orderId, queue: o?.queueNumber ?? undefined, change: 0, total: tpPay.checkId && o ? orderTotals(o, config).total : tpPay.amountCents ?? 0 });
+    } else if (tpPay.checkId) {
+      setPayView(false); setPayCheckId(null); setView("checks");
+      notify(`${tpPay.label} ${paid} paid on this check.`);
+    } else {
+      if (o && o.orderId !== orderId) loadOrder(o);
+      setPayView(true);
+      notify(`${tpPay.label} ${paid} paid. ${formatMoney(left)} left to pay.`);
+    }
+    setTpPay(null);
+  }, [tpPay?.state]);
+
+  async function askTerminal(orderId: string, method: { id: string; label: string }, keep: boolean, held: string[], terminalId?: string, of: { checkId?: string; partCents?: number } = {}): Promise<void> {
+    const base = { orderId, keep, held, method: method.id, label: method.label, ...of };
+    setTpPay({ ...base, state: "sending" });
+    // The server works out the amount from the order as it has it, so everything on this order must have reached it first.
+    if ((await unsynced()).some((e) => e.orderId === orderId)) await syncNow();
+    if ((await unsynced()).some((e) => e.orderId === orderId)) return setTpPay({ ...base, state: "failed", message: "This order has not reached the server yet, so the terminal would be sent the wrong amount. Check the connection and try again." });
+    const chosen = terminalId ?? (tpOptions.terminals.length > 1 ? (localStorage.getItem("pos.cardTerminal") ?? undefined) : undefined);
+    const send = () => staffFetch("/api/payments/terminal/charge", { method: "POST", body: { orderId, method: method.id, ...(of.checkId ? { checkId: of.checkId } : {}), ...(of.partCents ? { amountCents: of.partCents } : {}), ...(chosen && tpOptions.terminals.some((t) => t.id === chosen) ? { terminalId: chosen } : {}) } });
+    let r = await send();
+    if ("res" in r && r.res.status === 404) { await syncNow(); r = await send(); }
+    if (!("res" in r)) return setTpPay({ ...base, state: "failed", message: "Could not reach the server, so nothing was sent to the terminal. Check the connection and try again." });
+    const j = (await r.res.json().catch(() => ({}))) as { error?: string; message?: string; paymentId?: string; amountCents?: number; state?: "waiting" | "checking" | "paid" | "failed" | "unknown"; terminal?: { id: string; name: string } };
+    if (r.res.ok && j.paymentId) {
+      if (j.terminal?.id && tpOptions.terminals.length > 1) localStorage.setItem("pos.cardTerminal", j.terminal.id);
+      return setTpPay({ ...base, paymentId: j.paymentId, amountCents: j.amountCents, terminal: j.terminal?.name, state: j.state ?? "waiting", message: j.message });
+    }
+    if (j.error === "choose_terminal") return setTpPay({ ...base, state: "choose" });
+    if (j.error === "bad_amount") { void syncNow(); return setTpPay({ ...base, state: "failed", message: j.message ?? "That amount is more than what is owed." }); }
+    if (j.error === "nothing_to_pay") { void syncNow(); return setTpPay({ ...base, state: "failed", message: "This order has nothing left to pay." }); }
+    setTpPay({ ...base, state: "failed", message: j.message ?? (j.error === "no_terminal" || j.error === "terminal_not_set_up" ? "This outlet's card terminal is not set up. A manager does it in Settings." : j.error === "method_not_offered" ? "The shop does not take this on the terminal." : "The payment could not be sent to the terminal. Try again.") });
+  }
+  /** oid: the order the points and coupon were already spent against (cancelling it gives them back). */
+  async function payWithTerminal(method: { id: string; label: string }, oid = orderId ?? newId()) {
+    // A part of the bill (Split payment): the terminal takes this much, and the cashier is brought back to pay the rest.
+    const partCents = tpPart.current ?? undefined;
+    tpPart.current = null;
+    if (!bag.length || qrBusy || payLock.current) return;
+    payLock.current = true; setQrBusy(true);
+    // Vouchers and part payments taken first are recorded on the order before the terminal is asked, so the terminal takes what is left.
+    const pre = preTenders;
+    // A table's bill stays open if the payment is given up; so does an order that already holds payments.
+    const keep = !!orderId || pre.length > 0;
+    const placed = await place(null, oid, true);
+    if (placed) for (const v of pre) await record(oid, { type: "PaymentRecorded", paymentId: newId(), method: v.method ?? "other", ...(v.method === "cash" ? {} : { tender: v.tender, tenderName: v.tenderName }), amountCents: v.amountCents, confirmed: true });
+    await syncNow();
+    if (placed) await askTerminal(oid, method, keep, pre.map((v) => v.tenderName), undefined, partCents ? { partCents } : {});
+    setPayView(false);
+    payLock.current = false; setQrBusy(false);
+  }
+  /** Ask the terminal to drop a payment the customer has not made yet. It is over only when the server says so. */
+  async function cancelTerminal() {
+    if (!tpPay?.paymentId) return;
+    const id = tpPay.paymentId;
+    const r = await staffFetch(`/api/payments/terminal/${id}/cancel`, { method: "POST", body: {} });
+    if (!("res" in r) || !r.res.ok) return notify("Could not reach the server to cancel. If the customer has not paid, press Cancel on the terminal itself.");
+    const j = (await r.res.json()) as { state: "waiting" | "checking" | "paid" | "failed" | "unknown"; message?: string };
+    setTpPay((p) => (p && p.paymentId === id ? { ...p, state: j.state, message: j.message } : p));
+    if (j.state === "waiting" && j.message) notify(j.message);
+  }
+  /** Leave a payment that did not go through: back to the order as it was, or cancel a new order outright. */
+  async function closeTerminal(how: "back" | "cancel") {
+    if (!tpPay) return;
+    if (tpPay.checkId) { setTpPay(null); void syncNow(); return; } // still on the check's payment screen: nothing on it has changed
+    if (how === "cancel" && !tpPay.keep) await record(tpPay.orderId, { type: "StageSet", stage: "cancelled" });
+    if (how === "back" || tpPay.keep) {
+      const o = orders.find((x) => x.orderId === tpPay.orderId);
+      if (o && o.orderId !== orderId) loadOrder(o);
+      notify(tpPay.held.length ? `Back on the order. ${tpPay.held.join(", ")} ${tpPay.held.length === 1 ? "is" : "are"} already on it: take the rest another way.` : "Back on the order. Nothing on it has changed.");
+    }
+    setTpPay(null);
+    void syncNow();
+  }
+
   useEffect(() => {
     let alive = true;
     if (!customerId || !online || !staff) setBalance(null);
@@ -1185,6 +1292,9 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     if (!linked || !payCheckId || !checkDue) return;
     if (mustOpenShift) return notify("Open your shift first.");
     if (payLock.current) return;
+    // The card terminal takes what this check still owes, as a payment of its own. The server records it against the check.
+    const onTerminal = terminalMethod(t);
+    if (onTerminal) { await syncNow(); return void askTerminal(linked.orderId, onTerminal, true, [], undefined, { checkId: payCheckId }); }
     payLock.current = true;
     // Rounding by tender, per check: what is asked for is this check's remaining amount rounded by the outlet's rule for the tender (cash first).
     // It is set again by whichever payment settles the check, so a check refunded and then paid by card is charged to the cent.
@@ -1275,7 +1385,13 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     { id: "credit", label: "Member credit", group: "integrated", disabled: !!creditBlocked || paying, why: creditBlocked || undefined },
     { id: "qr", label: "PayNow QR", group: "integrated", disabled: !qrReady || qrBusy || !!payCheckId, why: payCheckId ? "A QR pays the whole bill: use Cash or credit on a check." : !qrReady ? "PayNow is not set up. A manager does it in Devices." : undefined },
     // Recorded tenders: taken on a card terminal or by hand, and confirmed by the cashier.
-    ...RECORDED_TENDERS.map((t) => ({ id: t.id as Tender, label: t.label, group: "custom" as const, ...(t.optional ? { optional: true } : {}) })),
+    // Card is sent to the outlet's card terminal where it has one (the button then carries the card marks). One check of a split bill
+    // is sent as a payment of its own, for that check's amount.
+    ...RECORDED_TENDERS.map((t) => (t.id === "card" && tpOptions.methods.some((m) => m.id === "card")
+      ? { id: "card" as Tender, label: t.label, group: "integrated" as const, terminal: true, marks: "cards" as const, disabled: qrBusy, ...(!online ? { disabled: true, why: "The card terminal needs a connection." } : {}) }
+      : { id: t.id as Tender, label: t.label, group: "custom" as const, ...(t.optional ? { optional: true } : {}) })),
+    // The wallets the shop takes on the terminal. The cashier sees the wallet's name only; who processes it is in the manager's setup.
+    ...tpOptions.methods.filter((m) => m.id !== "card").map((m) => ({ id: `tp-${m.id}` as Tender, label: m.label, group: "integrated" as const, terminal: true, disabled: qrBusy || !online, why: !online ? "The card terminal needs a connection." : undefined })),
     // The shop's own tenders (a delivery platform, a gift certificate): recorded under the shop's name for them.
     ...(till.customTenders ?? []).map((t) => ({ id: t.id as Tender, label: t.name, group: t.voucher ? "voucher" as const : "custom" as const, ...(t.voucher && t.valueCents ? { valueCents: t.valueCents } : {}) })),
     ...(training ? [{ id: "mock" as Tender, label: "Card (practice)", group: "integrated" as const }] : []),
@@ -1340,6 +1456,9 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   function takePart(t: Tender, cents: number) {
     if (payCheckId || cents <= 0) return;
     if (cents >= dueLeft) return notify(`A part payment is less than what is left (${formatMoney(dueLeft)}). To pay it all, choose the method itself.`);
+    // A part on the card terminal is taken now, at the terminal; the cashier then comes back here for the rest.
+    // (The amount is handed over for this one payment only, so a payment that stops early can never leave it behind for the next.)
+    if (terminalMethod(t)) { tpPart.current = cents; return void payDone(t, cents).finally(() => { tpPart.current = null; }); }
     const as = t === "cash" ? { method: "cash" as PaymentMethod, tender: "cash", tenderName: "Cash" } : recordedAs(t);
     if (!as) return;
     const name = as.tenderName ?? tenders.find((x) => x.id === t)?.label ?? "Payment";
@@ -1406,6 +1525,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     if (t === "cash") { const p = await place({ method: "cash", confirmed: true, tenderedCents: received, ...(rounding ? { amountCents: owed, roundingCents: rounding } : {}) }, oid); setPayView(false); setDone({ orderId: p?.orderId, queue: p?.queue, change: Math.max(0, received - owed), total: owed }); }
     else if (t === "credit") await payWithCredit(oid);
     else if (t === "qr") await payWithQr(oid);
+    else if (terminalMethod(t)) await payWithTerminal(terminalMethod(t)!, oid);
     else if (recordedAs(t)) { const p = await place({ ...recordedAs(t)!, ...(reference ? { reference } : {}), confirmed: true }, oid); setPayView(false); setDone({ orderId: p?.orderId, queue: p?.queue, change: 0, total: owed }); }
     else { const p = await place({ method: "paynow", confirmed: false }); setPayView(false); setDone({ orderId: p?.orderId, queue: p?.queue, change: 0, total: owed }); }
   }
@@ -1613,7 +1733,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
           onSend={prepay ? undefined : () => (bag.some((l) => !l.sent) ? void sendOrder() : notify(bag.length ? "Already sent to the kitchen." : "Order is empty"))}
           onShift={mustOpenShift ? () => setDialog("shift") : undefined}
           onCharge={() => { if (linked?.split) setView("checks"); else setPayView(true); }}
-          pay={payPanel ? (t) => payPanelFor(t) : null} tenders={tenders} busy={paying || qrBusy} cashStep={config.pricing.tenderRounding?.cash ?? 0} onCash={(c) => void payDone("cash", c)} onQr={payCheckId ? undefined : () => void payDone("qr", dueLeft)} onPayBack={() => { setPayView(false); if (payCheckId) { setPayCheckId(null); setView("checks"); } }}
+          pay={payPanel ? (t) => payPanelFor(t) : null} tenders={tenders} busy={paying || qrBusy} cashStep={config.pricing.tenderRounding?.cash ?? 0} onCash={(c) => void payDone("cash", c)} onQr={payCheckId ? undefined : () => void payDone("qr", dueLeft)} onTerminal={(t) => void payDone(t, payCheckId ? checkDue?.exactDueCents ?? 0 : dueLeft)} onPayBack={() => { setPayView(false); if (payCheckId) { setPayCheckId(null); setView("checks"); } }}
         />
       )}
       {view === "order" && !waffle && (
@@ -1903,6 +2023,53 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
         if (waffle && sheet.scope === "bill" && !waffleVariable && waffleReasons.length) return <WaffleDiscounts reasons={waffleReasons} fixed={waffleFixed} onPercent={(n, p) => void wafflePercent(n, p)} onVariable={() => setWaffleVariable(true)} onClose={() => setSheet(null)} />;
         return <DiscountSheet target={line ? { scope: "line", name: line.item.name, unitCents: effUnit(line), qty: line.qty } : { scope: "bill", name: "bill", subtotalCents: priced.subtotal - priced.discountCents }} onApply={(c) => { setWaffleVariable(false); applyChoice(c); }} onClose={() => { setWaffleVariable(false); setSheet(null); }} />;
       })()}
+      {tpPay && (
+        <div className="tp-overlay" role="dialog" aria-modal="true" aria-label={`${tpPay.label} payment on the card terminal`}>
+          <div className="tp-card">
+            {tpPay.state === "sending" && <><h3>Sending to the terminal…</h3><div className="tp-spin" aria-hidden="true" /></>}
+            {tpPay.state === "choose" && (
+              <>
+                <h3>Which terminal?</h3>
+                <p className="muted">This outlet has more than one. This till remembers your choice.</p>
+                <div className="tp-actions">
+                  {tpOptions.terminals.map((t) => <button key={t.id} className="primary" onClick={() => void askTerminal(tpPay.orderId, { id: tpPay.method, label: tpPay.label }, tpPay.keep, tpPay.held, t.id, { checkId: tpPay.checkId, partCents: tpPay.partCents })}>{t.name}</button>)}
+                  <button className="secondary" onClick={() => void closeTerminal("back")}>Back to the order</button>
+                </div>
+              </>
+            )}
+            {tpPay.state === "waiting" && (
+              <>
+                <h3>{tpPay.label} · on the terminal{tpPay.terminal ? ` "${tpPay.terminal}"` : ""}</h3>
+                <div className="tp-amount">{formatMoney(tpPay.amountCents ?? 0)}</div>
+                <p className="muted" role="status">{tpPay.method === "card" ? "Ask the customer to tap, insert or swipe their card on the terminal." : "Ask the customer to scan the QR on the terminal."}</p>
+                <div className="tp-spin" aria-hidden="true" />
+                <div className="tp-actions"><button className="secondary" onClick={() => void cancelTerminal()}>Cancel this payment</button></div>
+              </>
+            )}
+            {tpPay.state === "checking" && (
+              <>
+                <h3>Checking the payment…</h3>
+                <div className="tp-amount">{formatMoney(tpPay.amountCents ?? 0)}</div>
+                <p className="muted" role="status">The terminal has not given a clear answer yet. Please wait: do not take the money another way until this says paid or not paid.</p>
+                <div className="tp-spin" aria-hidden="true" />
+              </>
+            )}
+            {(tpPay.state === "failed" || tpPay.state === "unknown") && (
+              <>
+                <h3>{tpPay.state === "failed" ? "Not paid" : "Not confirmed"}</h3>
+                {tpPay.amountCents ? <div className="tp-amount">{formatMoney(tpPay.amountCents)}</div> : null}
+                <p className="error" role="alert">{tpPay.message ?? "The payment did not go through."}</p>
+                <p className="muted">{tpPay.state === "failed" ? "The order is still unpaid and nothing on it has changed." : "Look at the terminal's own list of transactions. If it shows this payment as paid, tell a manager before taking the money again."}</p>
+                <div className="tp-actions">
+                  {tpPay.state === "failed" && <button className="primary" onClick={() => void askTerminal(tpPay.orderId, { id: tpPay.method, label: tpPay.label }, tpPay.keep, tpPay.held, undefined, { checkId: tpPay.checkId, partCents: tpPay.partCents })}>Send again</button>}
+                  <button className="secondary" onClick={() => void closeTerminal("back")}>Back to the order</button>
+                  {tpPay.state === "failed" && !tpPay.keep && <button className="secondary danger" onClick={() => void closeTerminal("cancel")}>Cancel order</button>}
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
       {qrPay && (() => {
         const left = Math.max(0, Math.ceil((qrPay.expiresAt - clock) / 1000));
         // After it times out we keep looking for its payment for two more minutes (the server does the same), or until a new QR is made.

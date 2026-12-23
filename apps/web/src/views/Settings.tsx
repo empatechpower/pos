@@ -13,6 +13,7 @@ import { ShiftsPanel } from "./ShiftsPanel";
 import { TrainingPanel } from "./TrainingPanel";
 import { DiscountPolicyPanel } from "./DiscountPolicyPanel";
 import { PaynowPanel } from "./PaynowPanel";
+import { CardTerminalsPanel } from "./CardTerminalsPanel";
 import { isTraining } from "../training";
 import { getDeviceCode, setDeviceCode } from "../db";
 import { atBase } from "../base";
@@ -941,6 +942,7 @@ export function Settings({ catalog }: { catalog?: Catalog | null } = {}) {
             <ShiftsPanel />
             <DiscountPolicyPanel />
             <PaynowPanel />
+            {staff.role === "owner" && <CardTerminalsPanel />}
           </div>
           </>
         )}
