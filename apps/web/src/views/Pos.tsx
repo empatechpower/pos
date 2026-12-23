@@ -1294,7 +1294,8 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     if (payLock.current) return;
     // The card terminal takes what this check still owes, as a payment of its own. The server records it against the check.
     const onTerminal = terminalMethod(t);
-    if (onTerminal) { await syncNow(); return void askTerminal(linked.orderId, onTerminal, true, [], undefined, { checkId: payCheckId }); }
+    // Less than the check owes is a part: the rest of the check is then paid another way (cash, or the terminal again).
+    if (onTerminal) { await syncNow(); return void askTerminal(linked.orderId, onTerminal, true, [], undefined, { checkId: payCheckId, ...(received > 0 && received < checkDue.exactDueCents ? { partCents: received } : {}) }); }
     payLock.current = true;
     // Rounding by tender, per check: what is asked for is this check's remaining amount rounded by the outlet's rule for the tender (cash first).
     // It is set again by whichever payment settles the check, so a check refunded and then paid by card is charged to the cent.
@@ -1525,7 +1526,11 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     if (t === "cash") { const p = await place({ method: "cash", confirmed: true, tenderedCents: received, ...(rounding ? { amountCents: owed, roundingCents: rounding } : {}) }, oid); setPayView(false); setDone({ orderId: p?.orderId, queue: p?.queue, change: Math.max(0, received - owed), total: owed }); }
     else if (t === "credit") await payWithCredit(oid);
     else if (t === "qr") await payWithQr(oid);
-    else if (terminalMethod(t)) await payWithTerminal(terminalMethod(t)!, oid);
+    else if (terminalMethod(t)) {
+      // An amount below what is left is a part for the terminal; the cashier is brought back to pay the rest another way.
+      if (received > 0 && received < dueLeft) tpPart.current = received;
+      await payWithTerminal(terminalMethod(t)!, oid);
+    }
     else if (recordedAs(t)) { const p = await place({ ...recordedAs(t)!, ...(reference ? { reference } : {}), confirmed: true }, oid); setPayView(false); setDone({ orderId: p?.orderId, queue: p?.queue, change: 0, total: owed }); }
     else { const p = await place({ method: "paynow", confirmed: false }); setPayView(false); setDone({ orderId: p?.orderId, queue: p?.queue, change: 0, total: owed }); }
   }
