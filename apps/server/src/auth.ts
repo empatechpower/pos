@@ -384,7 +384,8 @@ const MENU_KEY_CALLS = new Set(["POST /api/catalog/products", "GET /api/reports/
  * What the queue's agent reaches (Developer Brief v1.3, D14 and 13.7: open scope). There is no list of permitted kinds of request: the
  * agent may make any call the shop offers to a signed-in person, for the one shop its key belongs to, and every change still needs the
  * merchant's Confirm (queueChangeRefusal). What stays closed is only what sits outside the brief's safety frame:
- *  - a real payment provider or bank (12.3 "no payment, banking access"; hard rule 1): taking a payment, and the providers' set-up;
+ *  - a real payment provider or bank (12.3 "no payment, banking access"; hard rule 1): taking a payment (at the till or on a tab), and
+ *    the providers' set-up;
  *  - secrets (hard rule 3: none may pass through Telegram): provider and terminal keys, mailbox passwords, agent keys, device and
  *    terminal pairing codes, sign-in set-up;
  *  - sending messages outside the queue (13.7): Telegram links, emailing a receipt, test messages;
@@ -392,7 +393,7 @@ const MENU_KEY_CALLS = new Set(["POST /api/catalog/products", "GET /api/reports/
  *  - a person's own sign-in and a manager's approval on the spot, which are not the agent's to give.
  * A refund is open, but one that would go back through a payment provider is refused where it is made (app.ts, giveBack).
  */
-const QUEUE_KEY_CLOSED = /^\/api\/(payments|agents|devices|terminals|auth|approvals|approvers|telegram|print|printers|kds|time\/me|settings\/(providers|card-terminals|qlub|mailboxes|signin|paynow\/test)|orders\/:id\/receipt\/email)(\/|$)/;
+const QUEUE_KEY_CLOSED = /^\/api\/(payments|agents|devices|terminals|auth|approvals|approvers|telegram|print|printers|kds|time\/me|settings\/(providers|card-terminals|qlub|mailboxes|signin|paynow\/test)|orders\/:id\/receipt\/email|tabs\/payments|tabs\/:id\/payments)(\/|$)/;
 export const agentScopeAllows = (scope: AgentScope, method: string, route: string): boolean =>
   scope === "full" || MENU_KEY_CALLS.has(`${method.toUpperCase()} ${route}`) || (scope === "queue" && !QUEUE_KEY_CLOSED.test(route));
 /** The most changing calls one confirmed request may make in a shop: room for a change across a whole menu, and an end to a run gone wrong. */
