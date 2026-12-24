@@ -37,7 +37,11 @@ export interface QueueEntry {
   phase: "prepare" | "execute";
   status: QueueStatus;
   message_text: string;
-  followups: Array<{ at: string; telegram_message_id: number; text: string }>;
+  followups: Array<{ at: string; telegram_message_id: number; text: string; voice?: VoiceRef }>;
+  /** The first message was a voice note: where the agent fetches the recording (with its token). message_text then only says so. */
+  voice?: VoiceRef;
+  /** For a request with a voice note: what the agent heard, in its own transcript. The merchant is shown it. */
+  heard?: string;
   proposal: Proposal | null;
   merchant_decision: "none" | "confirmed" | "cancelled";
   confirmation_expires_at: string | null;
@@ -53,6 +57,11 @@ export interface QueueEntry {
   /** Only in the agent's list: in "processing" for longer than the stuck time. */
   stuck?: boolean;
 }
+/** A voice note of a request: where the recording is read (GET, agent's token), how long it is and its kind. */
+export interface VoiceRef { url: string; duration_seconds: number; mime: string }
+/** The longest and largest voice note taken. A minute of Telegram voice is about a quarter of a megabyte. */
+export const VOICE_MAX_SECONDS = 120, VOICE_MAX_BYTES = 1_000_000;
+const voiceWords = (seconds: number) => `[voice note, ${seconds} s]`;
 export interface Proposal {
   summary: string;
   target: { kind: string; name: string; rezein_ref?: string };
@@ -82,7 +91,7 @@ function entryOf(r: Record<string, unknown>): QueueEntry {
     request_id: r.request_id as string, source: "telegram", merchant_id: r.merchant_id as string,
     telegram_user_id: Number(r.telegram_user_id), telegram_chat_id: Number(r.telegram_chat_id), telegram_message_id: Number(r.telegram_message_id), telegram_update_id: Number(r.telegram_update_id),
     type: r.type as QueueEntry["type"], phase: r.phase as QueueEntry["phase"], status: r.status as QueueStatus,
-    message_text: r.message_text as string, followups: (r.followups ?? []) as QueueEntry["followups"], proposal: (r.proposal ?? null) as Proposal | null,
+    message_text: r.message_text as string, followups: (r.followups ?? []) as QueueEntry["followups"], ...(r.voice ? { voice: r.voice as VoiceRef } : {}), ...(r.heard ? { heard: r.heard as string } : {}), proposal: (r.proposal ?? null) as Proposal | null,
     merchant_decision: r.merchant_decision as QueueEntry["merchant_decision"], confirmation_expires_at: iso(r.confirmation_expires_at), result: (r.result ?? null) as Result | null,
     claimed_at: iso(r.claimed_at), attempts: Number(r.attempts), created_at: iso(r.created_at)!, updated_at: iso(r.updated_at)!, delivered_at: iso(r.delivered_at),
     notify_seq: Number(r.notify_seq), notified_seq: Number(r.notified_seq),
@@ -109,6 +118,23 @@ function proposalOf(v: unknown): Proposal | null {
 }
 
 const plain = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+/** A voice note as the bot hands it over: its kind, its length, and the recording itself in base64. Too long, too large or not audio: null. */
+function voiceOf(v: unknown): { mime: string; duration_seconds: number; bytes: Buffer } | null {
+  if (!plain(v) || typeof v.data_base64 !== "string" || !/^[A-Za-z0-9+/]+={0,2}$/.test(v.data_base64)) return null;
+  const seconds = whole(v.duration_seconds), mime = typeof v.mime === "string" && /^audio\/[a-z0-9.+-]{1,40}$/.test(v.mime) ? v.mime : null;
+  const bytes = Buffer.from(v.data_base64, "base64");
+  if (seconds === null || seconds < 1 || seconds > VOICE_MAX_SECONDS || !mime || !bytes.length || bytes.length > VOICE_MAX_BYTES) return null;
+  return { mime, duration_seconds: seconds, bytes };
+}
+/**
+ * What the agent says it heard. A request that holds a voice note is never answered without it (the merchant must be able to see
+ * a wrong hearing): false then means "missing". For a typed request there is nothing to hear: null.
+ */
+function heardOf(row: Record<string, unknown>, v: unknown): string | null | false {
+  const spoken = !!row.voice || ((row.followups ?? []) as QueueEntry["followups"]).some((f) => !!f.voice);
+  if (!spoken) return null;
+  return text(v, 2000)?.trim() || false;
+}
 
 export class MerchantQueue {
   readonly rules: QueueRules;
@@ -187,7 +213,9 @@ export class MerchantQueue {
    */
   async create(b: Record<string, unknown>): Promise<{ entry: QueueEntry; created: boolean }> {
     const user = whole(b.telegram_user_id), chat = whole(b.telegram_chat_id), message = whole(b.telegram_message_id), update = whole(b.telegram_update_id);
-    const words = text(b.message_text, 4096); // Telegram's own limit for one message
+    const spoken = b.voice === undefined ? null : voiceOf(b.voice);
+    if (b.voice !== undefined && !spoken) throw new QueueError(400, "bad_voice");
+    const words = spoken ? voiceWords(spoken.duration_seconds) : text(b.message_text, 4096); // Telegram's own limit for one message
     if (user === null || chat === null || message === null || update === null || !words) throw new QueueError(400, "bad_request");
     if (b.source !== undefined && b.source !== "telegram") throw new QueueError(400, "bad_source");
     const existing = (await this.db.query("SELECT * FROM mq_requests WHERE telegram_update_id=$1", [update])).rows[0];
@@ -213,8 +241,10 @@ export class MerchantQueue {
           "INSERT INTO mq_requests (request_id, merchant_id, telegram_user_id, telegram_chat_id, telegram_message_id, telegram_update_id, message_text, created_at, updated_at, queued_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,$8) RETURNING *",
           [id, allowed.merchant_id, user, chat, message, update, words, at])).rows[0];
         // The merchant's own words are part of the trail (8.6: completeness; TC-10: an attempt to talk the agent round must be visible here).
-        await this.log(c, id, "bot", "created", { merchant_id: allowed.merchant_id, telegram_user_id: user, by: allowed.display_name, message_text: words });
-        return { entry: entryOf(row), created: true };
+        await this.log(c, id, "bot", "created", { merchant_id: allowed.merchant_id, telegram_user_id: user, by: allowed.display_name, message_text: words, ...(spoken ? { voice: { duration_seconds: spoken.duration_seconds, bytes: spoken.bytes.length } } : {}) });
+        if (!spoken) return { entry: entryOf(row), created: true };
+        const ref = await this.keepVoice(c, id, message, spoken);
+        return { entry: entryOf((await c.query("UPDATE mq_requests SET voice=$2 WHERE request_id=$1 RETURNING *", [id, JSON.stringify(ref)])).rows[0]), created: true };
       });
     } catch (e) {
       if ((e as { code?: string }).code !== "23505") throw e;
@@ -273,7 +303,9 @@ export class MerchantQueue {
 
   /** The merchant's answer to the agent's question (7.3): added to the same request, which then waits to be worked on again from the start. */
   async followup(id: string, b: Record<string, unknown>): Promise<{ entry: QueueEntry; changed: boolean }> {
-    const user = whole(b.telegram_user_id), message = whole(b.telegram_message_id), words = text(b.text, 4096);
+    const spoken = b.voice === undefined ? null : voiceOf(b.voice);
+    if (b.voice !== undefined && !spoken) throw new QueueError(400, "bad_voice");
+    const user = whole(b.telegram_user_id), message = whole(b.telegram_message_id), words = spoken ? voiceWords(spoken.duration_seconds) : text(b.text, 4096);
     if (user === null || message === null || !words) throw new QueueError(400, "bad_request");
     let refused = false;
     const out = await this.tx(async (c) => {
@@ -288,8 +320,8 @@ export class MerchantQueue {
       // An earlier Confirm never carries over to what is proposed next: the request goes back to the preparing pass.
       const r = (await c.query(
         "UPDATE mq_requests SET followups = followups || $2::jsonb, status='queued', phase='prepare', merchant_decision='none', confirmation_expires_at=NULL, claim_token=NULL, claimed_at=NULL, attempts=0, updated_at=$3, queued_at=$3 WHERE request_id=$1 RETURNING *",
-        [id, JSON.stringify([{ at: at.toISOString(), telegram_message_id: message, text: words }]), at])).rows[0];
-      await this.log(c, id, "merchant", "followup", { telegram_user_id: user, telegram_message_id: message, text: words });
+        [id, JSON.stringify([{ at: at.toISOString(), telegram_message_id: message, text: words, ...(spoken ? { voice: await this.keepVoice(c, id, message, spoken) } : {}) }]), at])).rows[0];
+      await this.log(c, id, "merchant", "followup", { telegram_user_id: user, telegram_message_id: message, text: words, ...(spoken ? { voice: { duration_seconds: spoken.duration_seconds, bytes: spoken.bytes.length } } : {}) });
       return { entry: entryOf(r), changed: true };
     });
     if (!out) return this.refuse(id, "bot", "followup_refused", { telegram_user_id: user }, 403, "not_your_request");
@@ -420,14 +452,16 @@ export class MerchantQueue {
       const row = await this.claimed(c, id, b.claim_token);
       if (!row) { why = "bad_claim"; return null; }
       if (row.phase !== "prepare") { why = "wrong_phase"; return null; }
+      const heard = heardOf(row, b.heard);
+      if (heard === false) { why = "heard_required"; return null; }
       const at = this.now();
       const r = (await c.query(
-        "UPDATE mq_requests SET type='change_request', status='awaiting_confirmation', proposal=$2, merchant_decision='none', confirmation_expires_at=$3, claim_token=NULL, notify_seq=notify_seq+1, updated_at=$4 WHERE request_id=$1 RETURNING *",
-        [id, JSON.stringify(p), new Date(at.getTime() + this.rules.confirmMinutes * 60_000), at])).rows[0];
-      await this.log(c, id, "agent", "proposal", { proposal: p });
+        "UPDATE mq_requests SET type='change_request', status='awaiting_confirmation', proposal=$2, merchant_decision='none', confirmation_expires_at=$3, claim_token=NULL, notify_seq=notify_seq+1, updated_at=$4, heard=COALESCE($5, heard) WHERE request_id=$1 RETURNING *",
+        [id, JSON.stringify(p), new Date(at.getTime() + this.rules.confirmMinutes * 60_000), at, heard])).rows[0];
+      await this.log(c, id, "agent", "proposal", { proposal: p, ...(heard ? { heard } : {}) });
       return entryOf(r);
     });
-    if (!out) return this.refuse(id, "agent", "write_refused", { write: "proposal", reason: why }, 409, why);
+    if (!out) return this.refuse(id, "agent", "write_refused", { write: "proposal", reason: why }, why === "heard_required" ? 422 : 409, why);
     return out;
   }
 
@@ -447,6 +481,8 @@ export class MerchantQueue {
       const row = await this.claimed(c, id, b.claim_token);
       if (!row) { why = "bad_claim"; return null; }
       const executing = row.phase === "execute";
+      const heard = heardOf(row, b.heard);
+      if (heard === false) { why = "heard_required"; return null; }
       let type = (b.type as string | undefined) ?? (row.type as string);
       let result: Result;
       if (outcome === "done") {
@@ -464,13 +500,25 @@ export class MerchantQueue {
         result = { text: words, before: plain(r0.before) ? r0.before : null, after: plain(r0.after) ? r0.after : null, verified: false, error: outcome === "failed" ? code ?? "failed" : code };
       }
       const r = (await c.query(
-        "UPDATE mq_requests SET status=$2, type=$3, result=$4, claim_token=NULL, notify_seq=notify_seq+1, updated_at=$5 WHERE request_id=$1 RETURNING *",
-        [id, outcome, type, JSON.stringify(result), this.now()])).rows[0];
-      await this.log(c, id, "agent", outcome, { result, phase: row.phase });
+        "UPDATE mq_requests SET status=$2, type=$3, result=$4, claim_token=NULL, notify_seq=notify_seq+1, updated_at=$5, heard=COALESCE($6, heard) WHERE request_id=$1 RETURNING *",
+        [id, outcome, type, JSON.stringify(result), this.now(), heard])).rows[0];
+      await this.log(c, id, "agent", outcome, { result, phase: row.phase, ...(heard ? { heard } : {}) });
       return entryOf(r);
     });
     if (!out) return this.refuse(id, "agent", "write_refused", { write: "result", outcome, reason: why }, why === "bad_claim" ? 409 : 422, why);
     return out;
+  }
+
+  /** Keeps a voice note's recording with its request, and says where the agent reads it. */
+  private async keepVoice(c: pg.PoolClient, id: string, message: number, v: { mime: string; duration_seconds: number; bytes: Buffer }): Promise<VoiceRef> {
+    await c.query("INSERT INTO mq_request_voice (request_id, telegram_message_id, mime, duration_seconds, bytes, created_at) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING", [id, message, v.mime, v.duration_seconds, v.bytes, this.now()]);
+    return { url: `/queue/requests/${id}/voice/${message}`, duration_seconds: v.duration_seconds, mime: v.mime };
+  }
+  /** A voice note's recording, for the agent. */
+  async voice(id: string, message: number): Promise<{ mime: string; bytes: Buffer }> {
+    const r = (await this.db.query("SELECT mime, bytes FROM mq_request_voice WHERE request_id=$1 AND telegram_message_id=$2", [id, message])).rows[0];
+    if (!r) throw new QueueError(404, "not_found");
+    return { mime: r.mime as string, bytes: r.bytes as Buffer };
   }
 
   // ---- both ----
@@ -560,7 +608,9 @@ export async function buildQueueApp(o: {
   const body = (req: FastifyRequest) => (plain(req.body) ? req.body : {});
   type Id = { Params: { id: string } };
 
-  app.post("/queue/requests", { preHandler: only("bot") }, async (req, reply) => {
+  // A voice note travels in the body, so these two take more than the rest (the recording is at most VOICE_MAX_BYTES, in base64).
+  const roomy = Math.ceil(VOICE_MAX_BYTES * 1.4) + 16 * 1024;
+  app.post("/queue/requests", { preHandler: only("bot"), bodyLimit: roomy }, async (req, reply) => {
     const { entry, created } = await queue.create(body(req));
     return reply.code(created ? 201 : 200).send(entry);
   });
@@ -569,7 +619,7 @@ export async function buildQueueApp(o: {
     const { entry, changed, stale } = await queue.decision(req.params.id, body(req));
     return { ...entry, changed, ...(stale ? { stale: true } : {}) };
   });
-  app.post<Id>("/queue/requests/:id/followup", { preHandler: only("bot") }, async (req) => {
+  app.post<Id>("/queue/requests/:id/followup", { preHandler: only("bot"), bodyLimit: roomy }, async (req) => {
     const { entry, changed } = await queue.followup(req.params.id, body(req));
     return { ...entry, changed };
   });
@@ -596,6 +646,13 @@ export async function buildQueueApp(o: {
     return reply.code(400).send({ error: "bad_request" });
   });
   app.get<Id>("/queue/requests/:id", async (req) => queue.get(req.params.id));
+  // A voice note's recording: for the agent only, with its token like every other call.
+  app.get<{ Params: { id: string; message: string } }>("/queue/requests/:id/voice/:message", { preHandler: only("agent") }, async (req, reply) => {
+    const n = Number(req.params.message);
+    if (!Number.isSafeInteger(n)) return reply.code(404).send({ error: "not_found" });
+    const v = await queue.voice(req.params.id, n);
+    return reply.header("cache-control", "no-store").type(v.mime).send(v.bytes);
+  });
 
   // The watcher's number, as plain text: the number and nothing else. Anyone who knows the address may ask, so the answer is kept
   // for a moment: a flood of calls costs one look at the database every two seconds. A GET here changes nothing.

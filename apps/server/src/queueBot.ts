@@ -1,7 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import type { Db } from "./db/pool.js";
-import type { MerchantQueue, QueueEntry } from "./merchantQueue.js";
+import { VOICE_MAX_BYTES, VOICE_MAX_SECONDS, type MerchantQueue, type QueueEntry } from "./merchantQueue.js";
 
 /**
  * The Telegram side of the merchant queue (Developer Brief v1, sections 6.2, 7 and 11): the bot service.
@@ -16,10 +16,12 @@ import type { MerchantQueue, QueueEntry } from "./merchantQueue.js";
  */
 
 interface TgUser { id: number; is_bot?: boolean; first_name?: string; username?: string }
-interface TgMessage { message_id: number; chat: { id: number; type: string }; from?: TgUser; text?: string; reply_to_message?: { message_id: number } }
+interface TgMessage { message_id: number; chat: { id: number; type: string }; from?: TgUser; text?: string; reply_to_message?: { message_id: number }; voice?: { file_id: string; duration: number; mime_type?: string; file_size?: number } }
 export interface QueueTgUpdate { update_id: number; message?: TgMessage; edited_message?: TgMessage; callback_query?: { id: string; from: TgUser; message?: TgMessage; data?: string } }
 /** One call to Telegram's bot API. Rejects when Telegram cannot be reached; resolves with Telegram's own answer otherwise. */
-export type TgCall = (method: string, body: object) => Promise<{ ok?: boolean; result?: { message_id?: number } | boolean; description?: string }>;
+export type TgCall = (method: string, body: object) => Promise<{ ok?: boolean; result?: { message_id?: number; file_path?: string } | boolean; description?: string }>;
+/** Fetches a voice note's recording from Telegram by its file id. Null when Telegram has none, or it is larger than is taken. */
+export type VoiceFetch = (fileId: string) => Promise<Buffer | null>;
 /** One call to the queue's API with the bot's token. */
 export type QueueCall = (method: "GET" | "POST", path: string, body?: object) => Promise<{ status: number; json: any }>;
 
@@ -33,6 +35,11 @@ export const T6 = "Sorry, this assistant is only available to registered Rezein 
 export const HELP = 'I can answer questions about your shop and make changes for you. Just write what you need, for example "How many items are sold out right now?" or "Mark Chicken Rice sold out". For a change I show you a summary first and wait for you to confirm. Send /status to see your requests of the last 24 hours.';
 export const LIMIT = (n: number) => `You have reached the limit of ${n} requests in an hour, so this one was not taken. Please try again later.`;
 export const TEXT_ONLY = "I can only read text messages for now. Please type what you need.";
+export const TEXT_OR_VOICE = "I can only take text and voice notes for now. Please type or say what you need.";
+export const VOICE_TOO_LONG = `Please keep a voice note under ${VOICE_MAX_SECONDS / 60} minutes, or type what you need.`;
+export const VOICE_NOT_TAKEN = "I could not take that voice note. Please send it again, or type what you need.";
+/** Shown with every reply to a spoken request, so a wrong hearing is seen at once. */
+export const HEARD = (words: string) => `I heard: "${words.replace(/\s+/g, " ").trim()}"`;
 export const UNREADABLE = "I could not take that message. Please send it again as a shorter text.";
 export const WHICH = (ids: string[]) => `Requests ${ids.join(", ")} are each waiting for your answer. Please reply directly to the question you are answering (press and hold the question, then Reply).`;
 export const CONFIRMED = (id: string) => `Request ${id} — confirmed. I am making the change now and will reply here.`;
@@ -74,7 +81,7 @@ const STATE: Record<QueueEntry["status"], string> = {
 };
 const short = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
-export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePerHour: number; now: () => Date }) {
+export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePerHour: number; now: () => Date; /** Given, voice notes are taken (TengSern, 24 Dec 2026); not given, the bot reads text only. */ voice?: VoiceFetch }) {
   /** Says something on Telegram; throws when Telegram did not take it, so that whoever asked can try again. Returns the message's number. */
   async function say(chatId: number, text: string, replyTo?: number, more: object = {}): Promise<number> {
     const r = await d.send("sendMessage", { chat_id: chatId, text, ...(replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}), link_preview_options: { is_disabled: true }, ...more });
@@ -125,7 +132,9 @@ export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePe
         ? { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "Confirm", callback_data: `mq:c:${e.request_id}:${seq}` }, { text: "Cancel", callback_data: `mq:x:${e.request_id}:${seq}` }]] } }
         : {};
       await closeButtons(e.request_id, seq);
-      const id = await say(e.telegram_chat_id, text, e.telegram_message_id, buttons);
+      // A spoken request: what the agent heard goes with whatever it answered, proposed or asked.
+      const heard = e.heard && ["awaiting_confirmation", "needs_info", "done", "failed"].includes(e.status) ? `\n${e.status === "awaiting_confirmation" ? esc(HEARD(e.heard)) : HEARD(e.heard)}` : "";
+      const id = await say(e.telegram_chat_id, text + heard, e.telegram_message_id, buttons);
       await record(e.request_id, e.status, seq, e.telegram_chat_id, id);
     }
     const r = await d.api("POST", `/queue/requests/${e.request_id}/delivered`, { seq });
@@ -175,7 +184,7 @@ export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePe
    * Is this message the merchant's answer to a question the agent asked (7.3)? It is when it replies to that question, or when the
    * person has exactly one request waiting for an answer. Returns true when the message was dealt with here.
    */
-  async function answered(m: TgMessage, user: number, text: string): Promise<boolean> {
+  async function answered(m: TgMessage, user: number, said: { text: string } | { voice: object }): Promise<boolean> {
     const list = await d.api("GET", `/queue/requests?telegram_user_id=${user}`);
     if (list.status !== 200) throw new Error(`queue answered ${list.status} to the look for open questions`);
     const mine = (list.json.requests as QueueEntry[]).filter((e) => e.telegram_chat_id === m.chat.id);
@@ -192,7 +201,7 @@ export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePe
       if (!target) return false; // a reply to something else: an ordinary new request
     } else if (waiting.length === 1) target = waiting[0];
     else { await say(m.chat.id, WHICH(waiting.map((e) => e.request_id).sort()), m.message_id); return true; }
-    const r = await d.api("POST", `/queue/requests/${target!.request_id}/followup`, { telegram_user_id: user, telegram_message_id: m.message_id, text });
+    const r = await d.api("POST", `/queue/requests/${target!.request_id}/followup`, { telegram_user_id: user, telegram_message_id: m.message_id, ...said });
     if (r.status === 403) return false;
     if (r.status !== 200) throw new Error(`queue answered ${r.status} to a follow-up on ${target!.request_id}`);
     await followupAck(target!);
@@ -222,19 +231,39 @@ export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePe
       const who = await d.api("POST", "/queue/senders/check", { telegram_user_id: user, telegram_chat_id: chat });
       if (who.status === 403) return refuse(chat, who.json?.first);
       if (who.status !== 200) throw new Error(`queue answered ${who.status} to the allowlist check`);
-      if (!text) return void (await say(chat, TEXT_ONLY, m.message_id));
+      if (!text && m.voice && d.voice) return spoke(u.update_id, m, user, chat);
+      if (!text) return void (await say(chat, d.voice ? TEXT_OR_VOICE : TEXT_ONLY, m.message_id));
       if (cmd === "/start") return void (await say(chat, T0));
       if (cmd === "/status") return void (await say(chat, await statusOf(user)));
       return void (await say(chat, HELP)); // /help, and any command the bot does not have
     }
 
-    if (await answered(m, user, text)) return;
-    const r = await d.api("POST", "/queue/requests", { source: "telegram", telegram_user_id: user, telegram_chat_id: chat, telegram_message_id: m.message_id, telegram_update_id: u.update_id, message_text: text });
+    if (await answered(m, user, { text })) return;
+    return made(await d.api("POST", "/queue/requests", { source: "telegram", telegram_user_id: user, telegram_chat_id: chat, telegram_message_id: m.message_id, telegram_update_id: u.update_id, message_text: text }), m, chat);
+  }
+  /** What the queue said to a new request, told to the person. */
+  async function made(r: { status: number; json: any }, m: TgMessage, chat: number): Promise<void> {
     if (r.status === 201 || r.status === 200) return acknowledge(r.json as QueueEntry);
     if (r.status === 403 && r.json?.error === "not_allowlisted") return refuse(chat, r.json.first);
     if (r.status === 429) { if (r.json?.first === true) await say(chat, LIMIT(d.ratePerHour), m.message_id); return; }
-    if (r.status === 400) return void (await say(chat, UNREADABLE, m.message_id));
+    if (r.status === 400) return void (await say(chat, m.voice ? VOICE_NOT_TAKEN : UNREADABLE, m.message_id));
     throw new Error(`queue answered ${r.status} to a new request`);
+  }
+  /**
+   * A voice note from someone on the allowlist (the caller has checked). The bot does not listen to it and decides nothing about it:
+   * it fetches the recording and puts it in the queue as the request, or as the answer to a question that is waiting, exactly where
+   * typed words would have gone. The agent turns it into text.
+   */
+  async function spoke(updateId: number, m: TgMessage, user: number, chat: number): Promise<void> {
+    const v = m.voice!;
+    if (!Number.isSafeInteger(v.duration) || v.duration > VOICE_MAX_SECONDS || (v.file_size ?? 0) > VOICE_MAX_BYTES) return void (await say(chat, VOICE_TOO_LONG, m.message_id));
+    const bytes = await d.voice!(v.file_id);
+    if (!bytes?.length) return void (await say(chat, VOICE_NOT_TAKEN, m.message_id));
+    if (bytes.length > VOICE_MAX_BYTES) return void (await say(chat, VOICE_TOO_LONG, m.message_id));
+    const mime = /^audio\/[a-z0-9.+-]{1,40}$/.test(v.mime_type ?? "") ? v.mime_type! : "audio/ogg";
+    const voice = { mime, duration_seconds: Math.max(1, v.duration), data_base64: bytes.toString("base64") };
+    if (await answered(m, user, { voice })) return;
+    return made(await d.api("POST", "/queue/requests", { source: "telegram", telegram_user_id: user, telegram_chat_id: chat, telegram_message_id: m.message_id, telegram_update_id: updateId, voice }), m, chat);
   }
 
   /** /status: the person's own requests of the last 24 hours, read from the queue. */
@@ -263,15 +292,31 @@ export const telegramCall = (token: string): TgCall => async (method, body) => {
   return (await r.json().catch(() => ({}))) as Awaited<ReturnType<TgCall>>;
 };
 
+/** QUEUE_VOICE_NOTES=on lets the bot take voice notes. Anything else: text only, as in brief v1.2. */
+export const voiceNotesOn = (env: Record<string, string | undefined>): boolean => env.QUEUE_VOICE_NOTES?.trim().toLowerCase() === "on";
+/**
+ * Fetches a voice note from Telegram: getFile says where it is, then the file itself is read. The address holds the bot's token, so
+ * it is never logged and never leaves this function. Larger than is taken, or not there: null.
+ */
+export const telegramVoice = (token: string, call: TgCall): VoiceFetch => async (fileId) => {
+  const f = await call("getFile", { file_id: fileId });
+  const path = typeof f.result === "object" && f.result ? f.result.file_path : undefined;
+  if (!f.ok || !path || !/^[A-Za-z0-9_./-]{1,200}$/.test(path) || path.includes("..")) return null;
+  const r = await fetch(`https://api.telegram.org/file/bot${token}/${path}`, { signal: AbortSignal.timeout(15_000) }).catch(() => null);
+  if (!r?.ok || Number(r.headers.get("content-length") ?? 0) > VOICE_MAX_BYTES) return null;
+  const bytes = Buffer.from(await r.arrayBuffer());
+  return bytes.length && bytes.length <= VOICE_MAX_BYTES ? bytes : null;
+};
+
 /** The address Telegram sends the bot's messages to, added to the queue's application. Telegram proves itself with the secret it was given. */
-export function registerQueueBot(app: FastifyInstance, o: { db: Db; queue: MerchantQueue; botToken: string; secret: string; send: TgCall; now?: () => Date; /** How often results are looked for; 0 for never (tests look by hand). */ everyMs?: number; /** Look at once when the agent writes a proposal or a result, without waiting for the next round. On unless the rounds are off. */ atOnce?: boolean }): { deliverPending: () => Promise<number> } {
+export function registerQueueBot(app: FastifyInstance, o: { db: Db; queue: MerchantQueue; botToken: string; secret: string; send: TgCall; now?: () => Date; /** How often results are looked for; 0 for never (tests look by hand). */ everyMs?: number; /** Given, voice notes are taken. */ voice?: VoiceFetch; /** Look at once when the agent writes a proposal or a result, without waiting for the next round. On unless the rounds are off. */ atOnce?: boolean }): { deliverPending: () => Promise<number> } {
   const api: QueueCall = async (method, path, body) => {
     const r = await app.inject({ method, url: path, headers: { authorization: `Bearer ${o.botToken}`, ...(body ? { "content-type": "application/json" } : {}) }, payload: body ? JSON.stringify(body) : undefined });
     let json: unknown = null;
     try { json = r.body ? JSON.parse(r.body) : null; } catch { /* not JSON: the status says enough */ }
     return { status: r.statusCode, json };
   };
-  const bot = createQueueBot({ api, send: o.send, db: o.db, ratePerHour: o.queue.rules.ratePerHour, now: o.now ?? (() => new Date()) });
+  const bot = createQueueBot({ api, send: o.send, db: o.db, ratePerHour: o.queue.rules.ratePerHour, now: o.now ?? (() => new Date()), voice: o.voice });
   // The bot's own look for results, every 10 seconds (brief 10.5): cheap, local, and what makes a reply prompt once a result exists.
   // One look at a time: a look asked for while another is running is made straight after it, so nothing is sent twice.
   const every = o.everyMs ?? 10_000;

@@ -19,7 +19,7 @@ import { createPool, migrate, waitForDatabase } from "./db/pool.js";
 import { PgEventStore } from "./pgStore.js";
 import { loadSettings } from "./settings.js";
 import { MerchantQueue, buildQueueApp, queueTokens, queueRules, watchSegment } from "./merchantQueue.js";
-import { queueBotSettings, registerQueueBot, setupQueueBotWebhook, telegramCall } from "./queueBot.js";
+import { queueBotSettings, registerQueueBot, setupQueueBotWebhook, telegramCall, telegramVoice, voiceNotesOn } from "./queueBot.js";
 import { JsonFileEventStore, type EventStore } from "./store.js";
 import { SHOP_BASE_HEADER, cleanHost, dispatcher, emptyCatalog, listMerchants, type BrandRoute, type Handler, type Merchant } from "./tenants.js";
 
@@ -219,9 +219,9 @@ const merchantQueue = db && queueKeys ? new MerchantQueue(db, { rules: queueRule
 const queueBot = merchantQueue ? queueBotSettings(process.env) : null;
 const queueSend = queueBot ? telegramCall(queueBot.token) : null;
 const queueApp = db && merchantQueue && queueKeys
-  ? await buildQueueApp({ queue: merchantQueue, tokens: queueKeys, trustProxy, watchSegment: watchSegment(process.env), before: queueBot && queueSend ? (a) => { registerQueueBot(a, { db, queue: merchantQueue, botToken: queueKeys.bot, secret: queueBot.secret, send: queueSend }); } : undefined })
+  ? await buildQueueApp({ queue: merchantQueue, tokens: queueKeys, trustProxy, watchSegment: watchSegment(process.env), before: queueBot && queueSend ? (a) => { registerQueueBot(a, { db, queue: merchantQueue, botToken: queueKeys.bot, secret: queueBot.secret, send: queueSend, ...(voiceNotesOn(process.env) ? { voice: telegramVoice(queueBot.token, queueSend) } : {}) }); } : undefined })
   : null;
-if (queueApp) { await queueApp.ready(); firstApp.log.info(`merchant queue API on /queue/requests${queueBot ? ", with its Telegram bot" : ""}${watchSegment(process.env) ? ", with the watcher's no-token revision address" : ""}`); }
+if (queueApp) { await queueApp.ready(); firstApp.log.info(`merchant queue API on /queue/requests${queueBot ? `, with its Telegram bot${voiceNotesOn(process.env) ? " (voice notes on)" : ""}` : ""}${watchSegment(process.env) ? ", with the watcher's no-token revision address" : ""}`); }
 if (queueApp && queueBot && queueSend) void setupQueueBotWebhook({ send: queueSend, secret: queueBot.secret, publicUrl: process.env.PUBLIC_URL ?? "" });
 // A proposal nobody confirmed in time expires by itself, whether or not anyone is asking the queue just then.
 if (merchantQueue) setInterval(() => { void merchantQueue.sweep().catch(() => undefined); }, 30_000).unref();

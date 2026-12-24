@@ -2,7 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { Db } from "../src/db/pool.js";
 import { MerchantQueue, buildQueueApp } from "../src/merchantQueue.js";
-import { CONFIRMED, HELP, LIMIT, T0, T1, T4, T5, T6, T7, TEXT_ONLY, WHICH, proposalText, queueBotSettings, registerQueueBot, type TgCall } from "../src/queueBot.js";
+import { CONFIRMED, HELP, LIMIT, T0, T1, T4, T5, T6, T7, TEXT_ONLY, TEXT_OR_VOICE, VOICE_NOT_TAKEN, VOICE_TOO_LONG, WHICH, proposalText, queueBotSettings, registerQueueBot, type TgCall } from "../src/queueBot.js";
 import { startTestDb } from "./pg.js";
 
 /**
@@ -488,5 +488,115 @@ describe("queue bot: an answer is sent the moment it exists", () => {
       await new Promise((r) => setTimeout(r, 100));
       expect(said).toHaveLength(1);
     } finally { app = usual; lookForResults = usualLook; await fast.close(); }
+  });
+});
+
+describe("queue bot: voice notes (TengSern, 24 Dec 2026)", () => {
+  const RECORDING = Buffer.from("OggS-not-really-audio-but-bytes-all-the-same".repeat(40));
+  let fetched: string[] = [];
+  let missing = false;
+  const spoken = (from: number, o: { duration?: number; size?: number; reply_to?: number } = {}) =>
+    ({ update_id: ++update, message: { message_id: ++messageId, chat: { id: from, type: "private" }, from: { id: from, first_name: "X" }, voice: { file_id: `file-${messageId}`, duration: o.duration ?? 7, mime_type: "audio/ogg", file_size: o.size ?? RECORDING.length }, ...(o.reply_to ? { reply_to_message: { message_id: o.reply_to } } : {}) } });
+  const get = (url: string, token: string | null) => app.inject({ method: "GET", url, headers: token ? { authorization: `Bearer ${token}` } : {} });
+  let usual: FastifyInstance, usualLook: () => Promise<number>;
+  beforeAll(async () => {
+    usual = app; usualLook = lookForResults;
+    app = await buildQueueApp({ queue, tokens: { bot: BOT, agent: AGENT }, before: (x) => { lookForResults = registerQueueBot(x, { db, queue, botToken: BOT, secret: SECRET, send, now: () => new Date(clock), everyMs: 0, voice: async (id) => { fetched.push(id); return missing ? null : RECORDING; } }).deliverPending; } });
+    await app.ready();
+  });
+  afterAll(async () => { await app.close(); app = usual; lookForResults = usualLook; });
+  beforeEach(() => { fetched = []; missing = false; });
+
+  it("unless it is switched on, a voice note is still answered with 'text only' and makes no request", async () => {
+    const before = (await requests()).length;
+    const r = await usual.inject({ method: "POST", url: "/queue/telegram/webhook", headers: { "content-type": "application/json", "x-telegram-bot-api-secret-token": SECRET }, payload: JSON.stringify(spoken(OWNER)) });
+    expect(r.statusCode).toBe(200);
+    expect(said.map((x) => x.text)).toEqual([TEXT_ONLY]);
+    expect((await requests()).length).toBe(before);
+  });
+
+  it("a voice note becomes a request like typed words: acknowledged at once, and the agent alone can fetch the recording", async () => {
+    expect(await telegram(spoken(OWNER))).toBe(200);
+    const row = (await requests()).at(-1)!;
+    const id = row.request_id as string;
+    expect(said).toEqual([{ chat_id: OWNER, text: T1(id), reply_to: messageId }]);
+    expect(row.message_text).toBe("[voice note, 7 s]");
+    expect(row.merchant_id).toBe("TEST-MERCHANT-01"); // from the allowlist, as always
+    const entry = JSON.parse((await get(`/queue/requests/${id}`, AGENT)).body);
+    expect(entry.voice).toEqual({ url: `/queue/requests/${id}/voice/${messageId}`, duration_seconds: 7, mime: "audio/ogg" });
+    const audio = await get(entry.voice.url, AGENT);
+    expect(audio.statusCode).toBe(200);
+    expect(audio.headers["content-type"]).toContain("audio/ogg");
+    expect(audio.rawPayload.equals(RECORDING)).toBe(true);
+    expect((await get(entry.voice.url, BOT)).statusCode).toBe(403);
+    expect((await get(entry.voice.url, null)).statusCode).toBe(401);
+    expect((await get(`/queue/requests/${id}/voice/1`, AGENT)).statusCode).toBe(404);
+    // The same update again (Telegram retrying) makes no second request.
+    const n = (await requests()).length;
+    await telegram({ update_id: update, message: { message_id: messageId, chat: { id: OWNER, type: "private" }, from: { id: OWNER, first_name: "X" }, voice: { file_id: "again", duration: 7 } } });
+    expect((await requests()).length).toBe(n);
+  });
+
+  it("a spoken request is never answered without what was heard, and the merchant is shown it", async () => {
+    await telegram(spoken(OWNER));
+    const id = (await requests()).at(-1)!.request_id as string;
+    const token = await claimOf(id);
+    const result = { text: "5 items are sold out right now.", before: null, after: null, verified: true, error: null };
+    expect((await agent(`/queue/requests/${id}/result`, { claim_token: token, outcome: "done", type: "question", result })).error).toBe("heard_required");
+    expect((await agent(`/queue/requests/${id}/result`, { claim_token: token, outcome: "done", type: "question", result, heard: "  " })).error).toBe("heard_required");
+    expect((await agent(`/queue/requests/${id}/result`, { claim_token: token, outcome: "done", type: "question", result, heard: "How many items are sold out right now?" })).status).toBe("done");
+    said = [];
+    await lookForResults();
+    expect(said).toHaveLength(1);
+    expect(said[0]!.text).toBe(`Request ${id} — 5 items are sold out right now.\nI heard: "How many items are sold out right now?"`);
+    expect((await logged("done")).some((a) => a.request_id === id && (a.detail as any).heard === "How many items are sold out right now?")).toBe(true);
+  });
+
+  it("a spoken change shows what was heard under the summary, and still needs Confirm", async () => {
+    await telegram(spoken(OWNER));
+    const id = (await requests()).at(-1)!.request_id as string;
+    const token = await claimOf(id);
+    expect((await agent(`/queue/requests/${id}/proposal`, { claim_token: token, proposal: PROPOSAL })).error).toBe("heard_required");
+    expect((await agent(`/queue/requests/${id}/proposal`, { claim_token: token, proposal: PROPOSAL, heard: "Change iced lemon tea to <3.50>" })).status).toBe("awaiting_confirmation");
+    said = [];
+    await lookForResults();
+    expect(said[0]!.text).toContain("please confirm this change");
+    expect(said[0]!.text.endsWith('I heard: "Change iced lemon tea to &lt;3.50&gt;"')).toBe(true);
+    expect((await requests()).at(-1)!.status).toBe("awaiting_confirmation"); // nothing is carried out on a hearing alone
+  });
+
+  it("a question the agent asked may be answered by voice: it joins the same request", async () => {
+    await telegram(message(OWNER, "Change the price"));
+    const id = (await requests()).at(-1)!.request_id as string;
+    await agent(`/queue/requests/${id}/result`, { claim_token: await claimOf(id), outcome: "needs_info", result: { text: "Which item, and to what price?" } });
+    await lookForResults();
+    const n = (await requests()).length;
+    said = [];
+    await telegram(spoken(OWNER, { duration: 4 }));
+    expect((await requests()).length).toBe(n);
+    const row = (await requests()).find((r) => r.request_id === id)!;
+    expect(row.status).toBe("queued");
+    expect(row.followups).toMatchObject([{ text: "[voice note, 4 s]", voice: { url: `/queue/requests/${id}/voice/${messageId}`, duration_seconds: 4 } }]);
+    expect(said.map((x) => x.text)).toEqual([T1(id)]);
+    // The answer was spoken, so the next thing the agent writes must say what it heard.
+    expect((await agent(`/queue/requests/${id}/proposal`, { claim_token: await claimOf(id), proposal: PROPOSAL })).error).toBe("heard_required");
+  });
+
+  it("too long, not there, or from a stranger: no request, and a stranger's recording is never fetched", async () => {
+    const n = (await requests()).length;
+    await telegram(spoken(OWNER, { duration: 500 }));
+    await telegram(spoken(OWNER, { size: 5_000_000 }));
+    expect(fetched).toHaveLength(0);
+    missing = true;
+    await telegram(spoken(OWNER));
+    expect(fetched).toHaveLength(1);
+    await telegram(spoken(STRANGER));
+    expect(fetched).toHaveLength(1);
+    expect(said.map((x) => x.text)).toEqual([VOICE_TOO_LONG, VOICE_TOO_LONG, VOICE_NOT_TAKEN, T6]);
+    expect((await requests()).length).toBe(n);
+    // A photo is still not something the bot takes.
+    said = [];
+    await telegram(message(OWNER, undefined));
+    expect(said.map((x) => x.text)).toEqual([TEXT_OR_VOICE]);
   });
 });
