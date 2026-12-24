@@ -568,12 +568,14 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       }
       if (!can(agent.role, permission, merchantId)) return reply.code(403).send({ error: "not_allowed", needs: permission });
       // A "menu" key reaches a short list of calls and nothing else, whatever the agent role may do.
-      if (!agentScopeAllows(agent.agentScope, req.method, req.routeOptions.url ?? "")) return reply.code(403).send({ error: "not_allowed_for_this_key" });
+      if (!agentScopeAllows(agent.agentScope, req.method, req.routeOptions.url ?? "", permission)) return reply.code(403).send({ error: "not_allowed_for_this_key" });
       req.staff = agent;
       req.agentActor = String(req.headers["x-agent-actor"] ?? "").trim().slice(0, 60) || "unknown";
       // The queue's agent: the shop itself refuses a change the merchant has not confirmed (auth.ts, queueChangeRefusal).
       if (agent.agentScope === "queue" && req.method !== "GET" && req.method !== "HEAD") {
-        const why = await queueChangeRefusal(db, merchantId, req.agentActor, (req.body as { id?: unknown } | undefined)?.id);
+        // What the call changes: the id in its body, or the one in its address (a promotion's id, a coupon's code).
+        const at = (req.params ?? {}) as { id?: unknown; code?: unknown };
+        const why = await queueChangeRefusal(db, merchantId, req.agentActor, (req.body as { id?: unknown } | undefined)?.id ?? at.id ?? at.code, `${req.method} ${req.routeOptions.url ?? ""}`);
         if (why) return reply.code(403).send({ error: why });
       }
       return;

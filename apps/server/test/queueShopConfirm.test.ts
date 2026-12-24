@@ -114,6 +114,50 @@ describe("the shop refuses the queue agent's change until the merchant has confi
     expect(await priceOf(p.id)).toBe(350);
   });
 
+  it("the agent reaches promotions and the rest of the menu side, with the same rule: nothing changes before the Confirm (TengSern, 24 Dec 2026)", async () => {
+    const tea = await item("Iced Lemon Tea");
+    const promo = { name: "Tea time", mechanic: { kind: "discount", scope: "item", percent: 10 }, target: { productIds: [tea.id] }, stackable: true, funder: { kind: "merchant" }, startsAt: Date.now(), status: "active" };
+    const promos = async () => ((await catalog()).promotions ?? []) as Array<{ id: string; name: string }>;
+    // Reading is open: coupon codes, the promotions report.
+    expect((await shop("/api/promos")).status).toBe(200);
+    const day = new Date().toISOString().slice(0, 10);
+    expect((await shop(`/api/reports/promotions?from=${day}&to=${day}`)).status).toBe(200);
+    // A new promotion: refused with no request, and refused while its summary is still waiting for the Confirm.
+    expect((await shop("/api/catalog/promotions", { method: "PUT", actor: "no request", body: promo })).json.error).toBe("request_required");
+    const id = await ask("Give 10% off Iced Lemon Tea from today");
+    const actor = `${id} via Telegram`;
+    await queue.proposal(id, { claim_token: await claim(id), proposal: { summary: "Add a promotion: 10% off Iced Lemon Tea, from today, with no end date", target: { kind: "promotion", name: "Tea time" }, changes: [{ field: "promotion", current_value: "none", new_value: "10% off Iced Lemon Tea" }], impact: "Every Iced Lemon Tea rings at 10% off from now on." } });
+    expect((await shop("/api/catalog/promotions", { method: "PUT", actor, body: promo })).json.error).toBe("confirmation_required");
+    expect((await promos()).some((x) => x.name === "Tea time")).toBe(false);
+    await queue.decision(id, { decision: "confirmed", telegram_user_id: OWNER });
+    const token = await claim(id);
+    expect((await shop("/api/catalog/promotions", { method: "PUT", actor, body: promo })).status).toBe(200);
+    const made = (await promos()).find((x) => x.name === "Tea time")!;
+    expect(made).toBeTruthy();
+    expect((await db.query("SELECT detail FROM mq_audit_log WHERE request_id=$1 AND event='shop_change'", [id])).rows.map((r) => (r.detail as any).call)).toEqual(["PUT /api/catalog/promotions"]);
+    await queue.result(id, { claim_token: token, type: "change_request", outcome: "done", result: { text: "Done — 10% off Iced Lemon Tea is on.", before: { promotion: "none" }, after: { promotion: "10% off Iced Lemon Tea" }, verified: true, error: null } });
+    // Taking it off again names that one promotion, and only that one may then be removed.
+    const off = await ask("Remove the Tea time promotion");
+    await queue.proposal(off, { claim_token: await claim(off), proposal: { summary: "Remove the promotion Tea time (10% off Iced Lemon Tea)", target: { kind: "promotion", name: "Tea time", rezein_ref: made.id }, changes: [{ field: "promotion", current_value: "10% off Iced Lemon Tea", new_value: "none" }], impact: "Iced Lemon Tea rings at its full price again." } });
+    await queue.decision(off, { decision: "confirmed", telegram_user_id: OWNER });
+    await claim(off);
+    expect((await shop("/api/catalog/promotions/some-other-promo", { method: "DELETE", actor: `${off} via Telegram` })).json.error).toBe("wrong_item");
+    expect((await shop(`/api/catalog/promotions/${made.id}`, { method: "DELETE", actor: `${off} via Telegram` })).status).toBe(200);
+    expect((await promos()).some((x) => x.id === made.id)).toBe(false);
+  });
+
+  it("money, member credit, members, staff, devices and payment set-up stay closed to the agent, confirmed or not", async () => {
+    for (const [url, o] of [
+      ["/api/wallet/topup", { body: { customerId: "x", amountCents: 100, idempotencyKey: "q1" } }],
+      ["/api/staff", { body: { code: "Z", name: "Z", pin: "1234", role: "owner" } }],
+      ["/api/agents", {}], ["/api/devices", {}], ["/api/reports/credit", {}], ["/api/settings/card-terminals", {}], ["/api/settings/paynow", {}],
+      ["/api/staff", {}], ["/api/time/entries", {}], ["/api/giftcards", {}], ["/api/wallet/reconciliation", {}], ["/api/telegram/status", {}],
+    ] as Array<[string, { body?: object }]>) {
+      const r = await shop(url, { actor: "REQ-000001 via Telegram", ...o });
+      expect([url, r.status]).toEqual([url, 403]);
+    }
+  });
+
   it("a confirmed request of another merchant opens nothing in this shop", async () => {
     const p = await item("Chicken Rice");
     const id = await ask("Change Chicken Rice to $1", ELSEWHERE);

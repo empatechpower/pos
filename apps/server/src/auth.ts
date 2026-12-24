@@ -376,35 +376,49 @@ const scopeOf = (v: unknown): AgentScope => (v === "menu" || v === "queue" ? v :
  * role could do (other catalogue calls, credit to read, reprints) is refused for this key.
  */
 const MENU_KEY_CALLS = new Set(["POST /api/catalog/products", "GET /api/reports/sales", "GET /api/audit"]);
-export const agentScopeAllows = (scope: AgentScope, method: string, route: string): boolean => scope === "full" || MENU_KEY_CALLS.has(`${method.toUpperCase()} ${route}`);
+/**
+ * What the queue's agent reaches (TengSern, 24 Dec 2026: "anything within the system, not just data", promotions and the like): every
+ * call that changing the menu and prices allows (items, categories, options, price lists, promotions, coupon codes) and every report and
+ * audit read. Money, member credit, members' details, staff, devices and payment set-up need other permissions and stay closed.
+ */
+const QUEUE_KEY_PERMISSIONS = new Set<Permission>(["catalog.manage", "audit.read"]);
+/** Calls those two permissions would open that are about people, money or devices, not the shop's menu and offers: closed to the queue's agent. */
+const QUEUE_KEY_CLOSED = /^\/api\/(staff|time|giftcards|wallet|telegram|printers|print)(\/|$)/;
+export const agentScopeAllows = (scope: AgentScope, method: string, route: string, permission?: Permission): boolean =>
+  scope === "full" || MENU_KEY_CALLS.has(`${method.toUpperCase()} ${route}`)
+  || (scope === "queue" && !!permission && QUEUE_KEY_PERMISSIONS.has(permission) && !QUEUE_KEY_CLOSED.test(route));
+/** The most changing calls one confirmed request may make in a shop: room for a change across a whole menu, and an end to a run gone wrong. */
+export const QUEUE_CHANGES_PER_REQUEST = 200;
 
 /**
- * A "queue" key is the Telegram merchant queue's agent (Developer Brief v1). It reaches the same short list of calls as a "menu" key, and
- * on top of that the shop itself refuses a change unless the merchant has confirmed it: the call must name a request (x-agent-actor:
- * "REQ-000123 via Telegram") that belongs to this shop, is being worked on in its execute pass, and carries the merchant's Confirm. Where
- * the confirmed proposal names its item, the change must be to that item. So "no confirmation, no change" (brief 7.2, hard rule 2) holds
- * in the shop as well as in the queue, and does not rest on the agent following its instructions.
- * Answers null when the change may go ahead, else the reason. Every refusal is written to the queue's audit log.
+ * A "queue" key is the Telegram merchant queue's agent (Developer Brief v1.2). On top of the list of calls it reaches, the shop itself
+ * refuses a change unless the merchant has confirmed it: the call must name a request (x-agent-actor: "REQ-000123 via Telegram") that
+ * belongs to this shop, is being worked on in its execute pass, and carries the merchant's Confirm. Where the confirmed proposal names
+ * the one thing it changes (target.rezein_ref: an item's id, a promotion's id, a coupon code), the change must be to that thing; a
+ * proposal that names none (something new, or several things) may change what its summary says, up to QUEUE_CHANGES_PER_REQUEST calls.
+ * So "no confirmation, no change" (brief 7.2, hard rule 2) holds in the shop as well as in the queue, and does not rest on the agent
+ * following its instructions. Answers null when the change may go ahead, else the reason. Every change let through and every refusal
+ * is written to the queue's audit log.
  */
-export async function queueChangeRefusal(db: Db, shop: string, actor: string, itemId: unknown): Promise<null | "request_required" | "confirmation_required" | "wrong_item"> {
+export async function queueChangeRefusal(db: Db, shop: string, actor: string, id: unknown, call = ""): Promise<null | "request_required" | "confirmation_required" | "wrong_item" | "too_many_changes"> {
   const requestId = /^(REQ-\d{6,})(?![\w-])/.exec(actor.trim())?.[1] ?? null;
   const r = requestId
     ? await db.query(
-      `SELECT q.status, q.phase, q.merchant_decision, q.proposal FROM mq_requests q JOIN mq_merchants m ON m.merchant_id = q.merchant_id
+      `SELECT q.status, q.phase, q.merchant_decision, q.proposal, q.claimed_at FROM mq_requests q JOIN mq_merchants m ON m.merchant_id = q.merchant_id
        WHERE q.request_id=$1 AND m.rezein_ref=$2`, [requestId, shop])
     : { rows: [] as Array<Record<string, unknown>> };
-  const row = r.rows[0] as { status: string; phase: string; merchant_decision: string; proposal: { target?: { rezein_ref?: string } } | null } | undefined;
+  const row = r.rows[0] as { status: string; phase: string; merchant_decision: string; claimed_at: Date | null; proposal: { target?: { rezein_ref?: string } } | null } | undefined;
   const target = row?.proposal?.target?.rezein_ref;
-  const why = !row ? "request_required"
+  const named = typeof id === "string" && id ? id : null;
+  let why: null | "request_required" | "confirmation_required" | "wrong_item" | "too_many_changes" = !row ? "request_required"
     : !(row.status === "processing" && row.phase === "execute" && row.merchant_decision === "confirmed") ? "confirmation_required"
-    : typeof itemId !== "string" || !itemId || (target && target !== itemId) ? "wrong_item"
+    : target && target !== named ? "wrong_item"
     : null;
-  if (why) {
-    await db.query("INSERT INTO mq_audit_log (request_id, actor, event, detail) VALUES ($1,'system','shop_change_refused',$2)", [
-      row ? requestId : null,
-      JSON.stringify({ reason: why, shop, named: actor.slice(0, 60), item: typeof itemId === "string" ? itemId.slice(0, 80) : null, ...(row ? { status: row.status, phase: row.phase, merchant_decision: row.merchant_decision } : {}) }),
-    ]).catch(() => {});
-  }
+  if (!why && Number((await db.query("SELECT count(*) AS n FROM mq_audit_log WHERE request_id=$1 AND event='shop_change' AND at >= $2", [requestId, row!.claimed_at ?? new Date(0)])).rows[0].n) >= QUEUE_CHANGES_PER_REQUEST) why = "too_many_changes";
+  await db.query("INSERT INTO mq_audit_log (request_id, actor, event, detail) VALUES ($1,$2,$3,$4)", [
+    row ? requestId : null, why ? "system" : "agent", why ? "shop_change_refused" : "shop_change",
+    JSON.stringify({ ...(why ? { reason: why } : {}), shop, call: call.slice(0, 120), named: actor.slice(0, 60), item: named ? named.slice(0, 80) : null, ...(why && row ? { status: row.status, phase: row.phase, merchant_decision: row.merchant_decision } : {}) }),
+  ]).catch(() => {});
   return why;
 }
 
