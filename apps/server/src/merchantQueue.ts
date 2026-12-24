@@ -51,6 +51,13 @@ export interface QueueEntry {
   created_at: string;
   updated_at: string;
   delivered_at: string | null;
+  /** Brief v1.3, 8.3: the kind of request, set by the agent when it classifies it (question_sales, change_price, refund, ...). */
+  category: string | null;
+  /** Suspected very high risk (13.9), with the triggers in plain words. Set by the agent; it changes nothing about how the request is handled. */
+  risk_flag: boolean;
+  risk_reasons: string[] | null;
+  /** When the bot posted the alert to the admin channel. */
+  alerted_at: string | null;
   /** Raised for every state the merchant must see; the bot sends it and reports the number back. */
   notify_seq: number;
   notified_seq: number;
@@ -94,6 +101,7 @@ function entryOf(r: Record<string, unknown>): QueueEntry {
     message_text: r.message_text as string, followups: (r.followups ?? []) as QueueEntry["followups"], ...(r.voice ? { voice: r.voice as VoiceRef } : {}), ...(r.heard ? { heard: r.heard as string } : {}), proposal: (r.proposal ?? null) as Proposal | null,
     merchant_decision: r.merchant_decision as QueueEntry["merchant_decision"], confirmation_expires_at: iso(r.confirmation_expires_at), result: (r.result ?? null) as Result | null,
     claimed_at: iso(r.claimed_at), attempts: Number(r.attempts), created_at: iso(r.created_at)!, updated_at: iso(r.updated_at)!, delivered_at: iso(r.delivered_at),
+    category: (r.category as string | null) ?? null, risk_flag: r.risk_flag === true, risk_reasons: (r.risk_reasons as string[] | null) ?? null, alerted_at: iso(r.alerted_at),
     notify_seq: Number(r.notify_seq), notified_seq: Number(r.notified_seq),
   }; // the claim token is never part of what is read back: it is given once, to the run that claimed
 }
@@ -443,10 +451,111 @@ export class MerchantQueue {
     return row.status === "processing" && mine ? row : null;
   }
 
+  /**
+   * What the agent says about a request's kind and risk (brief v1.3, 8.3 and 13.9), read from any of its writes: `category`, and
+   * `risk_flag: true` with `risk_reasons`. A category replaces the one before; a flag is never taken off again and its reasons only
+   * grow, so what was alerted stays on the record. Null when what was sent is not in that shape.
+   */
+  private static noteOf(b: Record<string, unknown>): { category: string | null; reasons: string[] } | null {
+    let category: string | null = null;
+    if (b.category !== undefined && b.category !== null) {
+      if (typeof b.category !== "string" || !/^[a-z][a-z0-9_]{1,39}$/.test(b.category)) return null;
+      category = b.category;
+    }
+    if (b.risk_flag !== undefined && typeof b.risk_flag !== "boolean") return null;
+    let reasons: string[] = [];
+    if (b.risk_flag === true) {
+      if (!Array.isArray(b.risk_reasons)) return null;
+      reasons = [...new Set(b.risk_reasons.map((x) => text(x, 200)).filter((x): x is string => !!x))].slice(0, 10);
+      if (!reasons.length) return null;
+    }
+    return { category, reasons };
+  }
+  private async note(c: pg.PoolClient, id: string, row: Record<string, unknown>, n: { category: string | null; reasons: string[] }): Promise<void> {
+    const had = (row.risk_reasons as string[] | null) ?? [];
+    const reasons = [...new Set([...had, ...n.reasons])].slice(0, 20);
+    const fresh = reasons.length > had.length;
+    if (n.category && n.category !== row.category) {
+      await c.query("UPDATE mq_requests SET category=$2 WHERE request_id=$1", [id, n.category]);
+      await this.log(c, id, "agent", "categorised", { category: n.category, ...(row.category ? { was: row.category } : {}) });
+    }
+    if (fresh) {
+      await c.query("UPDATE mq_requests SET risk_flag=true, risk_reasons=$2 WHERE request_id=$1", [id, JSON.stringify(reasons)]);
+      await this.log(c, id, "agent", "risk_flagged", { risk_reasons: reasons });
+    }
+  }
+  /** The agent classifies a request it holds (13.8, 13.9): its category, and the risk flag when a trigger fires. The request stays with the agent. */
+  async classify(id: string, b: Record<string, unknown>): Promise<QueueEntry> {
+    const n = MerchantQueue.noteOf(b);
+    if (!n || (!n.category && !n.reasons.length)) throw new QueueError(422, "bad_classification");
+    if (b.type !== undefined && b.type !== "question" && b.type !== "change_request") throw new QueueError(422, "bad_classification");
+    const out = await this.tx(async (c) => {
+      const row = await this.claimed(c, id, b.claim_token);
+      if (!row) return null;
+      if (b.type && row.type === "unknown") await c.query("UPDATE mq_requests SET type=$2 WHERE request_id=$1", [id, b.type]);
+      await this.note(c, id, row, n);
+      return entryOf((await c.query("SELECT * FROM mq_requests WHERE request_id=$1", [id])).rows[0]);
+    });
+    if (!out) return this.refuse(id, "agent", "write_refused", { write: "classify", reason: "bad_claim" }, 409, "bad_claim");
+    return out;
+  }
+  /** What the bot still has to alert the admin channel about: flagged, and never alerted or flagged for a further reason since. */
+  async awaitingAlert(): Promise<Array<QueueEntry & { merchant_name: string }>> {
+    return (await this.db.query(
+      `SELECT q.*, m.display_name AS merchant_name FROM mq_requests q JOIN mq_merchants m ON m.merchant_id = q.merchant_id
+       WHERE q.risk_flag AND (q.alerted_at IS NULL OR jsonb_array_length(COALESCE(q.risk_reasons, '[]'::jsonb)) > q.alerted_reasons) ORDER BY q.updated_at, q.request_id LIMIT 50`)).rows
+      .map((r) => ({ ...entryOf(r), merchant_name: r.merchant_name as string }));
+  }
+  /** The bot posted the alert (13.9): when, and how many reasons it showed. */
+  async alerted(id: string, b: Record<string, unknown>): Promise<QueueEntry> {
+    const shown = whole(b.reasons) ?? 0;
+    return this.tx(async (c) => {
+      const row = await this.locked(c, id);
+      if (!row.risk_flag) throw new QueueError(409, "not_flagged");
+      const at = this.now();
+      const r = (await c.query("UPDATE mq_requests SET alerted_at=COALESCE(alerted_at, $2), alerted_reasons=GREATEST(alerted_reasons, $3) WHERE request_id=$1 RETURNING *", [id, at, shown])).rows[0];
+      await this.log(c, id, "bot", "risk_alerted", { reasons_shown: shown, again: !!row.alerted_at });
+      return entryOf(r);
+    });
+  }
+  /**
+   * The monthly scope report (13.8, 20): per category the volume, the outcomes, failed verifications and the shop's wrong-target
+   * refusals; every flagged request in full; and what could not be classified or completed. `month` is YYYY-MM (UTC).
+   */
+  async scopeReport(month: string): Promise<{ month: string; total: number; categories: Array<Record<string, unknown>>; flagged: QueueEntry[]; unclassified: QueueEntry[]; not_completed: QueueEntry[] }> {
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw new QueueError(400, "bad_month");
+    const from = new Date(`${month}-01T00:00:00Z`), to = new Date(from); to.setUTCMonth(to.getUTCMonth() + 1);
+    const rows = (await this.db.query("SELECT * FROM mq_requests WHERE created_at >= $1 AND created_at < $2 ORDER BY created_at, request_id", [from, to])).rows;
+    const wrong = new Map<string, number>();
+    for (const r of (await this.db.query("SELECT request_id, count(*) AS n FROM mq_audit_log WHERE event='shop_change_refused' AND detail->>'reason'='wrong_item' AND at >= $1 AND at < $2 AND request_id IS NOT NULL GROUP BY request_id", [from, to])).rows) wrong.set(r.request_id as string, Number(r.n));
+    const by = new Map<string, Record<string, number>>();
+    for (const r of rows) {
+      const k = (r.category as string | null) ?? "(not classified)";
+      const c = by.get(k) ?? { requests: 0, done: 0, failed: 0, needs_info: 0, cancelled: 0, expired: 0, open: 0, verification_failures: 0, wrong_target_refusals: 0, risk_flagged: 0 };
+      c.requests!++;
+      const st = r.status as string, res = r.result as Result | null;
+      if (st === "delivered" || st === "done") c.done!++; else if (st === "failed" || st === "needs_info" || st === "cancelled" || st === "expired") c[st]!++; else c.open!++;
+      // A change that was confirmed and then did not end as done and verified.
+      if (r.type === "change_request" && r.merchant_decision === "confirmed" && (st === "failed" || st === "needs_info") && res?.verified !== true) c.verification_failures!++;
+      c.wrong_target_refusals! += wrong.get(r.request_id as string) ?? 0;
+      if (r.risk_flag) c.risk_flagged!++;
+      by.set(k, c);
+    }
+    return {
+      month, total: rows.length,
+      categories: [...by.entries()].sort((a, b) => b[1].requests! - a[1].requests!).map(([category, c]) => ({ category, ...c })),
+      flagged: rows.filter((r) => r.risk_flag).map(entryOf),
+      unclassified: rows.filter((r) => !r.category).map(entryOf),
+      not_completed: rows.filter((r) => r.status === "failed").map(entryOf),
+    };
+  }
+
   /** The first pass of a change request (7.2): what would change, written down for the merchant to confirm. Nothing has been changed. */
   async proposal(id: string, b: Record<string, unknown>): Promise<QueueEntry> {
     const p = proposalOf(b.proposal);
     if (!p) throw new QueueError(422, "bad_proposal");
+    const n = MerchantQueue.noteOf(b);
+    if (!n) throw new QueueError(422, "bad_classification");
     let why = "";
     const out = await this.tx(async (c) => {
       const row = await this.claimed(c, id, b.claim_token);
@@ -459,7 +568,8 @@ export class MerchantQueue {
         "UPDATE mq_requests SET type='change_request', status='awaiting_confirmation', proposal=$2, merchant_decision='none', confirmation_expires_at=$3, claim_token=NULL, notify_seq=notify_seq+1, updated_at=$4, heard=COALESCE($5, heard) WHERE request_id=$1 RETURNING *",
         [id, JSON.stringify(p), new Date(at.getTime() + this.rules.confirmMinutes * 60_000), at, heard])).rows[0];
       await this.log(c, id, "agent", "proposal", { proposal: p, ...(heard ? { heard } : {}) });
-      return entryOf(r);
+      await this.note(c, id, row, n);
+      return entryOf((await c.query("SELECT * FROM mq_requests WHERE request_id=$1", [id])).rows[0] ?? r);
     });
     if (!out) return this.refuse(id, "agent", "write_refused", { write: "proposal", reason: why }, why === "heard_required" ? 422 : 409, why);
     return out;
@@ -475,6 +585,8 @@ export class MerchantQueue {
     const words = text(r0?.text, 4000);
     if ((outcome !== "done" && outcome !== "needs_info" && outcome !== "failed") || !plain(r0) || !words) throw new QueueError(422, "bad_result");
     if (b.type !== undefined && b.type !== "question" && b.type !== "change_request") throw new QueueError(422, "bad_result");
+    const n = MerchantQueue.noteOf(b);
+    if (!n) throw new QueueError(422, "bad_classification");
     const code = text(r0.error, 60);
     let why = "";
     const out = await this.tx(async (c) => {
@@ -503,7 +615,8 @@ export class MerchantQueue {
         "UPDATE mq_requests SET status=$2, type=$3, result=$4, claim_token=NULL, notify_seq=notify_seq+1, updated_at=$5, heard=COALESCE($6, heard) WHERE request_id=$1 RETURNING *",
         [id, outcome, type, JSON.stringify(result), this.now(), heard])).rows[0];
       await this.log(c, id, "agent", outcome, { result, phase: row.phase, ...(heard ? { heard } : {}) });
-      return entryOf(r);
+      await this.note(c, id, row, n);
+      return entryOf((await c.query("SELECT * FROM mq_requests WHERE request_id=$1", [id])).rows[0] ?? r);
     });
     if (!out) return this.refuse(id, "agent", "write_refused", { write: "result", outcome, reason: why }, why === "bad_claim" ? 409 : 422, why);
     return out;
@@ -629,6 +742,9 @@ export async function buildQueueApp(o: {
     const { entry, claim_token } = await queue.claim(req.params.id, body(req));
     return { ...entry, claim_token };
   });
+  // Brief v1.3: the agent's category and risk flag for a request it holds; they are also taken with a proposal or a result.
+  app.post<Id>("/queue/requests/:id/classify", { preHandler: only("agent") }, async (req) => queue.classify(req.params.id, body(req)));
+  app.post<Id>("/queue/requests/:id/alerted", { preHandler: only("bot") }, async (req) => queue.alerted(req.params.id, body(req)));
   app.post<Id>("/queue/requests/:id/proposal", { preHandler: only("agent") }, async (req) => queue.proposal(req.params.id, body(req)));
   app.post<Id>("/queue/requests/:id/result", { preHandler: only("agent") }, async (req) => queue.result(req.params.id, body(req)));
 
@@ -641,6 +757,7 @@ export async function buildQueueApp(o: {
       return { requests: await queue.work() };
     }
     if (q.status === "awaiting_delivery") return { requests: await queue.awaitingDelivery() };
+    if (q.status === "awaiting_alert") return { requests: await queue.awaitingAlert() };
     const user = Number(q.telegram_user_id);
     if (q.telegram_user_id && Number.isSafeInteger(user)) return { requests: await queue.recentOf(user) };
     return reply.code(400).send({ error: "bad_request" });

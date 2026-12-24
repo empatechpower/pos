@@ -19,6 +19,7 @@ let db: Db;
 let stop: () => Promise<void>;
 let app: Awaited<ReturnType<typeof buildApp>>;
 let queue: MerchantQueue;
+let store: PgEventStore;
 let base = "";
 let key = "";
 let n = 0;
@@ -44,7 +45,8 @@ beforeAll(async () => {
   ({ db, stop } = await startTestDb());
   const cat = new PgCatalogStore(db, "qt");
   await cat.ensureSeeded(seedCatalog());
-  app = await buildApp({ config: PRESETS.fastServe("qt", "Queue Test Cafe", "EV"), db, logger: false, store: new PgEventStore(db, "qt", "EV"), catalog: cat, catalogAdmin: cat, trustProxy: true });
+  store = new PgEventStore(db, "qt", "EV");
+  app = await buildApp({ config: PRESETS.fastServe("qt", "Queue Test Cafe", "EV"), db, logger: false, store, catalog: cat, catalogAdmin: cat, trustProxy: true });
   await app.listen({ port: 0, host: "127.0.0.1" });
   base = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`;
   await createStaff(db, { merchantId: "qt", code: "OWN1", name: "Olive", role: "owner", pin: "999999" });
@@ -146,15 +148,56 @@ describe("the shop refuses the queue agent's change until the merchant has confi
     expect((await promos()).some((x) => x.id === made.id)).toBe(false);
   });
 
-  it("money, member credit, members, staff, devices and payment set-up stay closed to the agent, confirmed or not", async () => {
+  it("brief v1.3 open scope: what sits outside the safety frame stays closed, confirmed or not (providers, secrets, messaging, machines, sign-in)", async () => {
+    let closed = 0;
     for (const [url, o] of [
-      ["/api/wallet/topup", { body: { customerId: "x", amountCents: 100, idempotencyKey: "q1" } }],
-      ["/api/staff", { body: { code: "Z", name: "Z", pin: "1234", role: "owner" } }],
-      ["/api/agents", {}], ["/api/devices", {}], ["/api/reports/credit", {}], ["/api/settings/card-terminals", {}], ["/api/settings/paynow", {}],
-      ["/api/staff", {}], ["/api/time/entries", {}], ["/api/giftcards", {}], ["/api/wallet/reconciliation", {}], ["/api/telegram/status", {}],
+      ["/api/agents", {}], ["/api/agents", { body: { name: "Another", scope: "full" } }], ["/api/devices", {}], ["/api/devices/enrollment", { body: {} }],
+      ["/api/settings/card-terminals", {}], ["/api/settings/providers", {}], ["/api/settings/mailboxes", {}], ["/api/settings/signin", {}],
+      ["/api/telegram/status", {}], ["/api/payments/terminal/charge", { body: { orderId: "x", method: "card" } }], ["/api/approvers", {}], ["/api/orders/x/receipt/email", { body: { email: "a@b.co" } }],
     ] as Array<[string, { body?: object }]>) {
       const r = await shop(url, { actor: "REQ-000001 via Telegram", ...o });
-      expect([url, r.status]).toEqual([url, 403]);
+      if (r.status === 404) continue; // a part this small test shop does not run (provider keys, mailboxes, terminals)
+      expect([url, r.status, r.json.error]).toEqual([url, 403, "not_allowed_for_this_key"]);
+      closed++;
+    }
+    expect(closed).toBeGreaterThanOrEqual(6);
+  });
+
+  it("brief v1.3 open scope: the watch list is open to read, and a change in it still waits for the Confirm (staff, member credit, gift cards)", async () => {
+    // Reading the merchant's own data needs no request.
+    for (const url of ["/api/staff", "/api/reports/credit", "/api/members", "/api/giftcards", "/api/wallet/reconciliation", "/api/settings/paynow"]) expect([url, (await shop(url)).status]).toEqual([url, 200]);
+    const add = { code: "NEW1", name: "New Cashier", pin: "4321", role: "cashier" };
+    expect((await shop("/api/staff", { actor: "no request", body: add })).json.error).toBe("request_required");
+    const id = await ask("Add a cashier called New Cashier, code NEW1");
+    const actor = `${id} via Telegram`;
+    await queue.proposal(id, { claim_token: await claim(id), category: "staff", risk_flag: true, risk_reasons: ["watch list: staff accounts"], proposal: { summary: "Add a staff member: New Cashier (code NEW1), role cashier", target: { kind: "staff", name: "New Cashier" }, changes: [{ field: "staff", current_value: "none", new_value: "New Cashier, cashier" }], impact: "New Cashier can sign in to the till as a cashier." } });
+    expect((await shop("/api/staff", { actor, body: add })).json.error).toBe("confirmation_required");
+    expect((await shop("/api/staff")).json.staff.some((x: any) => x.code === "NEW1")).toBe(false);
+    await queue.decision(id, { decision: "confirmed", telegram_user_id: OWNER });
+    await claim(id);
+    expect((await shop("/api/staff", { actor, body: add })).status).toBe(200);
+    expect((await shop("/api/staff")).json.staff.some((x: any) => x.code === "NEW1")).toBe(true);
+    expect(await queue.get(id)).toMatchObject({ category: "staff", risk_flag: true, risk_reasons: ["watch list: staff accounts"] });
+  });
+
+  it("a refund is open behind the Confirm, but one that would go back through a payment provider is refused whole (12.3, hard rule 1)", async () => {
+    const order = async (oid: string, paymentId: string, method: string) => {
+      const mk = (seq: number, e: object) => ({ id: `${oid}-${seq}`, orderId: oid, deviceId: "till-1", ts: Date.now(), seq, ...e });
+      await store.append([mk(1, { type: "OrderOpened", fulfilment: "takeaway", channelId: "take-away", channelName: "Take away", serviceCharge: false, queueNumber: "Q1" }), mk(2, { type: "ItemAdded", lineId: `${oid}-l`, productId: "kopi", name: "Coffee", unitCents: 200, qty: 1 }), mk(3, { type: "PaymentRecorded", paymentId, method, amountCents: 200, confirmed: true })] as any);
+    };
+    await order("ord-cash-1", "pay-cash-1", "cash");
+    await order("ord-card-1", "yeahpay:PROV0000000000001", "card");
+    const id = await ask("Refund order ord-cash-1 and void order ord-card-1");
+    const actor = `${id} via Telegram`;
+    await queue.proposal(id, { claim_token: await claim(id), category: "refund", risk_flag: true, risk_reasons: ["watch list: refund"], proposal: { summary: "Refund $2.00 cash on order ord-cash-1, and void order ord-card-1", target: { kind: "order", name: "two orders" }, changes: [{ field: "refund", current_value: "paid $2.00", new_value: "refunded $2.00" }], impact: "The cash is handed back by staff." } });
+    expect((await shop("/api/orders/ord-cash-1/refund", { actor, body: { paymentId: "pay-cash-1", amountCents: 200, reason: "Customer changed mind" } })).json.error).toBe("confirmation_required");
+    await queue.decision(id, { decision: "confirmed", telegram_user_id: OWNER });
+    await claim(id);
+    const cash = await shop("/api/orders/ord-cash-1/refund", { actor, body: { paymentId: "pay-cash-1", amountCents: 200, reason: "Customer changed mind" } });
+    expect([cash.status, cash.json.manual]).toEqual([200, true]); // no approver's PIN asked: the merchant's Confirm is the approval
+    for (const [url, body] of [["/api/orders/ord-card-1/refund", { paymentId: "yeahpay:PROV0000000000001", amountCents: 200, reason: "Customer changed mind" }], ["/api/orders/ord-card-1/void", { reason: "Customer changed mind" }]] as Array<[string, object]>) {
+      const r = await shop(url, { actor, body });
+      expect([url, r.status, r.json.error]).toEqual([url, 409, "refund_reaches_a_payment_provider"]);
     }
   });
 

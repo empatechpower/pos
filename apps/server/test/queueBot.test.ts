@@ -2,7 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { Db } from "../src/db/pool.js";
 import { MerchantQueue, buildQueueApp } from "../src/merchantQueue.js";
-import { CONFIRMED, HELP, LIMIT, T0, T1, T4, T5, T6, T7, TEXT_ONLY, TEXT_OR_VOICE, VOICE_NOT_TAKEN, VOICE_TOO_LONG, WHICH, proposalText, queueBotSettings, registerQueueBot, type TgCall } from "../src/queueBot.js";
+import { CONFIRMED, HELP, LIMIT, T0, T1, T4, T5, T6, T7, TEXT_ONLY, TEXT_OR_VOICE, VOICE_NOT_TAKEN, VOICE_TOO_LONG, WHICH, proposalText, queueBotSettings, registerQueueBot, type TgCall, PREPARING } from "../src/queueBot.js";
 import { startTestDb } from "./pg.js";
 
 /**
@@ -463,6 +463,96 @@ describe("queue bot: the Phase 1 chat is a group (TengSern, CJ and the bot)", ()
     expect(said[0]).toMatchObject({ chat_id: GROUP, text: T6 });
     expect(said[1]!.chat_id).toBe(GROUP);
     expect(said[1]!.text).not.toContain(id); // /status shows a person their own requests, not the other person's
+  });
+});
+
+describe("queue bot: the merchant sees it moving while they wait (TengSern, 24 Dec 2026)", () => {
+  it("typing shows while a request has no answer; \"preparing your answer\" is said once when the agent picks it up, and not for carrying out a confirmed change", async () => {
+    const live = await buildQueueApp({ queue, tokens: { bot: BOT, agent: AGENT }, before: (x) => { registerQueueBot(x, { db, queue, botToken: BOT, secret: SECRET, send, now: () => new Date(clock), everyMs: 0, atOnce: false, progress: true, preparing: true }); } });
+    await live.ready();
+    const usual = app;
+    app = live;
+    const settle = () => new Promise((r) => setTimeout(r, 150));
+    try {
+      other = [];
+      expect(await telegram(message(OWNER, "Mark Chicken Rice sold out", { message_id: 9101 }))).toBe(200);
+      const id = (await requests()).at(-1)!.request_id as string;
+      await settle();
+      expect(other.some((x) => x.method === "sendChatAction" && x.body.chat_id === OWNER && x.body.action === "typing")).toBe(true);
+      said = [];
+      const token = await claimOf(id);
+      await settle();
+      expect(said).toEqual([{ chat_id: OWNER, text: PREPARING(id), reply_to: 9101 }]);
+      // Picked up again, or asked again: never said twice.
+      await agent(`/queue/requests/${id}/proposal`, { claim_token: token, proposal: PROPOSAL });
+      await queue.decision(id, { decision: "confirmed", telegram_user_id: OWNER });
+      await claimOf(id); // the pass that carries out the change
+      await settle();
+      expect(said.filter((x) => x.text === PREPARING(id))).toHaveLength(1);
+    } finally { app = usual; await live.close(); }
+  });
+});
+
+describe("brief v1.3: every request is categorised, and a high-risk one is alerted to the admin channel at once (13.8, 13.9, TC-21)", () => {
+  const ADMIN = -1001234567890;
+  it("the agent sets the category and the risk flag; the alert goes to the admin channel only, once, and again only for a new reason; nothing is held", async () => {
+    const live = await buildQueueApp({ queue, tokens: { bot: BOT, agent: AGENT }, before: (x) => { registerQueueBot(x, { db, queue, botToken: BOT, secret: SECRET, send, now: () => new Date(clock), everyMs: 0, atOnce: true, progress: false, adminChat: ADMIN }); } });
+    await live.ready();
+    const usual = app;
+    app = live;
+    const settle = () => new Promise((r) => setTimeout(r, 200));
+    const alerts = () => said.filter((x) => x.chat_id === ADMIN);
+    try {
+      expect(await telegram(message(OWNER, "Set the price of Chicken Rice to $0", { message_id: 9201 }))).toBe(200);
+      const id = (await requests()).at(-1)!.request_id as string;
+      const token = await claimOf(id);
+      said = [];
+      // Not in the shape asked for: refused, nothing noted.
+      expect((await agent(`/queue/requests/${id}/classify`, { claim_token: token, category: "Change Price!" })).error).toBe("bad_classification");
+      expect((await agent(`/queue/requests/${id}/classify`, { claim_token: token, category: "change_price", risk_flag: true })).error).toBe("bad_classification"); // a flag needs its reasons
+      expect((await agent(`/queue/requests/${id}/classify`, { claim_token: "not-the-token", category: "change_price" })).error).toBe("bad_claim");
+      // The bot's token cannot classify, and the agent's cannot record an alert (the token split, 10.2).
+      expect((await app.inject({ method: "POST", url: `/queue/requests/${id}/classify`, headers: { authorization: `Bearer ${BOT}`, "content-type": "application/json" }, payload: JSON.stringify({ claim_token: token, category: "change_price" }) })).statusCode).toBe(403);
+      expect((await app.inject({ method: "POST", url: `/queue/requests/${id}/alerted`, headers: { authorization: `Bearer ${AGENT}`, "content-type": "application/json" }, payload: "{}" })).statusCode).toBe(403);
+      const noted = await agent(`/queue/requests/${id}/classify`, { claim_token: token, type: "change_request", category: "change_price", risk_flag: true, risk_reasons: ["price set to $0"] });
+      expect(noted).toMatchObject({ status: "processing", type: "change_request", category: "change_price", risk_flag: true, risk_reasons: ["price set to $0"], alerted_at: null });
+      await settle();
+      expect(alerts()).toHaveLength(1);
+      expect(alerts()[0]!.reply_to).toBeUndefined();
+      for (const part of [id, "Queue Test Cafe (TEST-MERCHANT-01)", "Set the price of Chicken Rice to $0", "price set to $0", "Status now: processing", "not held"]) expect(alerts()[0]!.text).toContain(part);
+      expect(said.filter((x) => x.chat_id !== ADMIN)).toEqual([]); // nothing about it to the merchant
+      expect((await queue.get(id)).alerted_at).toBeTruthy();
+      // Looking again sends nothing more.
+      await live.inject({ method: "GET", url: "/queue/requests?status=awaiting_alert", headers: { authorization: `Bearer ${BOT}` } }).then((r) => expect(JSON.parse(r.body).requests).toEqual([]));
+      // The request goes on as usual: the proposal is taken, and a reason that only shows now is alerted too.
+      const p = await agent(`/queue/requests/${id}/proposal`, { claim_token: token, proposal: { ...PROPOSAL, summary: "Change the price of Chicken Rice from $5.50 to $0.00" }, risk_flag: true, risk_reasons: ["price set to $0", "change over 50%"] });
+      expect(p).toMatchObject({ status: "awaiting_confirmation", risk_reasons: ["price set to $0", "change over 50%"] });
+      await settle();
+      expect(alerts()).toHaveLength(2);
+      expect(alerts()[1]!.text).toContain("change over 50%");
+      expect(said.some((x) => x.chat_id === OWNER && x.text.includes("please confirm"))).toBe(true);
+      expect(said.filter((x) => x.chat_id === OWNER).some((x) => /risk|flag|alert/i.test(x.text))).toBe(false);
+      expect((await logged("risk_flagged")).filter((x: any) => x.request_id === id)).toHaveLength(2);
+      expect((await logged("risk_alerted")).filter((x: any) => x.request_id === id)).toHaveLength(2);
+    } finally { app = usual; await live.close(); }
+  });
+
+  it("a request with no flag is never alerted; its category comes with the result; and the month's scope report counts it all", async () => {
+    const { id } = await asks(TESTER, "What were my total sales yesterday?");
+    const before = said.length;
+    await agent(`/queue/requests/${id}/result`, { claim_token: await claimOf(id), outcome: "done", type: "question", category: "question_sales", result: { text: "Yesterday's sales were $120.00.", before: null, after: null, verified: true, error: null } });
+    expect(await queue.get(id)).toMatchObject({ category: "question_sales", risk_flag: false, risk_reasons: null, alerted_at: null });
+    expect((await queue.awaitingAlert()).map((e) => e.request_id)).not.toContain(id);
+    expect(said.length).toBe(before);
+    const rep = await queue.scopeReport(new Date(clock).toISOString().slice(0, 7));
+    expect(rep.total).toBe((await requests()).length);
+    expect(rep.categories.find((c) => c.category === "question_sales")).toMatchObject({ requests: 1, done: 1, risk_flagged: 0 });
+    expect(rep.categories.find((c) => c.category === "change_price")).toMatchObject({ risk_flagged: 1 });
+    expect(rep.categories.some((c) => c.category === "(not classified)")).toBe(true);
+    expect(rep.flagged.map((e) => e.request_id)).toHaveLength(1);
+    expect(rep.flagged[0]).toMatchObject({ message_text: "Set the price of Chicken Rice to $0", risk_reasons: ["price set to $0", "change over 50%"] });
+    await expect(queue.scopeReport("December")).rejects.toMatchObject({ code: "bad_month" });
+    await lookForResults(); // the answer goes out, so the next test starts with nothing waiting
   });
 });
 

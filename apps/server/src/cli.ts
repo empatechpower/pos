@@ -35,6 +35,8 @@
  *      writes no result, so it stays "processing". A second run shows the second claim refused; after 15 minutes the queue lists it as stuck.)
  *   DATABASE_URL=... npx tsx src/cli.ts queue-test-duplicate <REQ-000123>   (TC-04: sends that request's own Telegram update to the queue a
  *      second time, through the queue's API when QUEUE_BOT_TOKEN and PUBLIC_URL are set here, and shows that no second request was made.)
+ *   DATABASE_URL=... npx tsx src/cli.ts queue-scope-report [YYYY-MM]        (brief v1.3: the monthly scope report; no month = this month)
+ *   DATABASE_URL=... npx tsx src/cli.ts queue-chats                         (the chats requests came from, to find the admin group's number)
  *   DATABASE_URL=... npx tsx src/cli.ts queue-export > requests.jsonl       (every request, one JSON object a line, oldest first; no tokens)
  */
 import { PRESETS } from "@pos/core";
@@ -262,6 +264,22 @@ if (cmd === "add-merchant") {
   } catch (err) {
     console.error(`not done: ${(err as { code?: string }).code ?? (err as Error).message}`);
   }
+} else if (cmd === "queue-chats") {
+  // Where requests have come from, to find the number of the admin group for QUEUE_ADMIN_CHAT_ID (a group's number is negative).
+  for (const r of (await db.query("SELECT telegram_chat_id, count(*) AS n, max(request_id) AS last FROM mq_requests GROUP BY telegram_chat_id ORDER BY max(created_at) DESC")).rows)
+    console.log(`${r.telegram_chat_id}  ${Number(r.telegram_chat_id) < 0 ? "group" : "private chat"}  ${r.n} request(s), last ${r.last}`);
+} else if (cmd === "queue-scope-report") {
+  // The monthly scope report (brief v1.3, 13.8 and 20). No month given: this month.
+  const rep = await new MerchantQueue(db).scopeReport(code || new Date().toISOString().slice(0, 7));
+  console.log(`Scope report ${rep.month}: ${rep.total} request(s)\n`);
+  console.log("category | requests | done | failed | needs info | cancelled | expired | open | verification failures | wrong-target refusals | risk-flagged");
+  for (const c of rep.categories) console.log([c.category, c.requests, c.done, c.failed, c.needs_info, c.cancelled, c.expired, c.open, c.verification_failures, c.wrong_target_refusals, c.risk_flagged].join(" | "));
+  const line = (e: { request_id: string; merchant_id: string; category: string | null; status: string; message_text: string; risk_reasons: string[] | null; alerted_at: string | null; result: { text?: string } | null }) =>
+    `${e.request_id}  ${e.merchant_id}  ${e.category ?? "-"}  ${e.status}\n    asked: ${e.message_text}${e.risk_reasons?.length ? `\n    flagged: ${e.risk_reasons.join("; ")} (alerted ${e.alerted_at ?? "not yet"})` : ""}${e.result?.text ? `\n    answer: ${e.result.text}` : ""}`;
+  console.log(`\nRisk-flagged, in full (${rep.flagged.length}):`); for (const e of rep.flagged) console.log(line(e));
+  console.log(`\nNot classified (${rep.unclassified.length}):`); for (const e of rep.unclassified) console.log(line(e));
+  console.log(`\nNot completed (${rep.not_completed.length}):`); for (const e of rep.not_completed) console.log(line(e));
+  console.log("\nWrong-target incidents: the count above is the shop's own refusals of a change to another target. A change that reached a wrong target unnoticed has to be marked by a person.");
 } else if (cmd === "queue-export") {
   // Everything the queue holds about each request, for review and for the later "what do merchants ask" study (brief 22). The claim token is not a field of an entry.
   const ids = (await db.query("SELECT request_id FROM mq_requests ORDER BY created_at, request_id")).rows.map((r) => r.request_id as string);

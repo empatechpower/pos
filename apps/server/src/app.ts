@@ -566,9 +566,9 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
         agentFailures.fail(req.ip);
         return reply.code(401).send({ error: "invalid_agent_key" });
       }
-      if (!can(agent.role, permission, merchantId)) return reply.code(403).send({ error: "not_allowed", needs: permission });
+      if (!canDo(agent, permission)) return reply.code(403).send({ error: "not_allowed", needs: permission });
       // A "menu" key reaches a short list of calls and nothing else, whatever the agent role may do.
-      if (!agentScopeAllows(agent.agentScope, req.method, req.routeOptions.url ?? "", permission)) return reply.code(403).send({ error: "not_allowed_for_this_key" });
+      if (!agentScopeAllows(agent.agentScope, req.method, req.routeOptions.url ?? "")) return reply.code(403).send({ error: "not_allowed_for_this_key" });
       req.staff = agent;
       req.agentActor = String(req.headers["x-agent-actor"] ?? "").trim().slice(0, 60) || "unknown";
       // The queue's agent: the shop itself refuses a change the merchant has not confirmed (auth.ts, queueChangeRefusal).
@@ -853,6 +853,9 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     if (!canDo(v.row, "order.refund")) return { ok: false, status: 422, error: "approver_cannot_approve" };
     return { ok: true, id: v.row.id, name: v.row.name };
   };
+  /** Asked before anything is given back, so that a void or a return by the queue's agent is refused whole, never half made. */
+  const viaProviderForQueueAgent = (staff: Staff, o: NonNullable<ReturnType<typeof reduceOrder>>) =>
+    (staff as { agentScope?: string }).agentScope === "queue" && o.payments.some((p) => p.confirmed && p.amountCents > 0 && p.paymentId.startsWith("yeahpay:") && remainingOn(o, p.paymentId, p.amountCents) > 0);
   const reasonOf = (b: { reason?: unknown }) => (typeof b.reason === "string" ? b.reason.trim().slice(0, 200) : "");
   const remainingOn = (o: NonNullable<ReturnType<typeof reduceOrder>>, paymentId: string, amount: number) => amount - (o.refunds ?? []).filter((r) => r.paymentId === paymentId).reduce((n, r) => n + r.amountCents, 0);
 
@@ -862,7 +865,9 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
    * Gives one payment's money back where the system can: member credit goes back to the wallet, a YeahPay payment is reversed with YeahPay.
    * Cash, a card machine, a direct PayNow transfer and Stripe cannot be pushed from here, so `manual` tells staff to hand it back themselves.
    */
-  async function giveBack(o: NonNullable<ReturnType<typeof reduceOrder>>, p: { paymentId: string; method: string; amountCents: number; tender?: string; reference?: string }, cents: number, refundId: string, viaCancel: boolean): Promise<{ ok: true; manual: boolean } | { ok: false; error: string }> {
+  async function giveBack(o: NonNullable<ReturnType<typeof reduceOrder>>, p: { paymentId: string; method: string; amountCents: number; tender?: string; reference?: string }, cents: number, refundId: string, viaCancel: boolean, by?: Staff): Promise<{ ok: true; manual: boolean } | { ok: false; error: string }> {
+    // The queue's agent never reaches a real payment provider (brief v1.3, 12.3 and hard rule 1): the demo shop can hold a real terminal.
+    if ((by as { agentScope?: string } | undefined)?.agentScope === "queue" && p.paymentId.startsWith("yeahpay:")) return { ok: false, error: "refund_reaches_a_payment_provider" };
     // A gift card payment goes back onto the card it came from (its code is the payment's reference), never out of the drawer.
     if (p.tender === "giftcard" && p.reference && db) {
       const r = await moveGift(db, { merchantId, code: p.reference, kind: "refund", amountCents: cents, idempotencyKey: `order-refund:${refundId}:${p.paymentId}`, orderId: o.orderId, deviceId: "server", note: viaCancel ? "Order voided" : "Order refund" });
@@ -917,7 +922,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     if (cents !== left) return reply.code(400).send({ error: "whole_payment_only", remainingCents: left });
     const ap = await approvalFor(req.staff!, b);
     if (!ap.ok) return reply.code(ap.status).send({ error: ap.error });
-    const back = await giveBack(order, pay, cents, refundId, false);
+    const back = await giveBack(order, pay, cents, refundId, false, req.staff);
     if (!back.ok) return reply.code(409).send({ error: back.error });
     // Cash handed back comes out of the drawer of whoever is serving: their open shift, else the shift the payment was taken in.
     const shiftId = (db ? (await openShiftOf(db, merchantId, req.staff!.id))?.id : undefined) ?? pay.shiftId;
@@ -936,6 +941,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     if (reason.length < 3) return reply.code(400).send({ error: "reason_required" });
     const ap = await approvalFor(req.staff!, b);
     if (!ap.ok) return reply.code(ap.status).send({ error: ap.error });
+    if (viaProviderForQueueAgent(req.staff!, order)) return reply.code(409).send({ error: "refund_reaches_a_payment_provider" });
     const key = typeof b.voidId === "string" && /^[A-Za-z0-9-]{8,64}$/.test(b.voidId) ? b.voidId : newId();
     const events: OrderEvent[] = [];
     const manual: Array<{ method: string; amountCents: number }> = [];
@@ -944,7 +950,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       const left = remainingOn(order, p.paymentId, p.amountCents);
       if (left <= 0) continue;
       const refundId = `${key}-${p.paymentId}`.replace(/[^A-Za-z0-9-]/g, "").slice(0, 64);
-      const back = await giveBack(order, p, left, refundId, true);
+      const back = await giveBack(order, p, left, refundId, true, req.staff);
       if (!back.ok) return reply.code(409).send({ error: back.error, paymentId: p.paymentId });
       if (back.manual) manual.push({ method: p.method, amountCents: left });
       events.push({ id: `refund-${refundId}`, orderId: order.orderId, deviceId: "server", ts: Date.now(), seq: Date.now() + events.length, type: "RefundRecorded", refundId, paymentId: p.paymentId, method: p.method, amountCents: left, reason, approvedBy: ap.id, approvedByName: ap.name, voided: true, ...((servingShift ?? p.shiftId) ? { shiftId: (servingShift ?? p.shiftId) as string } : {}) } as unknown as OrderEvent);
@@ -1035,6 +1041,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     const oldEvents: OrderEvent[] = [];
     const carry: Array<{ paymentId: string; method: string; tender?: string; tenderName?: string; cents: number; shiftId?: string }> = [];
     const manual: Array<{ method: string; amountCents: number }> = [];
+    if (viaProviderForQueueAgent(req.staff!, order)) return reply.code(409).send({ error: "refund_reaches_a_payment_provider" });
     /** Given back by the system itself (member credit, gift card, card), for the till to tell the cashier. */
     const returned: Array<{ method: string; tenderName?: string; amountCents: number }> = [];
     let room = sim.newTotalCents;
@@ -1050,7 +1057,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
       const kept = whole ? (left === p.amountCents && left <= room ? left : 0) : Math.min(left, room);
       const giveCents = left - kept;
       if (giveCents > 0) {
-        const back = await giveBack(order, p, giveCents, refundId, true);
+        const back = await giveBack(order, p, giveCents, refundId, true, req.staff);
         if (!back.ok) return reply.code(409).send({ error: back.error, paymentId: p.paymentId });
         if (back.manual) manual.push({ method: p.method, amountCents: giveCents });
         else returned.push({ method: p.method, ...(p.tenderName ? { tenderName: p.tenderName } : {}), amountCents: giveCents });

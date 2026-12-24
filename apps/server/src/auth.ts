@@ -31,6 +31,7 @@ const DEFAULTS: Record<Role, Permission[]> = {
  * own id: one shop's choice can never change what another shop's cashier may do (found 4 Dec 2026: it was one table for the server). A
  * merchant with no table here gets the defaults, never another merchant's.
  */
+const EVERY_PERMISSION: readonly Permission[] = [...new Set<Permission>([...DEFAULTS.owner, "prices.outlet"])];
 const fresh = (): Record<Role, Permission[]> => ({ cashier: [...DEFAULTS.cashier], manager: [...DEFAULTS.manager], owner: [...DEFAULTS.owner], agent: [...DEFAULTS.agent] });
 const TABLES = new Map<string, Record<Role, Permission[]>>();
 const tableOf = (merchantId?: string | null): Record<Role, Permission[]> => (merchantId ? TABLES.get(merchantId) : undefined) ?? DEFAULTS;
@@ -94,13 +95,16 @@ const ALWAYS: Permission[] = ["wallet.read", "wallet.spend"];
  * What one person may do: their role's permissions, plus what they were given on top, less what was taken away from them. The owner is
  * never changed, selling is never taken away, and managing staff is never given. Takes a staff object or a raw staff row.
  */
-type Who = { role: Role; roleId?: string | null; role_id?: string | null; merchantId?: string | null; merchant_id?: string | null; permAllow?: readonly string[]; permDeny?: readonly string[]; perm_allow?: readonly string[] | null; perm_deny?: readonly string[] | null };
+type Who = { agentScope?: string; role: Role; roleId?: string | null; role_id?: string | null; merchantId?: string | null; merchant_id?: string | null; permAllow?: readonly string[]; permDeny?: readonly string[]; perm_allow?: readonly string[] | null; perm_deny?: readonly string[] | null };
 const GIVABLE = () => PERMISSION_OPTIONS.map((o) => o.id);
 export function permissionsOf(s: Who): Permission[] {
   const m = s.merchantId ?? s.merchant_id;
   // A named role of the shop's own, when the person holds one that still exists; else their base role.
   const named = m && (s.roleId ?? s.role_id) ? (CUSTOM.get(m) ?? []).find((r) => r.id === (s.roleId ?? s.role_id) && r.base === s.role) : undefined;
   const base = named ? [...ALWAYS, ...named.perms] : rolePermissions(s.role, m);
+  // The queue's agent works under the open scope (brief v1.3, D14): what it may reach is decided by its key's closed list and the
+  // merchant's Confirm, not by a role's permissions.
+  if (s.role === "agent" && s.agentScope === "queue") return [...EVERY_PERMISSION];
   if (s.role === "owner" || s.role === "agent") return base;
   // Voiding one item is the smaller part of refunding: whoever may refund may void an item, whatever else is set.
   const implied = (list: Permission[]): Permission[] => (list.includes("order.refund") ? [...new Set<Permission>([...list, "item.void", "order.cancel"])] : list);
@@ -377,16 +381,20 @@ const scopeOf = (v: unknown): AgentScope => (v === "menu" || v === "queue" ? v :
  */
 const MENU_KEY_CALLS = new Set(["POST /api/catalog/products", "GET /api/reports/sales", "GET /api/audit"]);
 /**
- * What the queue's agent reaches (TengSern, 24 Dec 2026: "anything within the system, not just data", promotions and the like): every
- * call that changing the menu and prices allows (items, categories, options, price lists, promotions, coupon codes) and every report and
- * audit read. Money, member credit, members' details, staff, devices and payment set-up need other permissions and stay closed.
+ * What the queue's agent reaches (Developer Brief v1.3, D14 and 13.7: open scope). There is no list of permitted kinds of request: the
+ * agent may make any call the shop offers to a signed-in person, for the one shop its key belongs to, and every change still needs the
+ * merchant's Confirm (queueChangeRefusal). What stays closed is only what sits outside the brief's safety frame:
+ *  - a real payment provider or bank (12.3 "no payment, banking access"; hard rule 1): taking a payment, and the providers' set-up;
+ *  - secrets (hard rule 3: none may pass through Telegram): provider and terminal keys, mailbox passwords, agent keys, device and
+ *    terminal pairing codes, sign-in set-up;
+ *  - sending messages outside the queue (13.7): Telegram links, emailing a receipt, test messages;
+ *  - acting on a machine in the shop, which is not the merchant's data: printers, the cash drawer, kitchen screens, device commands;
+ *  - a person's own sign-in and a manager's approval on the spot, which are not the agent's to give.
+ * A refund is open, but one that would go back through a payment provider is refused where it is made (app.ts, giveBack).
  */
-const QUEUE_KEY_PERMISSIONS = new Set<Permission>(["catalog.manage", "audit.read"]);
-/** Calls those two permissions would open that are about people, money or devices, not the shop's menu and offers: closed to the queue's agent. */
-const QUEUE_KEY_CLOSED = /^\/api\/(staff|time|giftcards|wallet|telegram|printers|print)(\/|$)/;
-export const agentScopeAllows = (scope: AgentScope, method: string, route: string, permission?: Permission): boolean =>
-  scope === "full" || MENU_KEY_CALLS.has(`${method.toUpperCase()} ${route}`)
-  || (scope === "queue" && !!permission && QUEUE_KEY_PERMISSIONS.has(permission) && !QUEUE_KEY_CLOSED.test(route));
+const QUEUE_KEY_CLOSED = /^\/api\/(payments|agents|devices|terminals|auth|approvals|approvers|telegram|print|printers|kds|time\/me|settings\/(providers|card-terminals|qlub|mailboxes|signin|paynow\/test)|orders\/:id\/receipt\/email)(\/|$)/;
+export const agentScopeAllows = (scope: AgentScope, method: string, route: string): boolean =>
+  scope === "full" || MENU_KEY_CALLS.has(`${method.toUpperCase()} ${route}`) || (scope === "queue" && !QUEUE_KEY_CLOSED.test(route));
 /** The most changing calls one confirmed request may make in a shop: room for a change across a whole menu, and an end to a run gone wrong. */
 export const QUEUE_CHANGES_PER_REQUEST = 200;
 

@@ -42,6 +42,27 @@ export const VOICE_NOT_TAKEN = "I could not take that voice note. Please send it
 export const HEARD = (words: string) => `I heard: "${words.replace(/\s+/g, " ").trim()}"`;
 export const UNREADABLE = "I could not take that message. Please send it again as a shorter text.";
 export const WHICH = (ids: string[]) => `Requests ${ids.join(", ")} are each waiting for your answer. Please reply directly to the question you are answering (press and hold the question, then Reply).`;
+/** Sent once, when the agent has picked a request up, so the merchant sees it moving while the answer is prepared (TengSern, 24 Dec 2026). */
+export const PREPARING = (id: string) => `Request ${id} — preparing your answer…`;
+/** How long the bot keeps showing "typing…" for a request with no answer yet, and keeps the right to say PREPARING for one. */
+const SHOWN_WAITING_MS = 10 * 60_000;
+/**
+ * The high-risk alert for the admin channel (brief v1.3, 13.9): the request, the merchant, the full request text, the triggers and where
+ * the request stands. It highlights only; nothing is held back because of it. Never sent to the chat of the merchant as such.
+ */
+export const ALERT = (e: QueueEntry & { merchant_name?: string }) => [
+  `High-risk request ${e.request_id}`,
+  `Merchant: ${e.merchant_name ? `${e.merchant_name} (${e.merchant_id})` : e.merchant_id}`,
+  `Request: "${e.message_text}"${e.heard ? ` (heard: "${e.heard}")` : ""}`,
+  ...e.followups.map((f) => `Then: "${f.text}"`),
+  ...(e.category ? [`Category: ${e.category}`] : []),
+  `Why flagged: ${(e.risk_reasons ?? []).join("; ")}`,
+  `Status now: ${e.status}${e.type === "change_request" ? `, ${e.phase} pass` : ""}`,
+  "This alert only highlights. The request is not held.",
+].join("\n").slice(0, 3900);
+/** The admin channel's chat, from QUEUE_ADMIN_CHAT_ID (a group's number is negative). Null: no alert is sent, and flagged requests wait for it. */
+export const preparingLineOn = (env: NodeJS.ProcessEnv): boolean => (env.QUEUE_PREPARING_LINE ?? "").trim().toLowerCase() === "on";
+export const adminChat = (env: NodeJS.ProcessEnv): number | null => { const n = Number((env.QUEUE_ADMIN_CHAT_ID ?? "").trim() || NaN); return Number.isSafeInteger(n) && n !== 0 ? n : null; };
 export const CONFIRMED = (id: string) => `Request ${id} — confirmed. I am making the change now and will reply here.`;
 export const T4 = (id: string) => `Request ${id} — cancelled. Nothing was changed.`;
 export const T5 = (id: string) => `Request ${id} — the confirmation expired, so nothing was changed. Please send the request again if you still want it.`;
@@ -81,7 +102,7 @@ const STATE: Record<QueueEntry["status"], string> = {
 };
 const short = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
-export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePerHour: number; now: () => Date; /** Given, voice notes are taken (TengSern, 24 Dec 2026); not given, the bot reads text only. */ voice?: VoiceFetch }) {
+export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePerHour: number; now: () => Date; /** Where high-risk alerts go (brief v1.3, 13.9). */ adminChat?: number | null; /** Given, voice notes are taken (TengSern, 24 Dec 2026); not given, the bot reads text only. */ voice?: VoiceFetch }) {
   /** Says something on Telegram; throws when Telegram did not take it, so that whoever asked can try again. Returns the message's number. */
   async function say(chatId: number, text: string, replyTo?: number, more: object = {}): Promise<number> {
     const r = await d.send("sendMessage", { chat_id: chatId, text, ...(replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}), link_preview_options: { is_disabled: true }, ...more });
@@ -275,7 +296,45 @@ export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePe
     return ["Your requests in the last 24 hours:", ...list.map((e) => `${e.request_id} — ${STATE[e.status]} — "${short(e.message_text.replace(/\s+/g, " "), 50)}"`)].join("\n");
   }
 
-  return { handleUpdate, deliverPending };
+  /**
+   * While a request has no answer yet the chat shows the bot as "typing…" (Telegram keeps that for about 5 seconds, so this is called
+   * every few seconds). Stops by itself after 10 minutes, so a request nobody picks up does not show typing for ever.
+   */
+  async function showWorking(): Promise<void> {
+    const rows = (await d.db.query("SELECT DISTINCT telegram_chat_id FROM mq_requests WHERE status IN ('queued','processing') AND updated_at > $1 LIMIT 50", [new Date(d.now().getTime() - SHOWN_WAITING_MS)])).rows;
+    await Promise.all(rows.map((r) => quietly("sendChatAction", { chat_id: Number(r.telegram_chat_id), action: "typing" })));
+  }
+  /** "Preparing your answer…", once per request, when the agent has picked it up to answer it. Not for the pass that carries out a confirmed change: that one was announced by CONFIRMED. */
+  async function sayPreparing(): Promise<void> {
+    const rows = (await d.db.query(
+      `SELECT q.request_id, q.telegram_chat_id, q.telegram_message_id FROM mq_requests q
+       WHERE q.status='processing' AND q.phase='prepare' AND q.claimed_at > $1
+         AND NOT EXISTS (SELECT 1 FROM mq_bot_messages b WHERE b.request_id=q.request_id AND b.kind='preparing') LIMIT 50`, [new Date(d.now().getTime() - SHOWN_WAITING_MS)])).rows;
+    for (const r of rows) {
+      // The record is written first: a line that only reassures is better lost than sent twice.
+      const first = await d.db.query("INSERT INTO mq_bot_messages (request_id, kind, seq, telegram_chat_id, telegram_message_id) VALUES ($1,'preparing',0,$2,0) ON CONFLICT DO NOTHING", [r.request_id, r.telegram_chat_id]);
+      if (!first.rowCount) continue;
+      const id = await say(Number(r.telegram_chat_id), PREPARING(r.request_id as string), Number(r.telegram_message_id)).catch(() => 0);
+      if (id) await d.db.query("UPDATE mq_bot_messages SET telegram_message_id=$2 WHERE request_id=$1 AND kind='preparing' AND seq=0", [r.request_id, id]);
+    }
+  }
+  /** Posts the alert for each newly flagged request to the admin channel, then records it. Posted first: an alert is better seen twice than lost. */
+  async function alertPending(): Promise<number> {
+    if (!d.adminChat) return 0;
+    const r = await d.api("GET", "/queue/requests?status=awaiting_alert");
+    if (r.status !== 200) throw new Error(`queue answered ${r.status} to the alert list`);
+    let n = 0;
+    for (const e of (r.json as { requests: Array<QueueEntry & { merchant_name?: string }> }).requests) {
+      try {
+        await say(d.adminChat, ALERT(e));
+        const done = await d.api("POST", `/queue/requests/${e.request_id}/alerted`, { reasons: (e.risk_reasons ?? []).length });
+        if (done.status !== 200) throw new Error(`queue answered ${done.status} to "alerted"`);
+        n++;
+      } catch (err) { console.error(`[queue bot] alert for ${e.request_id} not sent yet: ${(err as Error).message}`); }
+    }
+    return n;
+  }
+  return { handleUpdate, deliverPending, showWorking, sayPreparing, alertPending };
 }
 
 /** The test bot's own settings. Both are needed; with neither, there is no bot and the queue's API runs without one. */
@@ -309,14 +368,14 @@ export const telegramVoice = (token: string, call: TgCall): VoiceFetch => async 
 };
 
 /** The address Telegram sends the bot's messages to, added to the queue's application. Telegram proves itself with the secret it was given. */
-export function registerQueueBot(app: FastifyInstance, o: { db: Db; queue: MerchantQueue; botToken: string; secret: string; send: TgCall; now?: () => Date; /** How often results are looked for; 0 for never (tests look by hand). */ everyMs?: number; /** Given, voice notes are taken. */ voice?: VoiceFetch; /** Look at once when the agent writes a proposal or a result, without waiting for the next round. On unless the rounds are off. */ atOnce?: boolean }): { deliverPending: () => Promise<number> } {
+export function registerQueueBot(app: FastifyInstance, o: { db: Db; queue: MerchantQueue; botToken: string; secret: string; send: TgCall; now?: () => Date; /** How often results are looked for; 0 for never (tests look by hand). */ everyMs?: number; /** Given, voice notes are taken. */ voice?: VoiceFetch; /** The admin channel for high-risk alerts. */ adminChat?: number | null; /** While a request has no answer: show "typing…". On unless the rounds are off. */ progress?: boolean; /** Also say "preparing your answer…" when the agent picks a request up. Off unless asked for: brief v1.3, 11.2 has the bot say nothing between the acknowledgement and the answer, so this waits for TengSern's word (QUEUE_PREPARING_LINE=on). */ preparing?: boolean; /** Look at once when the agent writes a proposal or a result, without waiting for the next round. On unless the rounds are off. */ atOnce?: boolean }): { deliverPending: () => Promise<number>; showWorking: () => Promise<void>; sayPreparing: () => Promise<void>; alertPending: () => Promise<number> } {
   const api: QueueCall = async (method, path, body) => {
     const r = await app.inject({ method, url: path, headers: { authorization: `Bearer ${o.botToken}`, ...(body ? { "content-type": "application/json" } : {}) }, payload: body ? JSON.stringify(body) : undefined });
     let json: unknown = null;
     try { json = r.body ? JSON.parse(r.body) : null; } catch { /* not JSON: the status says enough */ }
     return { status: r.statusCode, json };
   };
-  const bot = createQueueBot({ api, send: o.send, db: o.db, ratePerHour: o.queue.rules.ratePerHour, now: o.now ?? (() => new Date()), voice: o.voice });
+  const bot = createQueueBot({ api, send: o.send, db: o.db, ratePerHour: o.queue.rules.ratePerHour, now: o.now ?? (() => new Date()), voice: o.voice, adminChat: o.adminChat ?? null });
   // The bot's own look for results, every 10 seconds (brief 10.5): cheap, local, and what makes a reply prompt once a result exists.
   // One look at a time: a look asked for while another is running is made straight after it, so nothing is sent twice.
   const every = o.everyMs ?? 10_000;
@@ -324,7 +383,7 @@ export function registerQueueBot(app: FastifyInstance, o: { db: Db; queue: Merch
   const look = async (): Promise<void> => {
     if (looking) { again = true; return; }
     looking = true;
-    try { do { again = false; await bot.deliverPending(); } while (again); }
+    try { do { again = false; await bot.alertPending().catch((e) => console.error(`[queue bot] alerts not sent yet: ${(e as Error).message}`)); await bot.deliverPending(); } while (again); }
     catch (e) { console.error(`[queue bot] look for results failed: ${(e as Error).message}`); }
     finally { looking = false; }
   };
@@ -337,7 +396,19 @@ export function registerQueueBot(app: FastifyInstance, o: { db: Db; queue: Merch
   // or result is accepted, the bot looks. The 10-second round stays, and still delivers whatever this misses (Telegram down, a restart).
   if (o.atOnce ?? every > 0) {
     app.addHook("onResponse", async (req, reply) => {
-      if (req.method === "POST" && reply.statusCode < 300 && /^\/queue\/requests\/[^/]+\/(proposal|result)(\?|$)/.test(req.url)) setImmediate(() => void look());
+      if (req.method === "POST" && reply.statusCode < 300 && /^\/queue\/requests\/[^/]+\/(proposal|result|classify)(\?|$)/.test(req.url)) setImmediate(() => void look());
+    });
+  }
+  // The merchant sees that something is happening while they wait (TengSern, 24 Dec 2026: "We cant let customer wait too long").
+  if (o.progress ?? every > 0) {
+    const quiet = (what: string) => (e: unknown) => console.error(`[queue bot] ${what} failed: ${(e as Error).message}`);
+    const typing = setInterval(() => void bot.showWorking().catch(quiet("typing")), 4_000);
+    typing.unref();
+    app.addHook("onClose", async () => clearInterval(typing));
+    app.addHook("onResponse", async (req, reply) => {
+      if (req.method !== "POST" || reply.statusCode >= 300) return;
+      if (o.preparing && /^\/queue\/requests\/[^/]+\/claim(\?|$)/.test(req.url)) setImmediate(() => void bot.sayPreparing().catch(quiet("preparing")));
+      else if (/^\/queue\/requests(\?|$)/.test(req.url)) setImmediate(() => void bot.showWorking().catch(quiet("typing"))); // a new request: typing shows straight away
     });
   }
   app.post<{ Body: QueueTgUpdate }>("/queue/telegram/webhook", async (req, reply) => {
@@ -355,7 +426,7 @@ export function registerQueueBot(app: FastifyInstance, o: { db: Db; queue: Merch
       return reply.code(500).send({ error: "try_again" });
     }
   });
-  return { deliverPending: bot.deliverPending };
+  return { deliverPending: bot.deliverPending, showWorking: bot.showWorking, sayPreparing: bot.sayPreparing, alertPending: bot.alertPending };
 }
 
 /** Tell Telegram where to send the test bot's messages, and what its commands are. Safe to repeat on every start. */
