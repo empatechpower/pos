@@ -264,7 +264,7 @@ export const telegramCall = (token: string): TgCall => async (method, body) => {
 };
 
 /** The address Telegram sends the bot's messages to, added to the queue's application. Telegram proves itself with the secret it was given. */
-export function registerQueueBot(app: FastifyInstance, o: { db: Db; queue: MerchantQueue; botToken: string; secret: string; send: TgCall; now?: () => Date; /** How often results are looked for; 0 for never (tests look by hand). */ everyMs?: number }): { deliverPending: () => Promise<number> } {
+export function registerQueueBot(app: FastifyInstance, o: { db: Db; queue: MerchantQueue; botToken: string; secret: string; send: TgCall; now?: () => Date; /** How often results are looked for; 0 for never (tests look by hand). */ everyMs?: number; /** Look at once when the agent writes a proposal or a result, without waiting for the next round. On unless the rounds are off. */ atOnce?: boolean }): { deliverPending: () => Promise<number> } {
   const api: QueueCall = async (method, path, body) => {
     const r = await app.inject({ method, url: path, headers: { authorization: `Bearer ${o.botToken}`, ...(body ? { "content-type": "application/json" } : {}) }, payload: body ? JSON.stringify(body) : undefined });
     let json: unknown = null;
@@ -273,11 +273,27 @@ export function registerQueueBot(app: FastifyInstance, o: { db: Db; queue: Merch
   };
   const bot = createQueueBot({ api, send: o.send, db: o.db, ratePerHour: o.queue.rules.ratePerHour, now: o.now ?? (() => new Date()) });
   // The bot's own look for results, every 10 seconds (brief 10.5): cheap, local, and what makes a reply prompt once a result exists.
+  // One look at a time: a look asked for while another is running is made straight after it, so nothing is sent twice.
   const every = o.everyMs ?? 10_000;
+  let looking = false, again = false;
+  const look = async (): Promise<void> => {
+    if (looking) { again = true; return; }
+    looking = true;
+    try { do { again = false; await bot.deliverPending(); } while (again); }
+    catch (e) { console.error(`[queue bot] look for results failed: ${(e as Error).message}`); }
+    finally { looking = false; }
+  };
   if (every > 0) {
-    const timer = setInterval(() => { void bot.deliverPending().catch((e) => console.error(`[queue bot] look for results failed: ${(e as Error).message}`)); }, every);
+    const timer = setInterval(() => void look(), every);
     timer.unref();
     app.addHook("onClose", async () => clearInterval(timer));
+  }
+  // The merchant should not wait for the next round once the answer exists (TengSern, 24 Dec 2026): the moment the agent's proposal
+  // or result is accepted, the bot looks. The 10-second round stays, and still delivers whatever this misses (Telegram down, a restart).
+  if (o.atOnce ?? every > 0) {
+    app.addHook("onResponse", async (req, reply) => {
+      if (req.method === "POST" && reply.statusCode < 300 && /^\/queue\/requests\/[^/]+\/(proposal|result)(\?|$)/.test(req.url)) setImmediate(() => void look());
+    });
   }
   app.post<{ Body: QueueTgUpdate }>("/queue/telegram/webhook", async (req, reply) => {
     const got = String(req.headers["x-telegram-bot-api-secret-token"] ?? "");

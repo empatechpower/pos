@@ -465,3 +465,28 @@ describe("queue bot: the Phase 1 chat is a group (TengSern, CJ and the bot)", ()
     expect(said[1]!.text).not.toContain(id); // /status shows a person their own requests, not the other person's
   });
 });
+
+describe("queue bot: an answer is sent the moment it exists", () => {
+  it("the agent's result reaches the merchant without waiting for the bot's next round, and is sent once only", async () => {
+    const usual = app, usualLook = lookForResults;
+    const fast = await buildQueueApp({ queue, tokens: { bot: BOT, agent: AGENT }, before: (x) => { registerQueueBot(x, { db, queue, botToken: BOT, secret: SECRET, send, now: () => new Date(clock), everyMs: 0, atOnce: true }); } });
+    await fast.ready();
+    app = fast;
+    try {
+      expect(await telegram(message(OWNER, "How many items are sold out right now?"))).toBe(200);
+      const id = (await requests()).at(-1)!.request_id as string;
+      said = [];
+      const token = await claimOf(id);
+      await agent(`/queue/requests/${id}/result`, { claim_token: token, outcome: "done", type: "question", result: { text: "5 items are sold out right now.", before: null, after: null, verified: true, error: null } });
+      // Nobody asks the bot to look: the rounds are off in this test.
+      for (let i = 0; i < 100 && !said.length; i++) await new Promise((r) => setTimeout(r, 20));
+      expect(said).toHaveLength(1);
+      expect(said[0]!.text).toContain(id);
+      expect(said[0]!.text).toContain("5 items are sold out right now.");
+      // A round that comes afterwards finds nothing left to send.
+      await usualLook();
+      await new Promise((r) => setTimeout(r, 100));
+      expect(said).toHaveLength(1);
+    } finally { app = usual; lookForResults = usualLook; await fast.close(); }
+  });
+});
