@@ -276,7 +276,8 @@ if (cmd === "add-merchant") {
   for (const c of rep.categories) console.log([c.category, c.requests, c.done, c.failed, c.needs_info, c.cancelled, c.expired, c.open, c.verification_failures, c.wrong_target_refusals, c.risk_flagged].join(" | "));
   const line = (e: { request_id: string; merchant_id: string; category: string | null; status: string; message_text: string; risk_reasons: string[] | null; alerted_at: string | null; result: { text?: string } | null }) =>
     `${e.request_id}  ${e.merchant_id}  ${e.category ?? "-"}  ${e.status}\n    asked: ${e.message_text}${e.risk_reasons?.length ? `\n    flagged: ${e.risk_reasons.join("; ")} (alerted ${e.alerted_at ?? "not yet"})` : ""}${e.result?.text ? `\n    answer: ${e.result.text}` : ""}`;
-  console.log(`\nRisk-flagged, in full (${rep.flagged.length}):`); for (const e of rep.flagged) console.log(line(e));
+  // Brief 13.8: "every risk_flag entry in full": the whole entry as the queue holds it (no token is a field of an entry).
+  console.log(`\nRisk-flagged, in full (${rep.flagged.length}):`); for (const e of rep.flagged) { console.log(line(e)); console.log(`    entry: ${JSON.stringify(e)}`); }
   console.log(`\nNot classified (${rep.unclassified.length}):`); for (const e of rep.unclassified) console.log(line(e));
   console.log(`\nNot completed (${rep.not_completed.length}):`); for (const e of rep.not_completed) console.log(line(e));
   console.log("\nWrong-target incidents: the count above is the shop's own refusals of a change to another target. A change that reached a wrong target unnoticed has to be marked by a person.");
