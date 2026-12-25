@@ -2,7 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { Db } from "../src/db/pool.js";
 import { MerchantQueue, buildQueueApp, queueDay, referenceOf } from "../src/merchantQueue.js";
-import { CONFIRMED, HELP, LIMIT, T0, T1, T4, T5, T6, T7, TEXT_ONLY, TEXT_OR_VOICE, VOICE_NOT_TAKEN, VOICE_TOO_LONG, ANSWER_WINDOW_MS, FAULT, proposalText, queueBotSettings, registerQueueBot, type TgCall, PREPARING } from "../src/queueBot.js";
+import { HELP, LIMIT, T0, T1, T4, T5, T6, T7, TEXT_ONLY, TEXT_OR_VOICE, VOICE_NOT_TAKEN, VOICE_TOO_LONG, ANSWER_WINDOW_MS, FAULT, proposalText, queueBotSettings, registerQueueBot, type TgCall, PREPARING } from "../src/queueBot.js";
 import { startTestDb } from "./pg.js";
 
 /**
@@ -244,12 +244,12 @@ describe("queue bot: the way back (results, proposals with Confirm / Cancel, que
     await press(OWNER, b.reply_markup.inline_keyboard[0]![0]!.callback_data, b.message_id);
     expect(await statusOf(id)).toEqual({ status: "queued", phase: "execute", merchant_decision: "confirmed" });
     expect(notices()).toEqual(["Confirmed"]);
-    expect(said).toEqual([{ chat_id: OWNER, text: CONFIRMED(await ref(id)), reply_to: message_id }]);
+    expect(said).toEqual([]); // nothing more is said until the change is done (addendum, rule 3)
     expect(other.some((o) => o.method === "editMessageReplyMarkup" && o.body.message_id === b.message_id)).toBe(true); // the buttons are gone
     // A second tap changes nothing and says nothing more in the chat.
     await press(OWNER, b.reply_markup.inline_keyboard[0]![0]!.callback_data, b.message_id);
     expect(notices().at(-1)).toBe("Already recorded.");
-    expect(said).toHaveLength(1);
+    expect(said).toHaveLength(0);
     said = [];
 
     await agent(`/queue/requests/${id}/result`, { claim_token: await claimOf(id), outcome: "done", result: { text: "Done — Iced Lemon Tea is now $3.50 (was $3.20).", before: { price: "3.20" }, after: { price: "3.50" }, verified: true, error: null } });
@@ -461,7 +461,7 @@ describe("queue bot: the Phase 1 chat is a group (TengSern, CJ and the bot)", ()
     expect((await statusOf(id)).status).toBe("awaiting_confirmation");
     await press(OWNER, b.reply_markup.inline_keyboard[0]![0]!.callback_data, b.message_id, GROUP);
     expect(await statusOf(id)).toEqual({ status: "queued", phase: "execute", merchant_decision: "confirmed" });
-    expect(said).toEqual([{ chat_id: GROUP, text: CONFIRMED(await ref(id)), reply_to: mine.message.message_id }]);
+    expect(said).toEqual([]);
     said = [];
     // Telegram's own notices in the group (a member added, the group renamed) are nobody's message: no reply to anyone.
     const notice = (who: number, what: object) => ({ update_id: ++update, message: { message_id: ++messageId, chat: { id: GROUP, type: "supergroup" }, from: { id: who, first_name: "X" }, ...what } });

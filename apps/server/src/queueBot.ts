@@ -69,7 +69,6 @@ export const ALERT = (e: QueueEntry & { merchant_name?: string }) => [
 /** The admin channel's chat, from QUEUE_ADMIN_CHAT_ID (a group's number is negative). Null: no alert is sent, and flagged requests wait for it. */
 export const preparingLineOn = (env: NodeJS.ProcessEnv): boolean => (env.QUEUE_PREPARING_LINE ?? "").trim().toLowerCase() === "on";
 export const adminChat = (env: NodeJS.ProcessEnv): number | null => { const n = Number((env.QUEUE_ADMIN_CHAT_ID ?? "").trim() || NaN); return Number.isSafeInteger(n) && n !== 0 ? n : null; };
-export const CONFIRMED = (ref: string) => `${ref} confirmed — making the change now.`;
 export const T4 = (ref: string) => `${ref} cancelled — nothing was changed.`;
 export const T5 = (ref: string) => `${ref} expired — nothing was changed. Send it again if you still want it.`;
 export const T7 = (ref: string, question: string) => `${ref} — ${question.trim()}`;
@@ -228,9 +227,9 @@ export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePe
     }
     if (!e.changed) return notice(e.stale ? "That was an earlier summary. Please use the newest one." : e.status === "expired" ? "This confirmation has expired. Nothing was changed." : "Already recorded.", e.status === "expired");
     await notice(decision === "confirmed" ? "Confirmed" : "Cancelled");
-    if (decision === "confirmed") {
-      if (!(await sent(id, "confirmed", seq))) await record(id, "confirmed", seq, e.telegram_chat_id, await say(e.telegram_chat_id, CONFIRMED(refOf(e)), e.telegram_message_id));
-    } else await deliver(e); // "cancelled, nothing was changed", without waiting for the next look
+    // After Confirm nothing more is said until the change is done (addendum, rule 3: received, proposal, done; brief 7.2 has no message
+    // here either). The tap shows its own "Confirmed" notice, the buttons go, and the chat shows "typing…" while the change is made.
+    if (decision === "cancelled") await deliver(e); // "cancelled, nothing was changed", without waiting for the next look
   }
 
   /**
@@ -342,7 +341,7 @@ export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePe
     const rows = (await d.db.query("SELECT DISTINCT telegram_chat_id FROM mq_requests WHERE status IN ('queued','processing') AND updated_at > $1 LIMIT 50", [new Date(d.now().getTime() - SHOWN_WAITING_MS)])).rows;
     await Promise.all(rows.map((r) => quietly("sendChatAction", { chat_id: Number(r.telegram_chat_id), action: "typing" })));
   }
-  /** "Preparing your answer…", once per request, when the agent has picked it up to answer it. Not for the pass that carries out a confirmed change: that one was announced by CONFIRMED. */
+  /** "Preparing your answer…", once per request, when the agent has picked it up to answer it. Not for the pass that carries out a confirmed change. */
   async function sayPreparing(): Promise<void> {
     const rows = (await d.db.query(
       `SELECT q.request_id, q.reference, q.telegram_chat_id, q.telegram_message_id FROM mq_requests q
