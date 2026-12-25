@@ -234,7 +234,7 @@ describe("queue bot: the way back (results, proposals with Confirm / Cancel, que
     const { id, message_id } = await asks(OWNER, "Change Iced Lemon Tea to $3.50");
     await agent(`/queue/requests/${id}/proposal`, { claim_token: await claimOf(id), proposal: PROPOSAL });
     await lookForResults();
-    expect(said).toEqual([{ chat_id: OWNER, reply_to: message_id, text: `<b>${await ref(id)}</b> — Change the price of Iced Lemon Tea from $3.20 to $3.50\nApplies to the demo menu immediately after you confirm. No other items are affected. Expires in 30 min.` }]);
+    expect(said).toEqual([{ chat_id: OWNER, reply_to: message_id, text: `<b>${await ref(id)}</b> — Change the price of Iced Lemon Tea from $3.20 to $3.50\nApplies to the demo menu immediately after you confirm. No other items are affected. Confirm within 30 min.` }]);
     const b = buttonsOf();
     expect(b.parse_mode).toBe("HTML");
     expect(b.reply_markup.inline_keyboard[0]!.map((x) => x.text)).toEqual(["Confirm", "Cancel"]);
@@ -441,7 +441,7 @@ describe("queue bot: the way back (results, proposals with Confirm / Cancel, que
 
   it("a summary always shows from what and to what, even if the agent's sentence does not", () => {
     const e: any = { request_id: "REQ-000042", reference: "R1225042", confirmation_expires_at: new Date(clock + 60_000).toISOString(), proposal: { summary: "Update the description of Mushroom <Soup>", target: { kind: "item", name: "Mushroom Soup" }, changes: [{ field: "description", current_value: "Creamy", new_value: "Creamy & rich" }], impact: "Shown on the demo menu" } };
-    expect(proposalText(e, new Date(clock))).toBe("<b>R1225042</b> — Update the description of Mushroom &lt;Soup&gt;\ndescription: Creamy → Creamy &amp; rich\nShown on the demo menu. Expires in 1 min.");
+    expect(proposalText(e, new Date(clock))).toBe("<b>R1225042</b> — Update the description of Mushroom &lt;Soup&gt;\ndescription: Creamy → Creamy &amp; rich\nShown on the demo menu. Confirm within 1 min.");
   });
 });
 
@@ -541,7 +541,7 @@ describe("brief v1.3: every request is categorised, and a high-risk one is alert
       await settle();
       expect(alerts()).toHaveLength(2);
       expect(alerts()[1]!.text).toContain("change over 50%");
-      expect(said.some((x) => x.chat_id === OWNER && x.text.includes("Expires in"))).toBe(true);
+      expect(said.some((x) => x.chat_id === OWNER && x.text.includes("Confirm within"))).toBe(true);
       expect(said.filter((x) => x.chat_id === OWNER).some((x) => /risk|flag|alert/i.test(x.text))).toBe(false);
       expect((await logged("risk_flagged")).filter((x: any) => x.request_id === id)).toHaveLength(2);
       expect((await logged("risk_alerted")).filter((x: any) => x.request_id === id)).toHaveLength(2);
@@ -662,7 +662,7 @@ describe("queue bot: voice notes (TengSern, 24 Dec 2026)", () => {
     expect((await agent(`/queue/requests/${id}/proposal`, { claim_token: token, proposal: PROPOSAL, heard: "Change iced lemon tea to <3.50>" })).status).toBe("awaiting_confirmation");
     said = [];
     await lookForResults();
-    expect(said[0]!.text).toContain("Expires in 30 min.");
+    expect(said[0]!.text).toContain("Confirm within 30 min.");
     expect(said[0]!.text).not.toContain("heard");
     expect(said[0]!.text).not.toContain("3.50&gt;");
     expect((await requests()).at(-1)!.status).toBe("awaiting_confirmation"); // nothing is carried out on a hearing alone

@@ -70,7 +70,8 @@ export const ALERT = (e: QueueEntry & { merchant_name?: string }) => [
 export const preparingLineOn = (env: NodeJS.ProcessEnv): boolean => (env.QUEUE_PREPARING_LINE ?? "").trim().toLowerCase() === "on";
 export const adminChat = (env: NodeJS.ProcessEnv): number | null => { const n = Number((env.QUEUE_ADMIN_CHAT_ID ?? "").trim() || NaN); return Number.isSafeInteger(n) && n !== 0 ? n : null; };
 export const T4 = (ref: string) => `${ref} cancelled — nothing was changed.`;
-export const T5 = (ref: string) => `${ref} expired — nothing was changed. Send it again if you still want it.`;
+// "Expired" read as a roll-back to TengSern (25 Dec 2026): nothing had been changed, the summary was simply not confirmed in time.
+export const T5 = (ref: string) => `${ref} was not confirmed in time — nothing was changed. Send it again if you still want it.`;
 export const T7 = (ref: string, question: string) => `${ref} — ${question.trim()}`;
 
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -78,7 +79,7 @@ const stop = (s: string) => (/[.!?…]$/.test(s.trim()) ? s.trim() : `${s.trim()
 /**
  * T2: the summary the merchant confirms, on one line after the reference. Everything in it is the agent's proposal as the queue holds
  * it; the bot adds nothing of its own. D8 stays: if the summary does not itself show a value before and after, that change is listed
- * under it, so "from what, to what" is always there, and the impact and the expiry share one last short line.
+ * under it, so "from what, to what" is always there, and the impact and the time left to confirm share one last short line.
  */
 export function proposalText(e: QueueEntry, now: Date): string {
   const p = e.proposal!;
@@ -87,7 +88,7 @@ export function proposalText(e: QueueEntry, now: Date): string {
   return [
     `<b>${esc(refOf(e))}</b> — ${esc(p.summary.trim())}`,
     ...missing.map((c) => `${esc(c.field)}: ${esc(c.current_value || "(empty)")} → ${esc(c.new_value || "(empty)")}`),
-    `${esc(stop(p.impact))} Expires in ${minutes} min.`,
+    `${esc(stop(p.impact))} Confirm within ${minutes} min.`,
   ].join("\n");
 }
 /** T3 (a change, done and checked) or the answer to a question: the agent's own words, with the request's reference in front. */
