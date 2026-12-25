@@ -1,7 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import type { Db } from "./db/pool.js";
-import { VOICE_MAX_BYTES, VOICE_MAX_SECONDS, type MerchantQueue, type QueueEntry } from "./merchantQueue.js";
+import { QUEUE_DAY_ZONE, VOICE_MAX_BYTES, VOICE_MAX_SECONDS, type MerchantQueue, type QueueEntry } from "./merchantQueue.js";
 
 /**
  * The Telegram side of the merchant queue (Developer Brief v1, sections 6.2, 7 and 11): the bot service.
@@ -94,12 +94,13 @@ export function doneText(e: QueueEntry): string {
   return `✅ ${refOf(e)} done — ${stop(said.charAt(0).toUpperCase() + said.slice(1))}`;
 }
 /**
- * T8. The agent's plain reason is passed on as it is. When the queue itself gave up (the agent never finished), it is a problem on
- * our side and is said so. "Nothing was changed" is said only where that is certain: a change that had not been confirmed yet.
+ * T8. The agent's plain reason is passed on as it is. When the queue itself gave up (the agent never finished), or the agent marks
+ * the failure as ours (error "our_side"), it is a problem on our side and is said so in the addendum's own words. "Nothing was changed" is said only where that is certain: a change that had not been confirmed yet.
  */
 export function failedText(e: QueueEntry): string {
   const untouched = e.type === "change_request" && e.phase === "prepare" ? " Nothing was changed." : "";
-  if (e.result?.error === "attempts_exhausted" || !e.result?.text?.trim()) return `Sorry — ${refOf(e)} hit a problem on our side.${e.phase === "prepare" ? " Nothing was changed." : ""} We're looking at it.`;
+  // "our_side" is the agent saying the fault is ours (the shop could not be reached, a tool broke): its details are not for the merchant.
+  if (e.result?.error === "attempts_exhausted" || e.result?.error === "our_side" || !e.result?.text?.trim()) return `Sorry — ${refOf(e)} hit a problem on our side.${e.phase === "prepare" ? " Nothing was changed." : ""} We're looking at it.`;
   return `${refOf(e)} — ${stop(e.result.text)}${untouched}`;
 }
 
@@ -107,7 +108,6 @@ const STATE: Record<QueueEntry["status"], string> = {
   queued: "being worked on", processing: "being worked on", needs_info: "waiting for your answer", awaiting_confirmation: "waiting for your confirmation",
   done: "done", delivered: "done", cancelled: "cancelled", expired: "confirmation expired", failed: "could not be completed",
 };
-const short = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
 export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePerHour: number; now: () => Date; /** Where high-risk alerts go (brief v1.3, 13.9). */ adminChat?: number | null; /** Given, voice notes are taken (TengSern, 24 Dec 2026); not given, the bot reads text only. */ voice?: VoiceFetch }) {
   /** Says something on Telegram; throws when Telegram did not take it, so that whoever asked can try again. Returns the message's number. */
@@ -300,7 +300,9 @@ export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePe
     if (r.status !== 200) throw new Error(`queue answered ${r.status} to /status`);
     const list = (r.json.requests as QueueEntry[]).slice(0, 20);
     if (!list.length) return "You have no requests in the last 24 hours.";
-    return ["Your requests in the last 24 hours:", ...list.map((e) => `${refOf(e)} — ${STATE[e.status]} — "${short(e.message_text.replace(/\s+/g, " "), 50)}"`)].join("\n");
+    // The merchant's words are not quoted back (addendum, rule 1): the reference, where it stands, and when it was sent.
+    const at = (iso: string) => new Intl.DateTimeFormat("en-GB", { timeZone: QUEUE_DAY_ZONE, hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(iso));
+    return ["Your requests in the last 24 hours:", ...list.map((e) => `${refOf(e)} — ${STATE[e.status]} — sent ${at(e.created_at)}`)].join("\n");
   }
 
   /**

@@ -132,7 +132,8 @@ describe("queue bot: intake and acknowledgement", () => {
     await telegram(message(777, "Rename Ice Lemon Tea to Iced Lemon Tea, it has been spelled wrongly on the menu for weeks"));
     await telegram(message(777, "/status@RezeinAssistantBot"));
     const id = (await requests()).at(-1)!.reference;
-    expect(said.at(-1)!.text).toBe(`Your requests in the last 24 hours:\n${id} — being worked on — "Rename Ice Lemon Tea to Iced Lemon Tea, it has be…"`);
+    expect(said.at(-1)!.text).toMatch(new RegExp(`^Your requests in the last 24 hours:\\n${id} — being worked on — sent \\d\\d:\\d\\d$`));
+    expect(said.at(-1)!.text).not.toContain("Rename"); // the merchant's words are not quoted back
     expect((await requests()).length).toBe(before + 1);
   });
 
@@ -732,6 +733,13 @@ describe("the reference a merchant sees (Message Style Addendum, 25 Dec 2026)", 
     for (let i = 0; i < 3; i++) { await claimOf(id); clock += 16 * 60_000; } // three tries, each left to go stuck
     await agent(`/queue/requests/${id}/claim`, { agent_run_id: "run-last" });
     expect((await statusOf(id)).status).toBe("failed");
+    await lookForResults();
+    expect(said.at(-1)!.text).toBe(`Sorry — ${await ref(id)} hit a problem on our side. Nothing was changed. We're looking at it.`);
+  });
+
+  it("a failure the agent marks as ours is told the same way, without its details", async () => {
+    const { id } = await asks(OWNER, "What were my total sales yesterday?");
+    await agent(`/queue/requests/${id}/result`, { claim_token: await claimOf(id), type: "question", outcome: "failed", result: { text: "GET /api/reports/sales answered 502 three times.", error: "our_side" } });
     await lookForResults();
     expect(said.at(-1)!.text).toBe(`Sorry — ${await ref(id)} hit a problem on our side. Nothing was changed. We're looking at it.`);
   });
