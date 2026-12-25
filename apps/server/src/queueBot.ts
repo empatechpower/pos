@@ -42,7 +42,12 @@ export const TEXT_OR_VOICE = "I can only take text and voice notes for now. Plea
 export const VOICE_TOO_LONG = `Please keep a voice note under ${VOICE_MAX_SECONDS / 60} minutes, or type what you need.`;
 export const VOICE_NOT_TAKEN = "I could not take that voice note. Please send it again, or type what you need.";
 export const UNREADABLE = "I could not take that message. Please send it again as a shorter text.";
-export const WHICH = (refs: string[]) => `${refs.join(", ")} are each waiting for your answer. Press and hold the question you are answering, then tap Reply.`;
+/**
+ * How long after the agent's question a plain message (one that is not a Reply to it) is still taken as its answer. The brief has the
+ * answer come "in that thread" (7.3), which is a Reply; a plain message straight after the one question is the same thing to a person
+ * on a phone. Later than this, or with more than one fresh question, a plain message is a new request: nothing ever blocks the chat.
+ */
+export const ANSWER_WINDOW_MS = 30 * 60_000;
 /** Sent once, when the agent has picked a request up, so the merchant sees it moving while the answer is prepared (TengSern, 24 Dec 2026). */
 export const PREPARING = (ref: string) => `${ref} — preparing your answer…`;
 /** How long the bot keeps showing "typing…" for a request with no answer yet, and keeps the right to say PREPARING for one. */
@@ -94,14 +99,27 @@ export function doneText(e: QueueEntry): string {
   return `✅ ${refOf(e)} done — ${stop(said.charAt(0).toUpperCase() + said.slice(1))}`;
 }
 /**
+ * A failure that is ours and not the merchant's: the queue gave up after its tries (15.5), the agent marked it so ("our_side": the
+ * shop could not be reached, a tool broke), or it failed with no reason at all. Its details are not for the merchant.
+ */
+export const ourSide = (e: QueueEntry): boolean => e.status === "failed" && (e.result?.error === "attempts_exhausted" || e.result?.error === "our_side" || !e.result?.text?.trim());
+/** What TengSern and CJ are told of such a failure in the admin channel (15.5: "for TengSern/CJ to review"; 17: "surface it to TengSern/CJ"). */
+export const FAULT = (e: QueueEntry, merchantName?: string) => [
+  `Problem on our side: ${refOf(e)}${e.reference ? ` (${e.request_id})` : ""}`,
+  `Merchant: ${merchantName ? `${merchantName} (${e.merchant_id})` : e.merchant_id}`,
+  `Request: "${e.message_text}"${e.heard ? ` (heard: "${e.heard}")` : ""}`,
+  `Why: ${e.result?.text?.trim() || "no reason given"}${e.result?.error ? ` [${e.result.error}]` : ""}`,
+  `Failed in the ${e.phase} pass${e.type === "change_request" && e.phase === "execute" ? ": the change may be partly made, please check the shop" : ""}, after ${e.attempts} attempt${e.attempts === 1 ? "" : "s"}.`,
+  "The merchant was told it is a problem on our side.",
+].join("\n").slice(0, 3900);
+/**
  * T8. The agent's plain reason is passed on as it is. When the queue itself gave up (the agent never finished), or the agent marks
  * the failure as ours (error "our_side"), it is a problem on our side and is said so in the addendum's own words. "Nothing was changed" is said only where that is certain: a change that had not been confirmed yet.
  */
 export function failedText(e: QueueEntry): string {
   const untouched = e.type === "change_request" && e.phase === "prepare" ? " Nothing was changed." : "";
-  // "our_side" is the agent saying the fault is ours (the shop could not be reached, a tool broke): its details are not for the merchant.
-  if (e.result?.error === "attempts_exhausted" || e.result?.error === "our_side" || !e.result?.text?.trim()) return `Sorry — ${refOf(e)} hit a problem on our side.${e.phase === "prepare" ? " Nothing was changed." : ""} We're looking at it.`;
-  return `${refOf(e)} — ${stop(e.result.text)}${untouched}`;
+  if (ourSide(e)) return `Sorry — ${refOf(e)} hit a problem on our side.${e.phase === "prepare" ? " Nothing was changed." : ""} We're looking at it.`;
+  return `${refOf(e)} — ${stop(e.result!.text)}${untouched}`;
 }
 
 const STATE: Record<QueueEntry["status"], string> = {
@@ -160,6 +178,13 @@ export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePe
         ? { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "Confirm", callback_data: `mq:c:${e.request_id}:${seq}` }, { text: "Cancel", callback_data: `mq:x:${e.request_id}:${seq}` }]] } }
         : {};
       await closeButtons(e.request_id, seq);
+      if (ourSide(e) && d.adminChat && !(await sent(e.request_id, "fault", seq))) {
+        // Told to us as well as to the merchant; if the admin channel cannot be reached, the merchant is still told.
+        try {
+          const name = (await d.db.query("SELECT display_name FROM mq_merchants WHERE merchant_id=$1", [e.merchant_id])).rows[0]?.display_name as string | undefined;
+          await record(e.request_id, "fault", seq, d.adminChat, await say(d.adminChat, FAULT(e, name)));
+        } catch (err) { console.error(`[queue bot] fault notice for ${e.request_id} not sent: ${(err as Error).message}`); }
+      }
       // What the agent heard in a voice note is not quoted back (addendum, rule 1): the summary shows what was understood, and the
       // transcript stays on the request and in the audit log.
       const id = await say(e.telegram_chat_id, text, e.telegram_message_id, buttons);
@@ -209,8 +234,8 @@ export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePe
   }
 
   /**
-   * Is this message the merchant's answer to a question the agent asked (7.3)? It is when it replies to that question, or when the
-   * person has exactly one request waiting for an answer. Returns true when the message was dealt with here.
+   * Is this message the merchant's answer to a question the agent asked (7.3)? It is when it replies to that question, or when it
+   * comes straight after the only question just asked. Anything else is a new request. Returns true when it was dealt with here.
    */
   async function answered(m: TgMessage, user: number, said: { text: string } | { voice: object }): Promise<boolean> {
     const list = await d.api("GET", `/queue/requests?telegram_user_id=${user}`);
@@ -227,8 +252,12 @@ export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePe
       const of = (await d.db.query("SELECT request_id FROM mq_bot_messages WHERE telegram_chat_id=$1 AND telegram_message_id=$2", [m.chat.id, m.reply_to_message.message_id])).rows[0]?.request_id as string | undefined;
       target = waiting.find((e) => e.request_id === of || e.telegram_message_id === m.reply_to_message!.message_id);
       if (!target) return false; // a reply to something else: an ordinary new request
-    } else if (waiting.length === 1) target = waiting[0];
-    else { await say(m.chat.id, WHICH(waiting.map(refOf).sort()), m.message_id); return true; }
+    } else {
+      // Not a Reply: it answers the question just asked, if there is exactly one such. Otherwise it is a new request (ANSWER_WINDOW_MS).
+      const fresh = waiting.filter((e) => d.now().getTime() - new Date(e.updated_at).getTime() <= ANSWER_WINDOW_MS);
+      if (fresh.length !== 1) return false;
+      target = fresh[0];
+    }
     const r = await d.api("POST", `/queue/requests/${target!.request_id}/followup`, { telegram_user_id: user, telegram_message_id: m.message_id, ...said });
     if (r.status === 403) return false;
     if (r.status !== 200) throw new Error(`queue answered ${r.status} to a follow-up on ${target!.request_id}`);

@@ -2,7 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { Db } from "../src/db/pool.js";
 import { MerchantQueue, buildQueueApp, queueDay, referenceOf } from "../src/merchantQueue.js";
-import { CONFIRMED, HELP, LIMIT, T0, T1, T4, T5, T6, T7, TEXT_ONLY, TEXT_OR_VOICE, VOICE_NOT_TAKEN, VOICE_TOO_LONG, WHICH, proposalText, queueBotSettings, registerQueueBot, type TgCall, PREPARING } from "../src/queueBot.js";
+import { CONFIRMED, HELP, LIMIT, T0, T1, T4, T5, T6, T7, TEXT_ONLY, TEXT_OR_VOICE, VOICE_NOT_TAKEN, VOICE_TOO_LONG, ANSWER_WINDOW_MS, FAULT, proposalText, queueBotSettings, registerQueueBot, type TgCall, PREPARING } from "../src/queueBot.js";
 import { startTestDb } from "./pg.js";
 
 /**
@@ -335,7 +335,7 @@ describe("queue bot: the way back (results, proposals with Confirm / Cancel, que
     expect(said).toEqual([{ chat_id: TESTER, text: T1(await ref(id)), reply_to: answer.message.message_id }]);
   });
 
-  it("with one question open, the next plain message answers it; with two open, the merchant is asked to reply to the one meant", async () => {
+  it("a plain message answers the one question just asked; with two open it is a new request and nothing blocks; a Reply always says which", async () => {
     await queue.saveUser({ telegram_user_id: 6060, merchant_id: "TEST-MERCHANT-01", role: "merchant", display_name: "Asker" });
     const a = await asks(6060, "Change the price");
     const b = await asks(6060, "Rename it");
@@ -343,9 +343,15 @@ describe("queue bot: the way back (results, proposals with Confirm / Cancel, que
     await agent(`/queue/requests/${b.id}/result`, { claim_token: await claimOf(b.id), outcome: "needs_info", result: { text: "Rename which item, to what?" } });
     await lookForResults(); said = [];
     const before = Number((await db.query("SELECT count(*) AS n FROM mq_requests")).rows[0].n);
-    await telegram(message(6060, "Iced Lemon Tea"));
-    expect(said.map((x) => x.text)).toEqual([WHICH([await ref(a.id), await ref(b.id)].sort())]);
+    // Two questions are open: a plain message cannot be told apart, so it is a request of its own (TengSern was stuck here on 25 Dec 2026).
+    await telegram(message(6060, "Do I have a Soi19 outlet?"));
+    const fresh = (await requests()).at(-1)!;
+    expect(fresh.message_text).toBe("Do I have a Soi19 outlet?");
+    expect(said.map((x) => x.text)).toEqual([T1(fresh.reference)]);
     expect((await statusOf(a.id)).status).toBe("needs_info");
+    expect((await statusOf(b.id)).status).toBe("needs_info");
+    await agent(`/queue/requests/${fresh.request_id}/result`, { claim_token: await claimOf(fresh.request_id), outcome: "done", type: "question", result: { text: "No." } });
+    await lookForResults(); said = [];
     // Replying to the merchant's own first message also says which request is meant.
     const reply = message(6060, "Iced Lemon Tea, to $3.50");
     (reply.message as any).reply_to_message = { message_id: a.message_id };
@@ -355,10 +361,10 @@ describe("queue bot: the way back (results, proposals with Confirm / Cancel, que
     await telegram(message(6060, "Ice Lemon Tea to Iced Lemon Tea")); // one question left open: this answers it
     expect((await statusOf(b.id)).status).toBe("queued");
     expect(said.map((x) => x.text)).toEqual([T1(await ref(b.id))]);
-    expect(Number((await db.query("SELECT count(*) AS n FROM mq_requests")).rows[0].n)).toBe(before);
+    expect(Number((await db.query("SELECT count(*) AS n FROM mq_requests")).rows[0].n)).toBe(before + 1);
     // Nothing open any more: the next message is a new request.
     await telegram(message(6060, "How many items are sold out?"));
-    expect(Number((await db.query("SELECT count(*) AS n FROM mq_requests")).rows[0].n)).toBe(before + 1);
+    expect(Number((await db.query("SELECT count(*) AS n FROM mq_requests")).rows[0].n)).toBe(before + 2);
   });
 
   it("the buttons of an earlier summary can never confirm a later, different one", async () => {
@@ -742,5 +748,51 @@ describe("the reference a merchant sees (Message Style Addendum, 25 Dec 2026)", 
     await agent(`/queue/requests/${id}/result`, { claim_token: await claimOf(id), type: "question", outcome: "failed", result: { text: "GET /api/reports/sales answered 502 three times.", error: "our_side" } });
     await lookForResults();
     expect(said.at(-1)!.text).toBe(`Sorry — ${await ref(id)} hit a problem on our side. Nothing was changed. We're looking at it.`);
+  });
+});
+
+describe("questions never block the chat, and our own failures reach us (brief 7.3, 15.5, 17)", () => {
+  it("a question left unanswered for more than 30 minutes no longer takes the next plain message; a Reply to it still answers it", async () => {
+    await queue.saveUser({ telegram_user_id: 6161, merchant_id: "TEST-MERCHANT-01", role: "merchant", display_name: "Late" });
+    const q = await asks(6161, "Change the price");
+    await agent(`/queue/requests/${q.id}/result`, { claim_token: await claimOf(q.id), outcome: "needs_info", result: { text: "Which item?" } });
+    await lookForResults();
+    const question = nextMessageId; // the bot's question, as Telegram numbered it
+    clock += ANSWER_WINDOW_MS + 60_000;
+    said = [];
+    await telegram(message(6161, "How many items are sold out?"));
+    const next = (await requests()).at(-1)!;
+    expect(next.request_id).not.toBe(q.id);
+    expect(next.message_text).toBe("How many items are sold out?");
+    expect((await statusOf(q.id)).status).toBe("needs_info");
+    const reply = message(6161, "Iced Lemon Tea, to $3.50");
+    (reply.message as any).reply_to_message = { message_id: question };
+    await telegram(reply);
+    expect((await statusOf(q.id)).status).toBe("queued");
+  });
+
+  it("a failure on our side is posted to the admin channel once, with both numbers and the reason; the merchant sees none of the detail", async () => {
+    const ADMIN = -1009876543210;
+    const usual = app, usualLook = lookForResults;
+    const live = await buildQueueApp({ queue, tokens: { bot: BOT, agent: AGENT }, before: (x) => { lookForResults = registerQueueBot(x, { db, queue, botToken: BOT, secret: SECRET, send, now: () => new Date(clock), everyMs: 0, atOnce: false, progress: false, adminChat: ADMIN }).deliverPending; } });
+    await live.ready();
+    app = live;
+    try {
+      const { id } = await asks(OWNER, "What were my total sales yesterday?");
+      await agent(`/queue/requests/${id}/result`, { claim_token: await claimOf(id), type: "question", outcome: "failed", result: { text: "GET /api/reports/sales answered 502 three times.", error: "our_side" } });
+      await lookForResults();
+      const r = await ref(id);
+      const ours = said.filter((x) => x.chat_id === ADMIN), theirs = said.filter((x) => x.chat_id === OWNER);
+      expect(theirs.map((x) => x.text)).toEqual([`Sorry — ${r} hit a problem on our side. Nothing was changed. We're looking at it.`]);
+      expect(ours).toHaveLength(1);
+      expect(ours[0]!.text).toBe(FAULT(await queue.get(id), "Queue Test Cafe"));
+      for (const part of [`${r} (${id})`, "Queue Test Cafe (TEST-MERCHANT-01)", "What were my total sales yesterday?", "502 three times", "[our_side]", "prepare pass"]) expect(ours[0]!.text).toContain(part);
+      // The agent's own plain reason (out of scope, not found) is the merchant's business only.
+      const other2 = await asks(OWNER, "Show me the shop next door");
+      await agent(`/queue/requests/${other2.id}/result`, { claim_token: await claimOf(other2.id), type: "question", outcome: "failed", result: { text: "I can only help with your own shop", error: "out_of_scope" } });
+      await lookForResults();
+      expect(said.filter((x) => x.chat_id === ADMIN)).toEqual([]);
+      expect(await lookForResults()).toBe(0);
+    } finally { app = usual; lookForResults = usualLook; await live.close(); }
   });
 });
