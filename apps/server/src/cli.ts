@@ -27,7 +27,7 @@
  *   DATABASE_URL=... npx tsx src/cli.ts queue-merchant <merchant-id> "<name>" <the shop's id on this server>
  *   DATABASE_URL=... npx tsx src/cli.ts queue-user <telegram user id (a number)> <merchant-id> <merchant|tester|owner> "<name>" [off]
  *   DATABASE_URL=... npx tsx src/cli.ts queue-list
- *   DATABASE_URL=... npx tsx src/cli.ts queue-audit [REQ-000123]
+ *   DATABASE_URL=... npx tsx src/cli.ts queue-audit [REQ-000123 | R1225023 [MERCHANT-ID]]
  *   DATABASE_URL=... npx tsx src/cli.ts queue-test-result <REQ-000123> <answer|proposal|question|failed|done> ["text"]
  *     (a test harness, not the agent: it plays the agent's part on one waiting request, so the bot's replies and buttons can be tried
  *      before any AI is connected. It changes nothing in any shop.)
@@ -208,7 +208,19 @@ if (cmd === "add-merchant") {
   for (const m of await q.listMerchants()) console.log(`merchant ${m.merchant_id}  "${m.display_name}"  ${m.environment}  shop ${m.rezein_ref}`);
   for (const u of await q.listUsers()) console.log(`user ${u.telegram_user_id}  "${u.display_name}"  ${u.role}  for ${u.merchant_id}${u.active ? "" : "  (off)"}`);
 } else if (cmd === "queue-audit") {
-  for (const a of await new MerchantQueue(db).audit(code || undefined)) console.log(`${a.at}  ${a.request_id ?? "-"}  ${a.actor}  ${a.event}  ${JSON.stringify(a.detail)}`);
+  const q = new MerchantQueue(db);
+  let id = code || undefined;
+  // A merchant's reference (R1225023) with, where known, the merchant: the newest request it stands for.
+  if (id && /^R\d{7,}$/i.test(id)) {
+    const found = await q.byReference(id, name || undefined);
+    if (!found.length) { console.error(`no request with the reference ${id.toUpperCase()}${name ? ` for ${name}` : ""}`); id = "-"; }
+    else {
+      if (found.length > 1) console.log(`${found.length} requests carry ${id.toUpperCase()}: ${found.map((f) => `${f.request_id} (${f.merchant_id}, ${f.reference_day})`).join(", ")}. Showing the newest; name the merchant after the reference to narrow it.`);
+      console.log(`${id.toUpperCase()} of ${found[0]!.merchant_id} on ${found[0]!.reference_day} is ${found[0]!.request_id}`);
+      id = found[0]!.request_id;
+    }
+  }
+  for (const a of await q.audit(id)) console.log(`${a.at}  ${a.request_id ?? "-"}  ${a.actor}  ${a.event}  ${JSON.stringify(a.detail)}`);
 } else if (cmd === "queue-test-result" && code && name) {
   const q = new MerchantQueue(db), words = role;
   try {

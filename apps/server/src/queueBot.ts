@@ -28,9 +28,12 @@ export type QueueCall = (method: "GET" | "POST", path: string, body?: object) =>
 /** The kinds of message a person can send that carry no text of their own. */
 const SENT_WITHOUT_TEXT = ["photo", "voice", "audio", "video", "video_note", "document", "sticker", "animation", "contact", "location", "venue", "poll", "dice"];
 
-// The brief's wordings (11.3). They are short on purpose: merchants read them on a phone.
+// The brief's wordings (11.3), as shortened by the Message Style Addendum (TengSern, 25 Dec 2026): the merchant's message is never
+// quoted back, the answer comes first, and each step is one short message. Every one names the request by its reference (R1225023).
+/** What a request is called in front of the merchant: its reference; for a request from before the addendum, its old number. */
+export const refOf = (e: { reference?: string | null; request_id: string }): string => e.reference || e.request_id;
 export const T0 = 'Hello, this is the Rezein Assistant. Tell me what you need in plain words — for example "What were my total sales yesterday?" or "Change Iced Lemon Tea to $3.50". For changes, I will always show you a summary and wait for your confirmation before anything is changed.';
-export const T1 = (id: string) => `Received — request ${id}. I am working on it and will reply here.`;
+export const T1 = (ref: string) => `✅ ${ref} received — working on it, reply coming here.`;
 export const T6 = "Sorry, this assistant is only available to registered Rezein merchants. Please contact Rezein support if you believe this is a mistake.";
 export const HELP = 'I can answer questions about your shop and make changes for you. Just write what you need, for example "How many items are sold out right now?" or "Mark Chicken Rice sold out". For a change I show you a summary first and wait for you to confirm. Send /status to see your requests of the last 24 hours.';
 export const LIMIT = (n: number) => `You have reached the limit of ${n} requests in an hour, so this one was not taken. Please try again later.`;
@@ -38,12 +41,10 @@ export const TEXT_ONLY = "I can only read text messages for now. Please type wha
 export const TEXT_OR_VOICE = "I can only take text and voice notes for now. Please type or say what you need.";
 export const VOICE_TOO_LONG = `Please keep a voice note under ${VOICE_MAX_SECONDS / 60} minutes, or type what you need.`;
 export const VOICE_NOT_TAKEN = "I could not take that voice note. Please send it again, or type what you need.";
-/** Shown with every reply to a spoken request, so a wrong hearing is seen at once. */
-export const HEARD = (words: string) => `I heard: "${words.replace(/\s+/g, " ").trim()}"`;
 export const UNREADABLE = "I could not take that message. Please send it again as a shorter text.";
-export const WHICH = (ids: string[]) => `Requests ${ids.join(", ")} are each waiting for your answer. Please reply directly to the question you are answering (press and hold the question, then Reply).`;
+export const WHICH = (refs: string[]) => `${refs.join(", ")} are each waiting for your answer. Press and hold the question you are answering, then tap Reply.`;
 /** Sent once, when the agent has picked a request up, so the merchant sees it moving while the answer is prepared (TengSern, 24 Dec 2026). */
-export const PREPARING = (id: string) => `Request ${id} — preparing your answer…`;
+export const PREPARING = (ref: string) => `${ref} — preparing your answer…`;
 /** How long the bot keeps showing "typing…" for a request with no answer yet, and keeps the right to say PREPARING for one. */
 const SHOWN_WAITING_MS = 10 * 60_000;
 /**
@@ -51,7 +52,7 @@ const SHOWN_WAITING_MS = 10 * 60_000;
  * the request stands. It highlights only; nothing is held back because of it. Never sent to the chat of the merchant as such.
  */
 export const ALERT = (e: QueueEntry & { merchant_name?: string }) => [
-  `High-risk request ${e.request_id}`,
+  `High-risk request ${refOf(e)}${e.reference ? ` (${e.request_id})` : ""}`,
   `Merchant: ${e.merchant_name ? `${e.merchant_name} (${e.merchant_id})` : e.merchant_id}`,
   `Request: "${e.message_text}"${e.heard ? ` (heard: "${e.heard}")` : ""}`,
   ...e.followups.map((f) => `Then: "${f.text}"`),
@@ -63,38 +64,44 @@ export const ALERT = (e: QueueEntry & { merchant_name?: string }) => [
 /** The admin channel's chat, from QUEUE_ADMIN_CHAT_ID (a group's number is negative). Null: no alert is sent, and flagged requests wait for it. */
 export const preparingLineOn = (env: NodeJS.ProcessEnv): boolean => (env.QUEUE_PREPARING_LINE ?? "").trim().toLowerCase() === "on";
 export const adminChat = (env: NodeJS.ProcessEnv): number | null => { const n = Number((env.QUEUE_ADMIN_CHAT_ID ?? "").trim() || NaN); return Number.isSafeInteger(n) && n !== 0 ? n : null; };
-export const CONFIRMED = (id: string) => `Request ${id} — confirmed. I am making the change now and will reply here.`;
-export const T4 = (id: string) => `Request ${id} — cancelled. Nothing was changed.`;
-export const T5 = (id: string) => `Request ${id} — the confirmation expired, so nothing was changed. Please send the request again if you still want it.`;
-export const T7 = (id: string, question: string) => `Request ${id} — one question before I proceed: ${question}`;
+export const CONFIRMED = (ref: string) => `${ref} confirmed — making the change now.`;
+export const T4 = (ref: string) => `${ref} cancelled — nothing was changed.`;
+export const T5 = (ref: string) => `${ref} expired — nothing was changed. Send it again if you still want it.`;
+export const T7 = (ref: string, question: string) => `${ref} — ${question.trim()}`;
 
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const stop = (s: string) => (/[.!?…]$/.test(s.trim()) ? s.trim() : `${s.trim()}.`);
 /**
- * T2: the summary the merchant confirms. Everything in it is the agent's proposal as the queue holds it; the bot adds nothing of its own.
- * If the summary does not itself show a value before and after, that change is listed under it, so "from what, to what" is always there.
+ * T2: the summary the merchant confirms, on one line after the reference. Everything in it is the agent's proposal as the queue holds
+ * it; the bot adds nothing of its own. D8 stays: if the summary does not itself show a value before and after, that change is listed
+ * under it, so "from what, to what" is always there, and the impact and the expiry share one last short line.
  */
 export function proposalText(e: QueueEntry, now: Date): string {
   const p = e.proposal!;
   const minutes = Math.max(1, Math.round((new Date(e.confirmation_expires_at!).getTime() - now.getTime()) / 60_000));
   const missing = p.changes.filter((c) => !(p.summary.includes(c.current_value) && p.summary.includes(c.new_value)));
   return [
-    `Request ${e.request_id} — please confirm this change:`,
-    `<b>${esc(stop(p.summary))}</b>`,
+    `<b>${esc(refOf(e))}</b> — ${esc(p.summary.trim())}`,
     ...missing.map((c) => `${esc(c.field)}: ${esc(c.current_value || "(empty)")} → ${esc(c.new_value || "(empty)")}`),
-    `Impact: ${esc(stop(p.impact))}`,
-    `This confirmation expires in ${minutes} minute${minutes === 1 ? "" : "s"}.`,
+    `${esc(stop(p.impact))} Expires in ${minutes} min.`,
   ].join("\n");
 }
-/** T3 (a change, done and checked) or the answer to a question: the agent's own words, with the request's number in front. */
+/** T3 (a change, done and checked) or the answer to a question: the agent's own words, with the request's reference in front. */
 export function doneText(e: QueueEntry): string {
   const words = (e.result?.text ?? "").trim();
-  if (e.type !== "change_request") return `Request ${e.request_id} — ${words}`;
+  if (e.type !== "change_request") return `${refOf(e)} — ${words}`;
   const said = words.replace(/^done\s*[—–:.,-]*\s*/i, "");
-  return `Request ${e.request_id} — done. ${stop(said.charAt(0).toUpperCase() + said.slice(1))}${e.result?.verified ? " This has been checked and verified." : ""}`;
+  return `✅ ${refOf(e)} done — ${stop(said.charAt(0).toUpperCase() + said.slice(1))}`;
 }
-/** T8: the agent's plain reason. "Nothing was changed" is said only where a change had been asked for. */
-export const failedText = (e: QueueEntry) => `Request ${e.request_id} — I could not complete this. ${stop(e.result?.text ?? "Something went wrong")}${e.type === "change_request" ? " Nothing was changed." : ""}`;
+/**
+ * T8. The agent's plain reason is passed on as it is. When the queue itself gave up (the agent never finished), it is a problem on
+ * our side and is said so. "Nothing was changed" is said only where that is certain: a change that had not been confirmed yet.
+ */
+export function failedText(e: QueueEntry): string {
+  const untouched = e.type === "change_request" && e.phase === "prepare" ? " Nothing was changed." : "";
+  if (e.result?.error === "attempts_exhausted" || !e.result?.text?.trim()) return `Sorry — ${refOf(e)} hit a problem on our side.${e.phase === "prepare" ? " Nothing was changed." : ""} We're looking at it.`;
+  return `${refOf(e)} — ${stop(e.result.text)}${untouched}`;
+}
 
 const STATE: Record<QueueEntry["status"], string> = {
   queued: "being worked on", processing: "being worked on", needs_info: "waiting for your answer", awaiting_confirmation: "waiting for your confirmation",
@@ -120,7 +127,7 @@ export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePe
   /** The acknowledgement (T1), once per request, as a reply to the merchant's own message. */
   async function acknowledge(e: QueueEntry): Promise<void> {
     if (await sent(e.request_id, "ack")) return;
-    const id = await say(e.telegram_chat_id, T1(e.request_id), e.telegram_message_id);
+    const id = await say(e.telegram_chat_id, T1(refOf(e)), e.telegram_message_id);
     await record(e.request_id, "ack", 0, e.telegram_chat_id, id);
   }
 
@@ -141,8 +148,8 @@ export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePe
   async function deliver(e: QueueEntry): Promise<void> {
     const seq = e.notify_seq;
     if (!(await sent(e.request_id, e.status, seq))) {
-      const text = e.status === "awaiting_confirmation" ? proposalText(e, d.now()) : e.status === "needs_info" ? T7(e.request_id, e.result?.text ?? "")
-        : e.status === "done" ? doneText(e) : e.status === "failed" ? failedText(e) : e.status === "cancelled" ? T4(e.request_id) : e.status === "expired" ? T5(e.request_id) : null;
+      const text = e.status === "awaiting_confirmation" ? proposalText(e, d.now()) : e.status === "needs_info" ? T7(refOf(e), e.result?.text ?? "")
+        : e.status === "done" ? doneText(e) : e.status === "failed" ? failedText(e) : e.status === "cancelled" ? T4(refOf(e)) : e.status === "expired" ? T5(refOf(e)) : null;
       if (text === null) {
         // It has already moved on (the merchant answered or confirmed before this look): there is nothing to say for this state, and
         // whatever comes next has a number of its own. Recorded as dealt with, so it is not looked at again.
@@ -153,9 +160,9 @@ export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePe
         ? { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "Confirm", callback_data: `mq:c:${e.request_id}:${seq}` }, { text: "Cancel", callback_data: `mq:x:${e.request_id}:${seq}` }]] } }
         : {};
       await closeButtons(e.request_id, seq);
-      // A spoken request: what the agent heard goes with whatever it answered, proposed or asked.
-      const heard = e.heard && ["awaiting_confirmation", "needs_info", "done", "failed"].includes(e.status) ? `\n${e.status === "awaiting_confirmation" ? esc(HEARD(e.heard)) : HEARD(e.heard)}` : "";
-      const id = await say(e.telegram_chat_id, text + heard, e.telegram_message_id, buttons);
+      // What the agent heard in a voice note is not quoted back (addendum, rule 1): the summary shows what was understood, and the
+      // transcript stays on the request and in the audit log.
+      const id = await say(e.telegram_chat_id, text, e.telegram_message_id, buttons);
       await record(e.request_id, e.status, seq, e.telegram_chat_id, id);
     }
     const r = await d.api("POST", `/queue/requests/${e.request_id}/delivered`, { seq });
@@ -197,7 +204,7 @@ export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePe
     if (!e.changed) return notice(e.stale ? "That was an earlier summary. Please use the newest one." : e.status === "expired" ? "This confirmation has expired. Nothing was changed." : "Already recorded.", e.status === "expired");
     await notice(decision === "confirmed" ? "Confirmed" : "Cancelled");
     if (decision === "confirmed") {
-      if (!(await sent(id, "confirmed", seq))) await record(id, "confirmed", seq, e.telegram_chat_id, await say(e.telegram_chat_id, CONFIRMED(id), e.telegram_message_id));
+      if (!(await sent(id, "confirmed", seq))) await record(id, "confirmed", seq, e.telegram_chat_id, await say(e.telegram_chat_id, CONFIRMED(refOf(e)), e.telegram_message_id));
     } else await deliver(e); // "cancelled, nothing was changed", without waiting for the next look
   }
 
@@ -209,7 +216,7 @@ export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePe
     const list = await d.api("GET", `/queue/requests?telegram_user_id=${user}`);
     if (list.status !== 200) throw new Error(`queue answered ${list.status} to the look for open questions`);
     const mine = (list.json.requests as QueueEntry[]).filter((e) => e.telegram_chat_id === m.chat.id);
-    const followupAck = async (e: QueueEntry) => { if (!(await sent(e.request_id, "followup_ack", m.message_id))) await record(e.request_id, "followup_ack", m.message_id, m.chat.id, await say(m.chat.id, T1(e.request_id), m.message_id)); };
+    const followupAck = async (e: QueueEntry) => { if (!(await sent(e.request_id, "followup_ack", m.message_id))) await record(e.request_id, "followup_ack", m.message_id, m.chat.id, await say(m.chat.id, T1(refOf(e)), m.message_id)); };
     // Telegram delivering the same message again: it is already part of a request, and must not become a new one.
     const already = mine.find((e) => e.followups.some((f) => f.telegram_message_id === m.message_id));
     if (already) { await followupAck(already); return true; }
@@ -221,7 +228,7 @@ export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePe
       target = waiting.find((e) => e.request_id === of || e.telegram_message_id === m.reply_to_message!.message_id);
       if (!target) return false; // a reply to something else: an ordinary new request
     } else if (waiting.length === 1) target = waiting[0];
-    else { await say(m.chat.id, WHICH(waiting.map((e) => e.request_id).sort()), m.message_id); return true; }
+    else { await say(m.chat.id, WHICH(waiting.map(refOf).sort()), m.message_id); return true; }
     const r = await d.api("POST", `/queue/requests/${target!.request_id}/followup`, { telegram_user_id: user, telegram_message_id: m.message_id, ...said });
     if (r.status === 403) return false;
     if (r.status !== 200) throw new Error(`queue answered ${r.status} to a follow-up on ${target!.request_id}`);
@@ -293,7 +300,7 @@ export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePe
     if (r.status !== 200) throw new Error(`queue answered ${r.status} to /status`);
     const list = (r.json.requests as QueueEntry[]).slice(0, 20);
     if (!list.length) return "You have no requests in the last 24 hours.";
-    return ["Your requests in the last 24 hours:", ...list.map((e) => `${e.request_id} — ${STATE[e.status]} — "${short(e.message_text.replace(/\s+/g, " "), 50)}"`)].join("\n");
+    return ["Your requests in the last 24 hours:", ...list.map((e) => `${refOf(e)} — ${STATE[e.status]} — "${short(e.message_text.replace(/\s+/g, " "), 50)}"`)].join("\n");
   }
 
   /**
@@ -307,14 +314,14 @@ export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePe
   /** "Preparing your answer…", once per request, when the agent has picked it up to answer it. Not for the pass that carries out a confirmed change: that one was announced by CONFIRMED. */
   async function sayPreparing(): Promise<void> {
     const rows = (await d.db.query(
-      `SELECT q.request_id, q.telegram_chat_id, q.telegram_message_id FROM mq_requests q
+      `SELECT q.request_id, q.reference, q.telegram_chat_id, q.telegram_message_id FROM mq_requests q
        WHERE q.status='processing' AND q.phase='prepare' AND q.claimed_at > $1
          AND NOT EXISTS (SELECT 1 FROM mq_bot_messages b WHERE b.request_id=q.request_id AND b.kind='preparing') LIMIT 50`, [new Date(d.now().getTime() - SHOWN_WAITING_MS)])).rows;
     for (const r of rows) {
       // The record is written first: a line that only reassures is better lost than sent twice.
       const first = await d.db.query("INSERT INTO mq_bot_messages (request_id, kind, seq, telegram_chat_id, telegram_message_id) VALUES ($1,'preparing',0,$2,0) ON CONFLICT DO NOTHING", [r.request_id, r.telegram_chat_id]);
       if (!first.rowCount) continue;
-      const id = await say(Number(r.telegram_chat_id), PREPARING(r.request_id as string), Number(r.telegram_message_id)).catch(() => 0);
+      const id = await say(Number(r.telegram_chat_id), PREPARING(refOf(r as { reference: string | null; request_id: string })), Number(r.telegram_message_id)).catch(() => 0);
       if (id) await d.db.query("UPDATE mq_bot_messages SET telegram_message_id=$2 WHERE request_id=$1 AND kind='preparing' AND seq=0", [r.request_id, id]);
     }
   }

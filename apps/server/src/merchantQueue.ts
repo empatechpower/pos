@@ -27,6 +27,11 @@ export const DEFAULT_RULES: QueueRules = { confirmMinutes: 30, stuckMinutes: 15,
 
 export interface QueueEntry {
   request_id: string;
+  /**
+   * What the merchant is shown (Message Style Addendum, 25 Dec 2026): R + month and day + the shop's counter for that day, R1225023.
+   * Unique within a merchant and a day only, so it is never the key: request_id is. Null for requests from before the addendum.
+   */
+  reference: string | null;
   source: "telegram";
   merchant_id: string;
   telegram_user_id: number;
@@ -93,9 +98,18 @@ export function queueRules(env: Record<string, string | undefined>): Partial<Que
 }
 
 const iso = (v: unknown) => (v ? new Date(v as string | Date).toISOString() : null);
+/** The clock a shop's day is counted by, for the reference's month, day and daily counter. Phase 1 shops are all in Singapore. */
+export const QUEUE_DAY_ZONE = "Asia/Singapore";
+/** The day (YYYY-MM-DD) a moment falls on by the shops' clock. */
+export function queueDay(at: Date): string {
+  const p = Object.fromEntries(new Intl.DateTimeFormat("en-CA", { timeZone: QUEUE_DAY_ZONE, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(at).map((x) => [x.type, x.value]));
+  return `${p.year}-${p.month}-${p.day}`;
+}
+/** R + MMDD + the day's counter, three digits (a shop past 999 in a day simply gets a fourth). */
+export const referenceOf = (day: string, n: number): string => `R${day.slice(5, 7)}${day.slice(8, 10)}${String(n).padStart(3, "0")}`;
 function entryOf(r: Record<string, unknown>): QueueEntry {
   return {
-    request_id: r.request_id as string, source: "telegram", merchant_id: r.merchant_id as string,
+    request_id: r.request_id as string, reference: (r.reference as string | null) ?? null, source: "telegram", merchant_id: r.merchant_id as string,
     telegram_user_id: Number(r.telegram_user_id), telegram_chat_id: Number(r.telegram_chat_id), telegram_message_id: Number(r.telegram_message_id), telegram_update_id: Number(r.telegram_update_id),
     type: r.type as QueueEntry["type"], phase: r.phase as QueueEntry["phase"], status: r.status as QueueStatus,
     message_text: r.message_text as string, followups: (r.followups ?? []) as QueueEntry["followups"], ...(r.voice ? { voice: r.voice as VoiceRef } : {}), ...(r.heard ? { heard: r.heard as string } : {}), proposal: (r.proposal ?? null) as Proposal | null,
@@ -245,11 +259,15 @@ export class MerchantQueue {
         const at = this.now();
         const n = Number((await c.query("SELECT nextval('mq_request_seq') AS n")).rows[0].n);
         const id = `REQ-${String(n).padStart(6, "0")}`;
+        // The shop's own counter for its day: the row is locked until this request is in, so two at once never share a number.
+        const day = queueDay(at);
+        const count = Number((await c.query("INSERT INTO mq_reference_days (merchant_id, day, last) VALUES ($1,$2,1) ON CONFLICT (merchant_id, day) DO UPDATE SET last = mq_reference_days.last + 1 RETURNING last", [allowed.merchant_id, day])).rows[0].last);
+        const reference = referenceOf(day, count);
         const row = (await c.query(
-          "INSERT INTO mq_requests (request_id, merchant_id, telegram_user_id, telegram_chat_id, telegram_message_id, telegram_update_id, message_text, created_at, updated_at, queued_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,$8) RETURNING *",
-          [id, allowed.merchant_id, user, chat, message, update, words, at])).rows[0];
+          "INSERT INTO mq_requests (request_id, merchant_id, telegram_user_id, telegram_chat_id, telegram_message_id, telegram_update_id, message_text, created_at, updated_at, queued_at, reference, reference_day) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,$8,$9,$10) RETURNING *",
+          [id, allowed.merchant_id, user, chat, message, update, words, at, reference, day])).rows[0];
         // The merchant's own words are part of the trail (8.6: completeness; TC-10: an attempt to talk the agent round must be visible here).
-        await this.log(c, id, "bot", "created", { merchant_id: allowed.merchant_id, telegram_user_id: user, by: allowed.display_name, message_text: words, ...(spoken ? { voice: { duration_seconds: spoken.duration_seconds, bytes: spoken.bytes.length } } : {}) });
+        await this.log(c, id, "bot", "created", { reference, reference_day: day, merchant_id: allowed.merchant_id, telegram_user_id: user, by: allowed.display_name, message_text: words, ...(spoken ? { voice: { duration_seconds: spoken.duration_seconds, bytes: spoken.bytes.length } } : {}) });
         if (!spoken) return { entry: entryOf(row), created: true };
         const ref = await this.keepVoice(c, id, message, spoken);
         return { entry: entryOf((await c.query("UPDATE mq_requests SET voice=$2 WHERE request_id=$1 RETURNING *", [id, JSON.stringify(ref)])).rows[0]), created: true };
@@ -642,6 +660,14 @@ export class MerchantQueue {
     return entryOf(r);
   }
   /** The audit trail, oldest first: of one request, or the latest rows of everything. */
+  /**
+   * The requests a merchant's reference stands for, newest first. A reference repeats across shops and across years, so a look-up
+   * names the merchant too where it can; the answer shows the day with its year.
+   */
+  async byReference(reference: string, merchantId?: string): Promise<Array<{ request_id: string; merchant_id: string; reference_day: string }>> {
+    const rows = (await this.db.query("SELECT request_id, merchant_id, to_char(reference_day, 'YYYY-MM-DD') AS reference_day FROM mq_requests WHERE reference=$1 AND ($2::text IS NULL OR merchant_id=$2) ORDER BY created_at DESC LIMIT 20", [reference.toUpperCase(), merchantId ?? null])).rows;
+    return rows as Array<{ request_id: string; merchant_id: string; reference_day: string }>;
+  }
   async audit(requestId?: string, limit = 200): Promise<Array<{ id: number; request_id: string | null; at: string; actor: string; event: string; detail: Record<string, unknown> }>> {
     const rows = requestId
       ? (await this.db.query("SELECT * FROM mq_audit_log WHERE request_id=$1 ORDER BY id", [requestId])).rows
