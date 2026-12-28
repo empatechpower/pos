@@ -342,6 +342,7 @@ export const orderLabel = (o: { orderId: string; queueNumber?: string | null; te
 export function reduceOrder(orderId: string, events: readonly OrderEvent[]): OrderState | null {
   const mine = mergeEvents(events.filter((e) => e.orderId === orderId), []);
   let state: OrderState | null = null;
+  let numberByTill = false;
   for (const e of mine) {
     if (e.type === "OrderOpened") {
       if (state) continue; // first open wins
@@ -502,7 +503,11 @@ export function reduceOrder(orderId: string, events: readonly OrderEvent[]): Ord
         delete state.payOnline;
         break;
       case "QueueNumberSet":
-        if (!state.queueNumber && typeof e.queueNumber === "string" && /^[A-Za-z0-9-]{1,12}$/.test(e.queueNumber)) state.queueNumber = e.queueNumber;
+        // The first one stands. One exception: a number a till gave by itself (no answer from the server in time) gives way to the
+        // server's, so every screen ends on the number the server printed.
+        if (typeof e.queueNumber !== "string" || !/^[A-Za-z0-9-]{1,12}$/.test(e.queueNumber)) break;
+        if (!state.queueNumber) { state.queueNumber = e.queueNumber; numberByTill = e.deviceId !== "server"; }
+        else if (numberByTill && e.deviceId === "server") { state.queueNumber = e.queueNumber; numberByTill = false; }
         break;
       case "TableCleared":
         state.clearedAt = e.ts;

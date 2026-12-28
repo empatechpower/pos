@@ -18,6 +18,23 @@ export function nextQueueCounter(deviceCode: string, issuedToday: readonly strin
   return max + 1;
 }
 
+/**
+ * The outlet's one running number (TengSern, 28 Dec 2026): three digits, 001 to 999, then round again from 001.
+ * `count` is how many have been given today, this one included.
+ */
+export const RUNNING_MAX = 999;
+export const runningNumber = (count: number): string => String(((Math.max(1, Math.floor(count)) - 1) % RUNNING_MAX) + 1).padStart(3, "0");
+/**
+ * The number a till gives by itself when the server cannot be reached and the outlet uses no till letter: the one after the newest
+ * running number it knows of today, passing over any that an order in progress still shows. Two tills cut off at the same time can
+ * give the same number; an outlet that needs to rule that out turns the till letter on.
+ */
+export function nextRunningOffline(newestKnown: string | undefined, inUse: ReadonlySet<string>): string {
+  let n = /^\d{3}$/.test(newestKnown ?? "") ? Number(newestKnown) : 0;
+  for (let i = 0; i < RUNNING_MAX; i++) { n = (n % RUNNING_MAX) + 1; const s = String(n).padStart(3, "0"); if (!inUse.has(s)) return s; }
+  return String((n % RUNNING_MAX) + 1).padStart(3, "0");
+}
+
 /** How an outlet numbers its orders (TengSern, 28 Dec 2026): a running number that restarts each day, or the end of the customer's phone number. */
 export type QueueStyle = "running" | "phone";
 export const QUEUE_STYLES: readonly QueueStyle[] = ["running", "phone"];

@@ -27,6 +27,8 @@ export interface BusinessConfig {
     /** Night-club allocation ledger. Off everywhere; see docs/open-questions.md. */
     allocation: boolean;
   };
+  /** Each till puts its own letter in front of its queue numbers (A001). Off unless the outlet asks for it: the outlet then has one 3-digit number, given by the server. */
+  queuePrefix?: boolean;
   /** How this outlet serves, when it has been chosen: quick service, table service, or retail (sells by scanning; no tables or kitchen). A till is sent its own outlet's. */
   serviceMode?: "qsr" | "tsr" | "retail";
   pricing: PricingConfig;

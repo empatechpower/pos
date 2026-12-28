@@ -50,7 +50,7 @@ import { MemberStore } from "./members.js";
 import { FailureLimiter } from "./rateLimit.js";
 import type { EventStore, StoredEvent } from "./store.js";
 import { loadOutletMenu, loadOutletScheduling, loadOutletWindows, saveOutletOverride, saveOutletScheduling, saveOutletWindows } from "./outletMenu.js";
-import { ensureDefaultOutlet, listFranchises, listOutlets, outletAllowed, setOutletQueueStyle, upsertFranchise, upsertOutlet, validId, visibleOutletIds } from "./tenant.js";
+import { ensureDefaultOutlet, listFranchises, listOutlets, outletAllowed, setOutletQueuePrefix, setOutletQueueStyle, upsertFranchise, upsertOutlet, validId, visibleOutletIds } from "./tenant.js";
 import { QueueNumbers, queueStyleOf } from "./queueNumbers.js";
 
 declare module "fastify" {
@@ -134,7 +134,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   if (db) await ensureDefaultOutlet(db, merchantId, config.outletName, config.outletName);
 
   /** Tax follows the country of the outlet (standing rule 1): the country's pack is written into the pricing rules at start and whenever the outlet is saved. */
-  const outletTax = new Map<string, { country: string; gstOn: boolean | null; serviceMode: "qsr" | "tsr" | "retail" | null; tenderRounding: Record<string, number>; taxRemovable: boolean; serviceRatePct: number | null }>();
+  const outletTax = new Map<string, { country: string; gstOn: boolean | null; serviceMode: "qsr" | "tsr" | "retail" | null; tenderRounding: Record<string, number>; taxRemovable: boolean; serviceRatePct: number | null; queuePrefix: boolean }>();
   /** Each outlet's own name by its code, for printouts (an outlet's code is its id; people read its name). */
   const outletLabels = new Map<string, string>();
   async function applyOutletTax(): Promise<void> {
@@ -144,7 +144,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     for (const o of all) outletLabels.set(o.id, o.name);
     const label = outletLabels.get(config.outletName);
     if (label) config.outletLabel = label; else delete config.outletLabel;
-    for (const o of all) outletTax.set(o.id, { country: o.country, gstOn: o.gstOn, serviceMode: o.serviceMode, tenderRounding: o.tenderRounding, taxRemovable: o.taxRemovable, serviceRatePct: o.serviceRatePct });
+    for (const o of all) outletTax.set(o.id, { country: o.country, gstOn: o.gstOn, serviceMode: o.serviceMode, tenderRounding: o.tenderRounding, taxRemovable: o.taxRemovable, serviceRatePct: o.serviceRatePct, queuePrefix: !!o.queuePrefix });
     const p = withTaxPack(config.pricing, outletTax.get(config.outletName)?.country);
     delete config.pricing.rounding;
     Object.assign(config.pricing, p);
@@ -166,7 +166,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     // The outlet's own switches: tax removal (within what its country allows) and rounding by tender (to a step its country offers).
     const pricing = withTaxPack({ ...config.pricing, taxRemovable: o.taxRemovable }, o.country);
     const rounding = cleanTenderRounding(o.tenderRounding, o.country) ?? {};
-    return { ...config, ...(o.serviceMode ? { serviceMode: o.serviceMode } : {}), pricing: { ...pricing, gstOn: o.gstOn ?? config.pricing.gstOn, ...(o.serviceRatePct !== null ? { serviceRate: o.serviceRatePct / 100 } : {}), ...(Object.keys(rounding).length ? { tenderRounding: rounding } : {}) } };
+    return { ...config, ...(o.queuePrefix ? { queuePrefix: true } : {}), ...(o.serviceMode ? { serviceMode: o.serviceMode } : {}), pricing: { ...pricing, gstOn: o.gstOn ?? config.pricing.gstOn, ...(o.serviceRatePct !== null ? { serviceRate: o.serviceRatePct / 100 } : {}), ...(Object.keys(rounding).length ? { tenderRounding: rounding } : {}) } };
   }
 
   const streams = new Set<(s: StoredEvent[]) => void>();
@@ -412,13 +412,14 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   const checks = db ? moneyChecks({ db, merchantId, store, configFor, defaultOutlet: config.outletName, catalog: () => catalog.load(), tell: tellManagers }) : null;
 
   // A customer's own order gets its queue number here, at the moment it is confirmed, whichever way that happened: the payment arrived
-  // (PayNow, a payment page, member credit), staff accepted it, or a till took the money for it (queueNumbers.ts).
+  // (PayNow, a payment page, member credit), staff accepted it, or a till took the money for it (queueNumbers.ts). So does a till's order,
+  // unless the outlet's tills put their own letter in front (queuePrefix): the outlet then has one number, counted here.
   const queueNumbers = new QueueNumbers(db ?? undefined, merchantId);
   async function giveQueueNumbers(orderIds: string[], outletId?: string): Promise<StoredEvent[]> {
     const given: StoredEvent[] = [];
     for (const id of orderIds) {
       try {
-        const due = async () => { const o = reduceOrder(id, await store.eventsForOrder(id)); const outlet = (await store.outletOfOrder?.(id)) ?? outletId ?? config.outletName; return o && o.source === "online" && queueNumberDue(o, configFor(outlet)) ? { o, outlet } : null; };
+        const due = async () => { const o = reduceOrder(id, await store.eventsForOrder(id)); const outlet = (await store.outletOfOrder?.(id)) ?? outletId ?? config.outletName; const cfg = configFor(outlet); return o && (o.source === "online" || (cfg.modules.queue && !cfg.queuePrefix)) && queueNumberDue(o, cfg) ? { o, outlet } : null; };
         if (!(await due())) continue;
         given.push(...await queueNumbers.serially(async () => {
           const again = await due(); // looked at again inside the turn, so an order confirmed twice at once takes one number
@@ -1200,7 +1201,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
    * Create or change an outlet. Adding an outlet, moving it between franchises and switching it off are for the brand owner;
    * a manager of an outlet (or of its franchise) can update its name, address, phone and opening hours.
    */
-  app.put<{ Params: { id: string }; Body: { name?: string; franchiseId?: string | null; address?: string | null; phone?: string | null; hours?: string | null; active?: boolean; serviceMode?: string | null; prepMinutes?: number | null; latitude?: number | null; longitude?: number | null; country?: string; gstRegNo?: string | null; uen?: string | null; gstOn?: boolean | null; receiptFooter?: string | null; customerService?: string | null; tenderRounding?: Record<string, number> | null; taxRemovable?: boolean; serviceRatePct?: number | null; queueStyle?: string | null } }>("/api/outlets/:id", { preHandler: needs("device.manage") }, async (req, reply) => {
+  app.put<{ Params: { id: string }; Body: { name?: string; franchiseId?: string | null; address?: string | null; phone?: string | null; hours?: string | null; active?: boolean; serviceMode?: string | null; prepMinutes?: number | null; latitude?: number | null; longitude?: number | null; country?: string; gstRegNo?: string | null; uen?: string | null; gstOn?: boolean | null; receiptFooter?: string | null; customerService?: string | null; tenderRounding?: Record<string, number> | null; taxRemovable?: boolean; serviceRatePct?: number | null; queueStyle?: string | null; queuePrefix?: boolean } }>("/api/outlets/:id", { preHandler: needs("device.manage") }, async (req, reply) => {
     const visible = await visibleOutletIds(db, merchantId, req.staff!);
     const id = req.params.id;
     const b = req.body ?? {};
@@ -1253,6 +1254,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     await upsertOutlet(db, merchantId, { id, name, franchiseId, receiptFooter, customerService, tenderRounding, taxRemovable, address: text(b.address, 200), phone: text(b.phone, 40), hours: text(b.hours, 120), active, serviceMode, prepMinutes, latitude, longitude, country, gstRegNo, uen, gstOn, serviceRatePct });
     // How customers' orders are numbered here (TengSern, 28 Dec 2026): a running number, or the end of the phone number.
     if (b.queueStyle !== undefined) await setOutletQueueStyle(db, merchantId, id, queueStyleOf(b.queueStyle));
+    if (typeof b.queuePrefix === "boolean") await setOutletQueuePrefix(db, merchantId, id, b.queuePrefix);
     await audit(db, merchantId, req.staff!.id, "outlet.save", { id, name, franchiseId, serviceMode, prepMinutes, country, gstRegNo, uen, gstOn, serviceRatePct, ...(b.queueStyle !== undefined ? { queueStyle: queueStyleOf(b.queueStyle) } : {}), created: !existing });
     await applyOutletTax();
     return { ok: true };

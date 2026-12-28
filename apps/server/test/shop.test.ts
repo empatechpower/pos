@@ -48,6 +48,7 @@ const kaya = (qty = 1) => ({ productId: "kaya-toast", qty });
 const events = async (orderId: string) => store.eventsForOrder(orderId);
 let n = 0;
 const tillEvent = (orderId: string, extra: object) => ({ id: `te${++n}`, orderId, deviceId: till.id, ts: Date.now() + n, seq: n, ...extra });
+const till0 = () => till.token;
 const tillPush = (orderId: string, ...extra: object[]) => call("/api/sync/push", { body: { events: extra.map((e) => tillEvent(orderId, e)) }, device: till.token });
 
 beforeAll(async () => {
@@ -116,9 +117,9 @@ describe("placing an order", () => {
     await tillPush(a.orderId, { type: "OrderAccepted" });
     expect(reduceOrder(a.orderId, await events(a.orderId))!.queueNumber).toBeUndefined(); // accepted but unpaid: still none
     const first = Number(await confirmed(c.orderId)), second = Number(await confirmed(a.orderId)); // c pays before a
-    expect(first).toBeGreaterThan(100);
+    expect(first).toBeGreaterThan(0);
     expect(second).toBe(first + 1); // the running number, in the order they were confirmed, with no gap for the abandoned one
-    expect(await confirmed(a.orderId)).toBe(String(second)); // told again: the number does not change
+    expect(await confirmed(a.orderId)).toBe(String(second).padStart(3, "0")); // told again: the number does not change
     expect((await events(a.orderId)).filter((e) => e.type === "QueueNumberSet")).toHaveLength(1);
     expect(reduceOrder(abandoned.orderId, await events(abandoned.orderId))!.queueNumber).toBeUndefined();
   });
@@ -134,6 +135,26 @@ describe("placing an order", () => {
     expect((await call(`/api/shop/orders/${a.orderId}`)).json).toMatchObject({ tempNumber: a.tempNumber, queueNumber: queue });
   });
 
+  it("a till's order is numbered from the same count once it is paid: 3 digits, no letter; with the till letter on, the till numbers its own", async () => {
+    const paidAtTill = async (extra: object = {}) => {
+      const id = newId();
+      await tillPush(id, { type: "OrderOpened", fulfilment: "takeaway", ...extra }, { type: "ItemAdded", lineId: "l", productId: "kaya-toast", name: "Kaya Toast", unitCents: 200, qty: 1 });
+      const before = reduceOrder(id, await events(id))!.queueNumber;
+      await tillPush(id, { type: "PaymentRecorded", paymentId: `t-${id}`, method: "cash", amountCents: 200, confirmed: true });
+      return { before, after: reduceOrder(id, await events(id))!.queueNumber };
+    };
+    const online = Number(await confirmed((await order({ channelId: "take-away", items: [kaya()] })).json.orderId));
+    const till = await paidAtTill();
+    expect(till.before).toBeUndefined(); // opened, not paid: no number
+    expect(till.after).toMatch(/^\d{3}$/);
+    expect(Number(till.after)).toBe(online + 1); // one count for the outlet
+    expect((await paidAtTill({ queueNumber: "A007" })).after).toBe("A007"); // a till that numbered the order itself keeps its number
+    try {
+      await call("/api/outlets/EV", { method: "PUT", body: { name: "EV", queuePrefix: true }, device: till0(), staff: mgr });
+      expect((await paidAtTill()).after).toBeUndefined(); // the till letter is on: the server leaves till orders to the till
+    } finally { await call("/api/outlets/EV", { method: "PUT", body: { name: "EV", queuePrefix: false }, device: till0(), staff: mgr }); }
+  });
+
   it("phone style: the last 3 digits; a clash gets A, B; a freed number is reused; no phone number gets the running number", async () => {
     await styleOf("phone");
     try {
@@ -144,7 +165,7 @@ describe("placing an order", () => {
       expect(await confirmed(await mk("+65 8111 2666"))).toBe("666B"); // another customer whose number ends the same
       await tillPush(a, { type: "StageSet", stage: "completed" }); // order a completes: its number is free again
       expect(await confirmed(await mk("+65 9333 6666"))).toBe("666");
-      expect(await confirmed(await mk())).toMatch(/^1\d\d$/);
+      expect(await confirmed(await mk())).toMatch(/^\d{3}$/);
     } finally { await styleOf(null); }
   });
 

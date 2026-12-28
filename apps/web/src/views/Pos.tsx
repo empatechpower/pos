@@ -9,7 +9,7 @@ import { WaffleMemberCard, WaffleVoid } from "../till/WaffleDialogs";
 import { cachedPolicy, loadDiscountPolicy, needsApproval } from "../discountPolicy";
 import { WaffleOptions } from "../till/WaffleOptions";
 import QRCode from "qrcode";
-import { lineIdOfKey, nameOfKey, packCents, promoShares, qualifies, rekeyLine, rekeyPromos, ownPartsOf, ownUnits, promotionsForBasket, toOrderPromos, weighedPrice, confirmedPaid, formatMoney, formatQueueNumber, newId, nextQueueCounter, orderTotals, splitEqual, priceOrder, fulfilmentOf, checkStanding, paymentKey, paymentLabel, nextCourse, reduceOrder, COURSE_NAMES, menuFor, optionLines, findByBarcode, findAllByBarcode, type BarcodeMatch, roundTotal, findOrderByCode, totalsLines, basePriceFor, RECORDED_TENDERS, recordedTender, comboSaving, isCombo, priceRange, resolveOptions, staffDiscountCents, feeCentsOf, type StaffDiscount, type BusinessConfig, type ChosenOption, type ChosenOptionInput, type Catalog, type MenuEntry, type PaymentMethod, type OrderState, type OrderEventBody, VOUCHER_MESSAGES } from "@pos/core";
+import { nextRunningOffline, queueNumberDue, lineIdOfKey, nameOfKey, packCents, promoShares, qualifies, rekeyLine, rekeyPromos, ownPartsOf, ownUnits, promotionsForBasket, toOrderPromos, weighedPrice, confirmedPaid, formatMoney, formatQueueNumber, newId, nextQueueCounter, orderTotals, splitEqual, priceOrder, fulfilmentOf, checkStanding, paymentKey, paymentLabel, nextCourse, reduceOrder, COURSE_NAMES, menuFor, optionLines, findByBarcode, findAllByBarcode, type BarcodeMatch, roundTotal, findOrderByCode, totalsLines, basePriceFor, RECORDED_TENDERS, recordedTender, comboSaving, isCombo, priceRange, resolveOptions, staffDiscountCents, feeCentsOf, type StaffDiscount, type BusinessConfig, type ChosenOption, type ChosenOptionInput, type Catalog, type MenuEntry, type PaymentMethod, type OrderState, type OrderEventBody, VOUCHER_MESSAGES } from "@pos/core";
 import { hasPerm, staffFetch, useStaff } from "../auth";
 import { allEvents, deviceId, getDeviceCode, record, unsynced } from "../db";
 import { useOrders } from "../hooks";
@@ -857,7 +857,9 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     if (!orderId) {
       const code = getDeviceCode();
       const todays = orders.filter((o) => o.openedAt >= startOfDay()).map((o) => o.queueNumber ?? "");
-      queueNumber = config.modules.queue ? formatQueueNumber(code, nextQueueCounter(code, todays)) : undefined;
+      // With the till letter on, the till counts for itself (A001). Without it (the default; TengSern, 28 Dec 2026) the outlet has one
+      // 3-digit number given by the server once the order is confirmed, so the order is opened without one (queueFor, below).
+      queueNumber = config.modules.queue && config.queuePrefix ? formatQueueNumber(code, nextQueueCounter(code, todays)) : undefined;
       await record(id, {
         type: "OrderOpened",
         fulfilment,
@@ -976,7 +978,28 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     // The member belongs to the order that just went, not to whoever is served next.
     if (memberInfo) { setCustomerId(""); setUsePoints(false); }
     if (paying) { claimedReward.current = null; setCoupon(null); setVouchers([]); pendingId.current = newId(); }
-    return { queue: queueNumber, orderId: id, lineIds };
+    return { queue: await queueFor(id, queueNumber), orderId: id, lineIds };
+  }
+
+  /**
+   * The order's queue number, for an outlet without the till letter. It is due only once the order is confirmed (paid, where the shop
+   * takes payment first; sent, where it does not), and the server gives it as the order reaches it, so this sends the order and reads
+   * the answer. With no answer (no internet, or practice mode) the till goes on from the newest number it knows, so the queue never stops.
+   */
+  async function queueFor(id: string, already?: string): Promise<string | undefined> {
+    if (already || !config.modules.queue || config.queuePrefix) return already;
+    const look = async () => reduceOrder(id, (await allEvents()).filter((e) => e.orderId === id));
+    let o = await look();
+    if (!o || o.queueNumber || !queueNumberDue(o, config)) return o?.queueNumber;
+    if (!training && getSyncStatus().reachable) {
+      for (let i = 0; i < 2 && !o?.queueNumber; i++) { await Promise.race([syncNow(), new Promise((r) => window.setTimeout(r, 2500))]); o = await look(); }
+      if (o?.queueNumber) return o.queueNumber;
+    }
+    const todays = orders.filter((x) => x.openedAt >= startOfDay() && x.orderId !== id).sort((a, b) => b.openedAt - a.openedAt);
+    const inUse = new Set(todays.filter((x) => x.queueNumber && x.stage !== "completed" && x.stage !== "cancelled").map((x) => x.queueNumber!));
+    const mine = nextRunningOffline(todays.find((x) => /^\d{3}$/.test(x.queueNumber ?? ""))?.queueNumber, inUse);
+    await record(id, { type: "QueueNumberSet", queueNumber: mine });
+    return mine;
   }
 
   /**
@@ -1621,7 +1644,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     </div>
   );
   /** The number this order will get when it is sent, shown in its title like the prototype's "Order #0001". */
-  const nextQueue = !orderId && config.modules.queue ? formatQueueNumber(getDeviceCode(), nextQueueCounter(getDeviceCode(), orders.filter((o) => o.openedAt >= startOfDay()).map((o) => o.queueNumber ?? ""))) : undefined;
+  const nextQueue = !orderId && config.modules.queue && config.queuePrefix ? formatQueueNumber(getDeviceCode(), nextQueueCounter(getDeviceCode(), orders.filter((o) => o.openedAt >= startOfDay()).map((o) => o.queueNumber ?? ""))) : undefined;
   const chips = (
     <>
       {mustOpenShift && <button className="selected" onClick={() => setDialog("shift")}>Open your shift</button>}
@@ -2016,7 +2039,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
         </div>
       )}
       {refundOpen && linked && <ProtoModal title="Return or Void" wide onClose={() => setRefundOpen(false)}><p className="muted">A return voids the whole bill and rings the kept items up again, so the customer settles only the difference. A full refund is a void.</p><div className="setours refundbody"><RefundPanel order={linked} config={config} onDone={() => setRefundOpen(false)} startOpen /></div><div className="actions"><button onClick={() => setRefundOpen(false)}>Done</button></div></ProtoModal>}
-      {done && <DoneDialog waffle={waffle} orderId={done.orderId} queue={done.queue} changeCents={done.change} totalCents={done.total} onClose={() => setDone(null)} />}
+      {done && <DoneDialog waffle={waffle} orderId={done.orderId} queue={done.queue ?? orders.find((x) => x.orderId === done.orderId)?.queueNumber} changeCents={done.change} totalCents={done.total} onClose={() => setDone(null)} />}
       {noteFor && (() => {
         const line = noteFor.scope === "line" ? bag.find((b) => b.key === noteFor.key) : undefined;
         if (noteFor.scope === "line" && !line) return null;

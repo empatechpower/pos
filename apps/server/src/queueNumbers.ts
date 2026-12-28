@@ -1,4 +1,4 @@
-import { QUEUE_STYLES, collectionNumber, type QueueStyle } from "@pos/core";
+import { QUEUE_STYLES, collectionNumber, runningNumber, type QueueStyle } from "@pos/core";
 import type { Db } from "./db/pool.js";
 
 /**
@@ -42,16 +42,16 @@ export class QueueNumbers {
     return new Set(r.rows.map((x) => x.q as string));
   }
 
-  /** 101, 102… for the outlet, restarting each day (Singapore). Atomic in the database. */
+  /** 001, 002… 999 and round again, for the outlet, restarting each day (Singapore). Atomic in the database. */
   private async running(outletId: string): Promise<string> {
     const day = singaporeDay();
-    if (!this.db) { const k = `${outletId}:${day}`, n = (this.memory.get(k) ?? 0) + 1; this.memory.set(k, n); return String(100 + n); }
+    if (!this.db) { const k = `${outletId}:${day}`, n = (this.memory.get(k) ?? 0) + 1; this.memory.set(k, n); return runningNumber(n); }
     const r = await this.db.query(
       `INSERT INTO counters (merchant_id, name, day, value) VALUES ($1,$2,$3,1)
        ON CONFLICT (merchant_id, name, day) DO UPDATE SET value = counters.value + 1 RETURNING value`,
       [this.merchantId, `queue:${outletId}`, day],
     );
-    return String(100 + Number(r.rows[0].value));
+    return runningNumber(Number(r.rows[0].value));
   }
 
   /**
@@ -72,12 +72,12 @@ export class QueueNumbers {
   /**
    * The next number for an order at this outlet. Phone style: the last 3 digits, with A, B… while another order in progress holds them;
    * a customer who gave no phone number gets the running number. A running number that an order in progress already shows (a phone
-   * number can end in 101) is passed over. Call inside serially().
+   * number can end in 101, and after 999 the count comes round again) is passed over. Call inside serially().
    */
   async next(outletId: string, phone: string | undefined): Promise<string> {
     const taken = await this.taken(outletId);
     if ((await this.style(outletId)) === "phone") { const n = collectionNumber(phone, taken); if (n) return n; }
-    for (let i = 0; i < 50; i++) { const n = await this.running(outletId); if (!taken.has(n)) return n; }
+    for (let i = 0; i < 999; i++) { const n = await this.running(outletId); if (!taken.has(n)) return n; }
     return this.running(outletId);
   }
 }

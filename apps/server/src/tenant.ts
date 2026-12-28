@@ -10,6 +10,8 @@ export interface Outlet { id: string; name: string; franchiseId: string | null; 
   prepMinutes: number | null;
   /** How customers' orders are numbered here: a running number, or the end of the phone number. null = not set (running). */
   queueStyle?: "running" | "phone" | null;
+  /** Each till puts its own letter in front of its queue numbers (A001). Off unless asked for. */
+  queuePrefix?: boolean;
   /** Where the outlet is. Both or neither; with them, customers can sort outlets by distance. */
   latitude: number | null;
   longitude: number | null;
@@ -38,6 +40,7 @@ const toOutlet = (r: Record<string, unknown>): Outlet => ({
   serviceMode: r.service_mode === "qsr" || r.service_mode === "tsr" || r.service_mode === "retail" ? r.service_mode : null,
   prepMinutes: r.prep_minutes === null || r.prep_minutes === undefined ? null : Number(r.prep_minutes),
   queueStyle: r.queue_style === "running" || r.queue_style === "phone" ? r.queue_style : null,
+  queuePrefix: r.queue_prefix === true,
   latitude: r.latitude === null || r.latitude === undefined ? null : Number(r.latitude),
   longitude: r.longitude === null || r.longitude === undefined ? null : Number(r.longitude),
   country: typeof r.country === "string" && r.country ? r.country : "SG",
@@ -96,4 +99,9 @@ export const outletAllowed = (visible: string[] | null, outletId: string): boole
 /** How this outlet numbers customers' orders (queueNumbers.ts). null puts it back to the default. */
 export async function setOutletQueueStyle(db: Db, merchantId: string, id: string, style: "running" | "phone" | null): Promise<void> {
   await db.query("UPDATE outlets SET queue_style=$3 WHERE merchant_id=$1 AND id=$2", [merchantId, id, style]);
+}
+
+/** Whether this outlet's tills put their own letter in front of their queue numbers. */
+export async function setOutletQueuePrefix(db: Db, merchantId: string, id: string, on: boolean): Promise<void> {
+  await db.query("UPDATE outlets SET queue_prefix=$3 WHERE merchant_id=$1 AND id=$2", [merchantId, id, on]);
 }
