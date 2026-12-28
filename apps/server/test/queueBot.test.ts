@@ -2,7 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { Db } from "../src/db/pool.js";
 import { MerchantQueue, buildQueueApp, queueDay, referenceOf } from "../src/merchantQueue.js";
-import { HELP, LIMIT, T0, T1, T4, T5, T6, T7, TEXT_ONLY, TEXT_OR_VOICE, VOICE_NOT_TAKEN, VOICE_TOO_LONG, ANSWER_WINDOW_MS, FAULT, proposalText, queueBotSettings, registerQueueBot, type TgCall, PREPARING } from "../src/queueBot.js";
+import { HELP, LIMIT, T0, T1, T4, T5, T6, T7, TEXT_ONLY, TEXT_OR_VOICE, VOICE_NOT_TAKEN, VOICE_TOO_LONG, ANSWER_WINDOW_MS, FAULT, PICKED_UP, WAIT_ALERT_MS, WATCHER_BACK, WATCHER_SILENT_MS, proposalText, queueBotSettings, registerQueueBot, type TgCall, PREPARING } from "../src/queueBot.js";
 import { startTestDb } from "./pg.js";
 
 /**
@@ -512,7 +512,8 @@ describe("brief v1.3: every request is categorised, and a high-risk one is alert
     const usual = app;
     app = live;
     const settle = () => new Promise((r) => setTimeout(r, 200));
-    const alerts = () => said.filter((x) => x.chat_id === ADMIN);
+    // Only the high-risk alerts: the admin channel is also told of requests earlier tests left unclaimed (brief 17).
+    const alerts = () => said.filter((x) => x.chat_id === ADMIN && x.text.startsWith("High-risk request"));
     try {
       expect(await telegram(message(OWNER, "Set the price of Chicken Rice to $0", { message_id: 9201 }))).toBe(200);
       const id = (await requests()).at(-1)!.request_id as string;
@@ -794,5 +795,95 @@ describe("questions never block the chat, and our own failures reach us (brief 7
       expect(said.filter((x) => x.chat_id === ADMIN)).toEqual([]);
       expect(await lookForResults()).toBe(0);
     } finally { app = usual; lookForResults = usualLook; await live.close(); }
+  });
+});
+
+describe("a request the agent does not pick up is made visible to us (brief 17)", () => {
+  it("after 3 minutes unclaimed the admin channel is told once, told when it is picked up, and told again for the wait after Confirm; the merchant hears nothing of it", async () => {
+    const ADMIN = -1005550001111;
+    const usual = app, usualLook = lookForResults;
+    let waitingLook: () => Promise<number> = async () => 0;
+    const live = await buildQueueApp({ queue, tokens: { bot: BOT, agent: AGENT }, before: (x) => { const b = registerQueueBot(x, { db, queue, botToken: BOT, secret: SECRET, send, now: () => new Date(clock), everyMs: 0, atOnce: false, progress: false, adminChat: ADMIN }); lookForResults = b.deliverPending; waitingLook = b.alertWaiting; } });
+    await live.ready();
+    app = live;
+    try {
+      // Whatever earlier tests left waiting is told of first, so only this request is counted below.
+      await waitingLook();
+      const { id } = await asks(OWNER, "Show the Service Fee button on the till");
+      const r = await ref(id);
+      const ours = () => said.filter((x) => x.chat_id === ADMIN).map((x) => x.text).filter((t) => t.includes(id));
+      clock += WAIT_ALERT_MS - 10_000;
+      await waitingLook();
+      expect(ours()).toEqual([]); // not yet
+      clock += 20_000;
+      await waitingLook();
+      expect(ours()).toHaveLength(1);
+      for (const part of [`Not picked up for 3 min: ${r} (${id})`, "Queue Test Cafe (TEST-MERCHANT-01)", "for its answer", "Nothing is lost"]) expect(ours()[0]).toContain(part);
+      clock += 60_000;
+      await waitingLook();
+      expect(ours()).toHaveLength(1); // once per wait
+      const token = await claimOf(id);
+      await waitingLook();
+      expect(ours()).toEqual([ours()[0], PICKED_UP({ request_id: id, reference: r })]);
+      // The wait after Confirm is a wait of its own.
+      await agent(`/queue/requests/${id}/proposal`, { claim_token: token, proposal: PROPOSAL });
+      await queue.decision(id, { decision: "confirmed", telegram_user_id: OWNER });
+      clock += WAIT_ALERT_MS + 5_000;
+      await waitingLook();
+      expect(ours()).toHaveLength(3);
+      expect(ours()[2]).toContain("for the confirmed change to be made");
+      await claimOf(id);
+      await waitingLook(); await waitingLook();
+      expect(ours()).toHaveLength(4);
+      expect(said.filter((x) => x.chat_id === OWNER).some((x) => /picked|Muse|agent/i.test(x.text))).toBe(false);
+    } finally { app = usual; lookForResults = usualLook; await live.close(); }
+  });
+});
+
+describe("the watcher's heartbeat (TengSern, 27 Dec 2026)", () => {
+  it("no check-in for 2 minutes is told to the admin channel once, and once more when the watcher is back; a check-in in time says nothing", async () => {
+    const ADMIN = -1005550002222, SEG = "Hb7".repeat(16), WATCH = `/queue/watcher-revision/${SEG}`;
+    let watcherLook: () => Promise<number> = async () => 0;
+    const live = await buildQueueApp({ queue, tokens: { bot: BOT, agent: AGENT }, watchSegment: SEG, watchKeepMs: 0, before: (x) => { watcherLook = registerQueueBot(x, { db, queue, botToken: BOT, secret: SECRET, send, now: () => new Date(clock), everyMs: 0, atOnce: false, progress: false, adminChat: ADMIN, watcher: true }).alertWatcher; } });
+    await live.ready();
+    try {
+      const ours = () => said.filter((x) => x.chat_id === ADMIN).map((x) => x.text);
+      const checkIn = async () => expect((await live.inject({ method: "GET", url: WATCH })).statusCode).toBe(200);
+      // Checking in every 10 seconds: nothing is said, however long it goes on.
+      for (let i = 0; i < 30; i++) { clock += 10_000; await checkIn(); await watcherLook(); }
+      expect(ours()).toEqual([]);
+      // A wrong address is no check-in.
+      clock += WATCHER_SILENT_MS - 10_000;
+      await watcherLook();
+      expect(ours()).toEqual([]);
+      expect((await live.inject({ method: "GET", url: `${WATCH}x` })).statusCode).toBe(401);
+      clock += 10_000;
+      await watcherLook();
+      expect(ours()).toHaveLength(1);
+      expect(ours()[0]).toContain("Muse watcher: no check-in for 2 min");
+      expect(ours()[0]).toContain("Nothing is lost. Waiting now: ");
+      clock += 18 * 60_000;
+      await watcherLook();
+      expect(ours()).toHaveLength(1); // once per silence
+      const last = clock - 20 * 60_000;
+      await checkIn();
+      await watcherLook();
+      expect(ours()).toEqual([ours()[0], WATCHER_BACK(new Date(last), new Date(clock))]);
+      expect(ours()[1]).toContain("after 20 min of silence");
+      await watcherLook();
+      expect(ours()).toHaveLength(2);
+      // A second silence is told of again.
+      clock += WATCHER_SILENT_MS;
+      await watcherLook();
+      expect(ours()).toHaveLength(3);
+    } finally { await live.close(); }
+  });
+  it("says nothing when the watcher's address is not served", async () => {
+    const ADMIN = -1005550003333;
+    let watcherLook: () => Promise<number> = async () => 0;
+    const live = await buildQueueApp({ queue, tokens: { bot: BOT, agent: AGENT }, before: (x) => { watcherLook = registerQueueBot(x, { db, queue, botToken: BOT, secret: SECRET, send, now: () => new Date(clock), everyMs: 0, atOnce: false, progress: false, adminChat: ADMIN }).alertWatcher; } });
+    await live.ready();
+    try { clock += 10 * WATCHER_SILENT_MS; expect(await watcherLook()).toBe(0); expect(said.filter((x) => x.chat_id === ADMIN)).toEqual([]); }
+    finally { await live.close(); }
   });
 });

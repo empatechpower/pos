@@ -1,7 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import type { Db } from "./db/pool.js";
-import { QUEUE_DAY_ZONE, VOICE_MAX_BYTES, VOICE_MAX_SECONDS, type MerchantQueue, type QueueEntry } from "./merchantQueue.js";
+import { QUEUE_DAY_ZONE, VOICE_MAX_BYTES, VOICE_MAX_SECONDS, WATCH_PREFIX, type MerchantQueue, type QueueEntry } from "./merchantQueue.js";
 
 /**
  * The Telegram side of the merchant queue (Developer Brief v1, sections 6.2, 7 and 11): the bot service.
@@ -112,6 +112,31 @@ export const FAULT = (e: QueueEntry, merchantName?: string) => [
   `Failed in the ${e.phase} pass${e.type === "change_request" && e.phase === "execute" ? ": the change may be partly made, please check the shop" : ""}, after ${e.attempts} attempt${e.attempts === 1 ? "" : "s"}.`,
   "The merchant was told it is a problem on our side.",
 ].join("\n").slice(0, 3900);
+/**
+ * How long a request may wait to be picked up before TengSern and CJ are told (brief 17: a stuck request must be visible to them).
+ * The agent normally claims within about 20 seconds; minutes of nothing means its machine is down or not waking.
+ */
+export const WAIT_ALERT_MS = 3 * 60_000;
+const clockOf = (at: Date) => new Intl.DateTimeFormat("en-GB", { timeZone: QUEUE_DAY_ZONE, hour: "2-digit", minute: "2-digit", hour12: false }).format(at);
+export const WAITING = (r: { request_id: string; reference?: string | null; merchant_id: string; merchant_name?: string; phase: string; queued_at: Date }, now: Date) => [
+  `Not picked up for ${Math.floor((now.getTime() - r.queued_at.getTime()) / 60_000)} min: ${refOf(r)}${r.reference ? ` (${r.request_id})` : ""}`,
+  `Merchant: ${r.merchant_name ? `${r.merchant_name} (${r.merchant_id})` : r.merchant_id}`,
+  `Waiting since ${clockOf(r.queued_at)} (Singapore) ${r.phase === "execute" ? "for the confirmed change to be made" : "for its answer"}.`,
+  "The agent has not claimed it. Please check that Muse is up. Nothing is lost: it is worked as soon as the agent wakes.",
+].join("\n");
+export const PICKED_UP = (r: { request_id: string; reference?: string | null }) => `Picked up now: ${refOf(r)}${r.reference ? ` (${r.request_id})` : ""}.`;
+/**
+ * The watcher's heartbeat (TengSern, 27 Dec 2026): the agent's watcher asks for the queue's number every 10 seconds, so each ask is a
+ * check-in. No check-in for this long means its machine is down or being replaced, and TengSern and CJ are told at once, whether or
+ * not a request is waiting.
+ */
+export const WATCHER_SILENT_MS = 2 * 60_000;
+const minutes = (ms: number) => Math.max(1, Math.round(ms / 60_000));
+export const WATCHER_SILENT = (last: Date, now: Date, waiting: number) => [
+  `Muse watcher: no check-in for ${minutes(now.getTime() - last.getTime())} min (last at ${clockOf(last)} Singapore).`,
+  `Requests are not picked up until it is back. Nothing is lost. Waiting now: ${waiting}.`,
+].join("\n");
+export const WATCHER_BACK = (last: Date, back: Date) => `Muse watcher is back: checked in at ${clockOf(back)} Singapore, after ${minutes(back.getTime() - last.getTime())} min of silence.`;
 /**
  * T8. The agent's plain reason is passed on as it is. When the queue itself gave up (the agent never finished), or the agent marks
  * the failure as ours (error "our_side"), it is a problem on our side and is said so in the addendum's own words. "Nothing was changed" is said only where that is certain: a change that had not been confirmed yet.
@@ -372,7 +397,35 @@ export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePe
     }
     return n;
   }
-  return { handleUpdate, deliverPending, showWorking, sayPreparing, alertPending };
+  /**
+   * Tells the admin channel of each request the agent has not picked up for WAIT_ALERT_MS, once per wait (a new request, a Confirm and
+   * a follow-up each start a wait of their own), and once more when it is picked up. Nothing is said to the merchant.
+   */
+  async function alertWaiting(): Promise<number> {
+    if (!d.adminChat) return 0;
+    const now = d.now();
+    let n = 0;
+    // The wait is known by the second it began, so a later wait of the same request is told of again.
+    const waiting = (await d.db.query(
+      `SELECT q.request_id, q.reference, q.merchant_id, q.phase, q.queued_at, m.display_name AS merchant_name, floor(extract(epoch FROM q.queued_at))::int AS mark
+       FROM mq_requests q JOIN mq_merchants m ON m.merchant_id = q.merchant_id
+       WHERE q.status='queued' AND q.queued_at <= $1 AND q.queued_at > $2 ORDER BY q.queued_at LIMIT 20`, [new Date(now.getTime() - WAIT_ALERT_MS), new Date(now.getTime() - 24 * 3_600_000)])).rows;
+    for (const r of waiting) {
+      if (await sent(r.request_id as string, "waiting", Number(r.mark))) continue;
+      await record(r.request_id as string, "waiting", Number(r.mark), d.adminChat, await say(d.adminChat, WAITING({ ...r, queued_at: new Date(r.queued_at as string) } as Parameters<typeof WAITING>[0], now)));
+      n++;
+    }
+    const picked = (await d.db.query(
+      `SELECT b.request_id, b.seq, q.reference FROM mq_bot_messages b JOIN mq_requests q ON q.request_id = b.request_id
+       WHERE b.kind='waiting' AND (q.status <> 'queued' OR floor(extract(epoch FROM q.queued_at))::int <> b.seq)
+         AND NOT EXISTS (SELECT 1 FROM mq_bot_messages p WHERE p.request_id = b.request_id AND p.kind='picked' AND p.seq = b.seq) LIMIT 20`)).rows;
+    for (const r of picked) {
+      await record(r.request_id as string, "picked", Number(r.seq), d.adminChat, await say(d.adminChat, PICKED_UP(r as { request_id: string; reference: string | null })));
+      n++;
+    }
+    return n;
+  }
+  return { handleUpdate, deliverPending, showWorking, sayPreparing, alertPending, alertWaiting };
 }
 
 /** The test bot's own settings. Both are needed; with neither, there is no bot and the queue's API runs without one. */
@@ -406,7 +459,7 @@ export const telegramVoice = (token: string, call: TgCall): VoiceFetch => async 
 };
 
 /** The address Telegram sends the bot's messages to, added to the queue's application. Telegram proves itself with the secret it was given. */
-export function registerQueueBot(app: FastifyInstance, o: { db: Db; queue: MerchantQueue; botToken: string; secret: string; send: TgCall; now?: () => Date; /** How often results are looked for; 0 for never (tests look by hand). */ everyMs?: number; /** Given, voice notes are taken. */ voice?: VoiceFetch; /** The admin channel for high-risk alerts. */ adminChat?: number | null; /** While a request has no answer: show "typing…". On unless the rounds are off. */ progress?: boolean; /** Also say "preparing your answer…" when the agent picks a request up. Off unless asked for: brief v1.3, 11.2 has the bot say nothing between the acknowledgement and the answer, so this waits for TengSern's word (QUEUE_PREPARING_LINE=on). */ preparing?: boolean; /** Look at once when the agent writes a proposal or a result, without waiting for the next round. On unless the rounds are off. */ atOnce?: boolean }): { deliverPending: () => Promise<number>; showWorking: () => Promise<void>; sayPreparing: () => Promise<void>; alertPending: () => Promise<number> } {
+export function registerQueueBot(app: FastifyInstance, o: { db: Db; queue: MerchantQueue; botToken: string; secret: string; send: TgCall; now?: () => Date; /** How often results are looked for; 0 for never (tests look by hand). */ everyMs?: number; /** Given, voice notes are taken. */ voice?: VoiceFetch; /** The admin channel for high-risk alerts. */ adminChat?: number | null; /** While a request has no answer: show "typing…". On unless the rounds are off. */ progress?: boolean; /** Also say "preparing your answer…" when the agent picks a request up. Off unless asked for: brief v1.3, 11.2 has the bot say nothing between the acknowledgement and the answer, so this waits for TengSern's word (QUEUE_PREPARING_LINE=on). */ preparing?: boolean; /** Look at once when the agent writes a proposal or a result, without waiting for the next round. On unless the rounds are off. */ atOnce?: boolean; /** The watcher's address is served, so its silence is told to the admin channel (WATCHER_SILENT_MS). */ watcher?: boolean }): { deliverPending: () => Promise<number>; showWorking: () => Promise<void>; sayPreparing: () => Promise<void>; alertPending: () => Promise<number>; alertWaiting: () => Promise<number>; alertWatcher: () => Promise<number> } {
   const api: QueueCall = async (method, path, body) => {
     const r = await app.inject({ method, url: path, headers: { authorization: `Bearer ${o.botToken}`, ...(body ? { "content-type": "application/json" } : {}) }, payload: body ? JSON.stringify(body) : undefined });
     let json: unknown = null;
@@ -414,6 +467,29 @@ export function registerQueueBot(app: FastifyInstance, o: { db: Db; queue: Merch
     return { status: r.statusCode, json };
   };
   const bot = createQueueBot({ api, send: o.send, db: o.db, ratePerHour: o.queue.rules.ratePerHour, now: o.now ?? (() => new Date()), voice: o.voice, adminChat: o.adminChat ?? null });
+  // The watcher's heartbeat. Each answered ask for the queue's number is a check-in. This server's own start counts as one, so a
+  // deploy does not raise a false alarm; the times are kept in memory, so after a restart during a silence it is told of once more.
+  const clockNow = o.now ?? (() => new Date());
+  let seen = clockNow().getTime(), silentSince: number | null = null;
+  async function alertWatcher(): Promise<number> {
+    if (!o.watcher || !o.adminChat) return 0;
+    const tell = async (text: string) => { const r = await o.send("sendMessage", { chat_id: o.adminChat, text, link_preview_options: { is_disabled: true } }); if (!r.ok) throw new Error(`Telegram did not take the message: ${r.description ?? "no answer"}`); };
+    const now = clockNow().getTime();
+    if (silentSince === null && now - seen >= WATCHER_SILENT_MS) {
+      const last = seen;
+      const waiting = Number((await o.db.query("SELECT count(*)::int AS n FROM mq_requests WHERE status='queued'")).rows[0]?.n ?? 0);
+      await tell(WATCHER_SILENT(new Date(last), new Date(now), waiting));
+      silentSince = last;
+      return 1;
+    }
+    if (silentSince !== null && seen > silentSince) {
+      const last = silentSince, back = seen;
+      await tell(WATCHER_BACK(new Date(last), new Date(back)));
+      if (silentSince === last) silentSince = null;
+      return 1;
+    }
+    return 0;
+  }
   // The bot's own look for results, every 10 seconds (brief 10.5): cheap, local, and what makes a reply prompt once a result exists.
   // One look at a time: a look asked for while another is running is made straight after it, so nothing is sent twice.
   const every = o.everyMs ?? 10_000;
@@ -421,7 +497,7 @@ export function registerQueueBot(app: FastifyInstance, o: { db: Db; queue: Merch
   const look = async (): Promise<void> => {
     if (looking) { again = true; return; }
     looking = true;
-    try { do { again = false; await bot.alertPending().catch((e) => console.error(`[queue bot] alerts not sent yet: ${(e as Error).message}`)); await bot.deliverPending(); } while (again); }
+    try { do { again = false; await bot.alertPending().catch((e) => console.error(`[queue bot] alerts not sent yet: ${(e as Error).message}`)); await bot.alertWaiting().catch((e) => console.error(`[queue bot] waiting notice not sent yet: ${(e as Error).message}`)); await alertWatcher().catch((e) => console.error(`[queue bot] watcher notice not sent yet: ${(e as Error).message}`)); await bot.deliverPending(); } while (again); }
     catch (e) { console.error(`[queue bot] look for results failed: ${(e as Error).message}`); }
     finally { looking = false; }
   };
@@ -429,6 +505,13 @@ export function registerQueueBot(app: FastifyInstance, o: { db: Db; queue: Merch
     const timer = setInterval(() => void look(), every);
     timer.unref();
     app.addHook("onClose", async () => clearInterval(timer));
+  }
+  if (o.watcher) {
+    app.addHook("onResponse", async (req, reply) => {
+      if (req.method !== "GET" || reply.statusCode !== 200 || !req.url.startsWith(WATCH_PREFIX)) return;
+      seen = clockNow().getTime();
+      if (silentSince !== null && every > 0) setImmediate(() => void look()); // it is back: say so now, not at the next round
+    });
   }
   // The merchant should not wait for the next round once the answer exists (TengSern, 24 Dec 2026): the moment the agent's proposal
   // or result is accepted, the bot looks. The 10-second round stays, and still delivers whatever this misses (Telegram down, a restart).
@@ -464,7 +547,7 @@ export function registerQueueBot(app: FastifyInstance, o: { db: Db; queue: Merch
       return reply.code(500).send({ error: "try_again" });
     }
   });
-  return { deliverPending: bot.deliverPending, showWorking: bot.showWorking, sayPreparing: bot.sayPreparing, alertPending: bot.alertPending };
+  return { deliverPending: bot.deliverPending, showWorking: bot.showWorking, sayPreparing: bot.sayPreparing, alertPending: bot.alertPending, alertWaiting: bot.alertWaiting, alertWatcher };
 }
 
 /** Tell Telegram where to send the test bot's messages, and what its commands are. Safe to repeat on every start. */
