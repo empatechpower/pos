@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import QRCode from "qrcode";
 import { atBase } from "../base";
-import { linePacks, readableOnWhite, ownUnits, packCents, packUnits, bySubcategory, subcategoryKey, cleanNote, defaultSelection, formatMoney, hasBuilder, menuFor, priceBuild, priceRange, quoteOrder, readableOn, resolveOptions, type BuildInput, type BusinessConfig, type Catalog, type ChosenOptionInput, type MenuEntry } from "@pos/core";
+import { orderLabel, linePacks, readableOnWhite, ownUnits, packCents, packUnits, bySubcategory, subcategoryKey, cleanNote, defaultSelection, formatMoney, hasBuilder, menuFor, priceBuild, priceRange, quoteOrder, readableOn, resolveOptions, type BuildInput, type BusinessConfig, type Catalog, type ChosenOptionInput, type MenuEntry } from "@pos/core";
 import { OptionSheet } from "./OptionSheet";
 import { BuilderSheet } from "./BuilderSheet";
 import { RollMoney } from "./RollMoney";
@@ -698,7 +698,7 @@ function KioskSession({ info, catalog, config }: { info: Info; catalog: Catalog;
         <p className="k-sub">{paid ? tx("Your order is being prepared. Listen out for your number at the counter.") : tx("Your order is in. Please pay at the counter and listen for your number.")}</p>
         {v && (v.queueNumber
           ? <div className="k-number"><small>{tx("Collection number")}</small><b>{v.queueNumber}</b></div>
-          : <div className="k-number"><small>{tx("Show this to the cashier. Your number is on your receipt after you pay.")}</small><b>#{v.orderId.slice(0, 6).toUpperCase()}</b></div>)}
+          : <div className="k-number"><small>{tx("Show this to the cashier. Your number is on your receipt after you pay.")}</small><b>{orderLabel(v)}</b></div>)}
         {v && (
           <ul className="k-receipt">
             {v.items.map((i, n) => <li key={n}><span>{i.name} × {i.qty}</span><span>{formatMoney(i.unitCents * i.qty)}</span></li>)}

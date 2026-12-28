@@ -68,6 +68,7 @@ export function OrderDetails({ order: o, config }: { order: OrderState; config: 
         {row("Date", dateOf(o.openedAt))}
         {row("Reference ID", o.orderId.slice(0, 8))}
         {row("Queue number", o.queueNumber)}
+        {!o.queueNumber && row("Temporary number", o.tempNumber)}
         {row("Order Type", orderType(o))}
         {row("Storefront", o.source === "online" ? "Scan-to-Order" : "Counter")}
         {row("Channel", o.channelName)}

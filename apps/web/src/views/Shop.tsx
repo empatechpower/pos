@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { couponLines, readableOnWhite, linePacks, withOwn, withOwnParts, type ChosenOption, ownUnits, packCents, packUnits, upsellOffers, type UpsellOffer, bySubcategory, subcategoryKey, buildTicketLines, couponWorth, cleanNote, comboSaving, defaultSelection, formatMoney, hasBuilder, isCombo, menuFor, optionLines, priceBuild, priceRange, quoteOrder, readableOn, resolveOptions, type BuildInput, type BusinessConfig, type Catalog, type ChosenOptionInput, type MenuEntry, type ShopStatus } from "@pos/core";
+import { orderLabel, couponLines, readableOnWhite, linePacks, withOwn, withOwnParts, type ChosenOption, ownUnits, packCents, packUnits, upsellOffers, type UpsellOffer, bySubcategory, subcategoryKey, buildTicketLines, couponWorth, cleanNote, comboSaving, defaultSelection, formatMoney, hasBuilder, isCombo, menuFor, optionLines, priceBuild, priceRange, quoteOrder, readableOn, resolveOptions, type BuildInput, type BusinessConfig, type Catalog, type ChosenOptionInput, type MenuEntry, type ShopStatus } from "@pos/core";
 import { OptionSheet } from "./OptionSheet";
 import { BuilderSheet } from "./BuilderSheet";
 import { RollMoney } from "./RollMoney";
@@ -42,6 +42,8 @@ export interface OrderView {
   orderId: string;
   /** Not there until the order is confirmed (paid). */
   queueNumber?: string;
+  /** The temporary number it has from the start (U-12). */
+  tempNumber?: string;
   status: ShopStatus;
   scheduledFor?: number;
   channelName?: string;
@@ -70,6 +72,8 @@ interface PastOrder {
   at: string;
   /** Not there until the order is confirmed (paid). */
   queueNumber?: string;
+  /** The temporary number it has from the start (U-12). */
+  tempNumber?: string;
   status: ShopStatus;
   scheduledFor?: number;
   channelName?: string;
@@ -1600,7 +1604,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
                 history.slice(0, 15).map((o) => (
                   <a key={o.orderId} className="acct-row" href={`/shop/order/${o.orderId}`}>
                     <span className="aic"><Icon name="bell" size={21} /></span>
-                    <span className="at">{o.queueNumber ?? `#${o.orderId.slice(0, 6).toUpperCase()}`} — {STATUS_TEXT[o.status].title.split(":")[0]}<span className="ad">{o.channelName ?? tx("Order")}{o.spot ? ` · ${spotLabel(o.spot)}` : ""} · {tx(o.itemCount === 1 ? "{n} item" : "{n} items", { n: o.itemCount })}</span></span>
+                    <span className="at">{orderLabel(o)} — {STATUS_TEXT[o.status].title.split(":")[0]}<span className="ad">{o.channelName ?? tx("Order")}{o.spot ? ` · ${spotLabel(o.spot)}` : ""} · {tx(o.itemCount === 1 ? "{n} item" : "{n} items", { n: o.itemCount })}</span></span>
                     <span className="ad" style={{ flex: "none" }}>{new Date(o.at).toLocaleDateString()}</span>
                   </a>
                 ))
@@ -1719,7 +1723,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
                 history.map((o) => (
                   <a key={o.orderId} className="acct-row" href={`/shop/order/${o.orderId}`}>
                     <span className="aic"><Icon name="ticket" size={21} /></span>
-                    <span className="at">{o.queueNumber ?? `#${o.orderId.slice(0, 6).toUpperCase()}`} — {o.channelName ?? tx("Order")}{o.spot ? ` · ${spotLabel(o.spot)}` : ""}<span className="ad">{STATUS_TEXT[o.status].title.split(":")[0]} · {new Date(o.at).toLocaleDateString()} · {tx(o.itemCount === 1 ? "{n} item" : "{n} items", { n: o.itemCount })}</span></span>
+                    <span className="at">{orderLabel(o)} — {o.channelName ?? tx("Order")}{o.spot ? ` · ${spotLabel(o.spot)}` : ""}<span className="ad">{STATUS_TEXT[o.status].title.split(":")[0]} · {new Date(o.at).toLocaleDateString()} · {tx(o.itemCount === 1 ? "{n} item" : "{n} items", { n: o.itemCount })}</span></span>
                     <span className="v" style={{ fontWeight: 700 }}>{formatMoney(o.totalCents)}</span>
                   </a>
                 ))
@@ -2526,11 +2530,11 @@ function Status({ orderId, info }: { orderId: string; info: Info }) {
         <p className="e2e-sub" style={{ marginTop: 2 }}>{cancelled ? tx("Order cancelled") : paid ? "Payment successful" : o.payBy ? tx("Waiting for your payment") : tx("Order sent")}</p>
         {cancelled && (o.paidCents > 0 || !!o.refundedCents || !!o.refundDue) && <p className="e2e-sub" style={{ marginTop: 0 }}>{o.refundDue ? tx("The shop will refund your payment.") : tx("Payment refunded")}</p>}
         {/* The number is given once the order is confirmed (after payment), never before (TengSern, 28 Dec 2026). Until then the customer has a reference to show the cashier. */}
-        <div className="status-coll-label">{o.queueNumber ? (o.spot ? tx("Order number") : t("collectionNo", "Collection number")) : tx("Order reference")}</div>
+        <div className="status-coll-label">{o.queueNumber ? (o.spot ? tx("Order number") : t("collectionNo", "Collection number")) : tx("Temporary number")}</div>
         {o.queueNumber
           ? <div className="status-headline" aria-label={tx("Your number is {n}", { n: o.queueNumber })}>{o.queueNumber}</div>
-          : <div className="status-headline" style={{ fontSize: "2rem" }}>#{o.orderId.slice(0, 6).toUpperCase()}</div>}
-        {!cancelled && <p className="status-coll-hint">{o.spot ? tx("We bring your order to {t}.", { t: spotLabel(o.spot) }) : o.queueNumber ? `Your collection number is ${o.queueNumber} — watch for it on the counter screen` : tx("Your collection number appears here once your payment is received.")}</p>}
+          : <div className="status-headline" style={{ fontSize: "2rem" }}>{orderLabel(o)}</div>}
+        {!cancelled && <p className="status-coll-hint">{o.spot ? tx("We bring your order to {t}.", { t: spotLabel(o.spot) }) : o.queueNumber ? `Your collection number is ${o.queueNumber} — watch for it on the counter screen` : tx("This is a temporary number to show the cashier. Your collection number appears here once your payment is received.")}</p>}
         <div className="status-order-row">
           <span className="status-order-line">{tx("Order")} <span className="status-id">{o.orderId}</span></span>
           <button className="copy-id-btn" onClick={(e) => void copyOrderId(o.orderId, e.currentTarget.closest(".status-order-row")?.querySelector(".status-id") ?? null)}><Icon name="ticket" size={15} />{copied ? "ORDER ID copied" : copyFailed ? tx("Long-press to copy") : "Copy ORDER ID"}</button>

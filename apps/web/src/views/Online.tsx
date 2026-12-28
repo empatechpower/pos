@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { askConfirm } from "../proto/confirm";
-import { awaitingOnlinePayment, formatMoney, newId, lineChoiceLines, hasPack, packNotes, orderTotals, confirmedPaid, type BusinessConfig } from "@pos/core";
+import { orderLabel, awaitingOnlinePayment, formatMoney, newId, lineChoiceLines, hasPack, packNotes, orderTotals, confirmedPaid, type BusinessConfig } from "@pos/core";
 import { staffFetch, useStaff } from "../auth";
 import { record, deviceId } from "../db";
 import { useOrders } from "../hooks";
@@ -84,7 +84,7 @@ export function Online({ config, online }: { config: BusinessConfig; online: boo
       <div key={o.orderId}>
       <div className="tab online">
         <div>
-          <b>{o.queueNumber ?? `#${o.orderId.slice(0, 6).toUpperCase()}`}</b> <span className="muted">· {o.channelName}{o.spot ? ` · ${o.spot}` : ""} · {timeOf(o.openedAt)} · {formatMoney(t)}</span>
+          <b>{orderLabel(o)}</b> <span className="muted">· {o.channelName}{o.spot ? ` · ${o.spot}` : ""} · {timeOf(o.openedAt)} · {formatMoney(t)}</span>
           <div>{o.customerName ?? "No name"}{o.customerPhone ? ` · ${o.customerPhone}` : ""}</div>
           <PrintBadge s={printState[o.orderId]} onReprint={() => void reprint(o.orderId)} />
           <div className="muted">{o.lines.filter((l) => l.qty > 0).map((l) => `${l.qty} × ${l.name}${l.options?.length || l.build ? ` (${lineChoiceLines(l).join(", ")})` : ""}${hasPack(l) ? ` [${packNotes(l).join(" · ")}]` : ""}`).join(", ")}</div>
@@ -130,7 +130,7 @@ export function Online({ config, online }: { config: BusinessConfig; online: boo
         return (
           <div className="tab online" key={o.orderId}>
             <div>
-              <b>{o.queueNumber ?? `#${o.orderId.slice(0, 6).toUpperCase()}`}</b> <span className="muted">· {o.channelName}{o.spot ? ` · ${o.spot}` : ""} · {timeOf(o.openedAt)} · {formatMoney(t)}</span>
+              <b>{orderLabel(o)}</b> <span className="muted">· {o.channelName}{o.spot ? ` · ${o.spot}` : ""} · {timeOf(o.openedAt)} · {formatMoney(t)}</span>
               <div><strong>{got > 0 ? `${formatMoney(t - got)} not paid` : "Not paid"}</strong> <span className="muted">· {o.payOnline!.until > Date.now() ? `pay by ${timeOf(o.payOnline!.until)}` : got > 0 ? "time is over: take the rest at the counter, or turn it down and refund" : "time is over, being cancelled"}</span></div>
               <div className="muted">{o.lines.filter((l) => l.qty > 0).map((l) => `${l.qty} × ${l.name}`).join(", ")}</div>
             </div>

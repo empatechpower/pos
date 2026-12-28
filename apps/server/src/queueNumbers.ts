@@ -55,6 +55,21 @@ export class QueueNumbers {
   }
 
   /**
+   * A temporary number for an order that was just created: U-1, U-2… for the outlet, restarting each day. It is only for finding the
+   * order before it is paid, so every order takes one, and it has nothing to do with the kitchen's sequence.
+   */
+  async temp(outletId: string): Promise<string> {
+    const day = singaporeDay();
+    if (!this.db) { const k = `temp:${outletId}:${day}`, n = (this.memory.get(k) ?? 0) + 1; this.memory.set(k, n); return `U-${n}`; }
+    const r = await this.db.query(
+      `INSERT INTO counters (merchant_id, name, day, value) VALUES ($1,$2,$3,1)
+       ON CONFLICT (merchant_id, name, day) DO UPDATE SET value = counters.value + 1 RETURNING value`,
+      [this.merchantId, `temp:${outletId}`, day],
+    );
+    return `U-${Number(r.rows[0].value)}`;
+  }
+
+  /**
    * The next number for an order at this outlet. Phone style: the last 3 digits, with A, B… while another order in progress holds them;
    * a customer who gave no phone number gets the running number. A running number that an order in progress already shows (a phone
    * number can end in 101) is passed over. Call inside serially().

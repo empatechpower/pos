@@ -123,6 +123,17 @@ describe("placing an order", () => {
     expect(reduceOrder(abandoned.orderId, await events(abandoned.orderId))!.queueNumber).toBeUndefined();
   });
 
+  it("every order has a temporary number from the start (U-12), unlike any queue number, and keeps it once it has a queue number", async () => {
+    const a = (await order({ channelId: "take-away", items: [kaya()] })).json, b = (await order({ channelId: "take-away", items: [kaya()] })).json;
+    expect(a.tempNumber).toMatch(/^U-\d+$/);
+    expect(Number(b.tempNumber.slice(2))).toBe(Number(a.tempNumber.slice(2)) + 1);
+    expect(reduceOrder(a.orderId, await events(a.orderId))!).toMatchObject({ tempNumber: a.tempNumber });
+    expect((await call(`/api/shop/orders/${a.orderId}`)).json).toMatchObject({ tempNumber: a.tempNumber, status: "received" });
+    const queue = await confirmed(a.orderId);
+    expect(queue).toMatch(/^\d{3,}$/); // no hyphen, no U: the two cannot be mistaken
+    expect((await call(`/api/shop/orders/${a.orderId}`)).json).toMatchObject({ tempNumber: a.tempNumber, queueNumber: queue });
+  });
+
   it("phone style: the last 3 digits; a clash gets A, B; a freed number is reused; no phone number gets the running number", async () => {
     await styleOf("phone");
     try {

@@ -28,6 +28,7 @@ import type { EventStore } from "./store.js";
 import { loadOutletMenu, loadOutletScheduling, loadOutletWindows } from "./outletMenu.js";
 import { loadKiosk, loadSignin } from "./settings.js";
 import { listOutlets } from "./tenant.js";
+import { QueueNumbers } from "./queueNumbers.js";
 import { qlubOutlet, qlubPaymentStarted, qlubRedirectUrl, qlubRedirects } from "./qlub.js";
 import { createHash, randomBytes } from "node:crypto";
 
@@ -120,6 +121,7 @@ const clean = (s: unknown, max: number): string | undefined => {
 
 export function registerShop(app: FastifyInstance, d: ShopDeps) {
   const merchantId = d.config.businessId;
+  const tempNumbers = new QueueNumbers(d.db ?? undefined, merchantId);
   const env = d.env ?? process.env;
   const cfgOf = (outletId: string | null | undefined): BusinessConfig => d.configFor?.(outletId) ?? d.config;
   const integ: Integrations = d.integrations ?? { publicUrl: "" };
@@ -649,7 +651,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
         const o = reduceOrder(orderId, await d.store.eventsForOrder(orderId));
         if (!o) continue;
         const rules = await rulesOf(orderId);
-        out.push({ orderId, at, queueNumber: o.queueNumber, status: shopStatus(o, rules), channelName: o.channelName, spot: o.spot, itemCount: o.lines.reduce((n, l) => n + Math.max(0, l.qty), 0), totalCents: orderTotals(o, rules).total });
+        out.push({ orderId, at, queueNumber: o.queueNumber, tempNumber: o.tempNumber, status: shopStatus(o, rules), channelName: o.channelName, spot: o.spot, itemCount: o.lines.reduce((n, l) => n + Math.max(0, l.qty), 0), totalCents: orderTotals(o, rules).total });
       }
       return { orders: out };
     });
@@ -884,6 +886,8 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     out = await serially(async () => {
     // No queue number yet (TengSern, 28 Dec 2026): it is given when the order is confirmed, which for a customer's own order is after
     // payment (app.ts, giveQueueNumbers). An unpaid or abandoned order uses no number. A round on a tab never has one (Spec 11.2).
+    // What it has from the start is a temporary number (U-12), so the cashier can find it while it is unpaid.
+    const tempNumber = tabCtx ? undefined : await tempNumbers.temp(outlet.id);
     const ts = Date.now();
     // Credit first: if it is short, nothing else has been touched. Taken in one step that cannot go below zero.
     const creditCents = b.payWithCredit && member ? quote.priced.total : 0;
@@ -945,6 +949,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
         ...(tabCtx ? { onTab: true } : {}),
         ...(pickupAt !== undefined ? { scheduledFor: pickupAt, fireAt: pickupAt - (outlet.prepMinutes ?? 0) * 60_000 } : {}),
         spot: quote.channel.kind === "dine_in" && (outlet.mode === "tsr" || !outlet.chosen) ? table ?? clean(b.spot, 30)?.replace(/[^\w #-]/g, "") : undefined,
+        ...(tempNumber ? { tempNumber } : {}),
       }),
       // One discount slot on the order: the member's coupon, the typed code, or both (when the merchant allows) read as one line.
       ...(couponUsed || promoUsed ? [mk({ type: "CouponApplied", title: [couponUsed ? coupon!.title : "", promoUsed ? `Code ${promo!.promo.code}` : ""].filter(Boolean).join(" + "), amountCents: quote.priced.couponDiscount, minSpendCents: couponUsed ? coupon!.minSpendCents : 0 })] : []),
@@ -971,7 +976,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     if (pickupAt !== undefined) await d.db.query("INSERT INTO scheduled_orders (merchant_id, order_id, outlet_id, fire_at) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING", [merchantId, orderId, outlet.id, pickupAt - (outlet.prepMinutes ?? 0) * 60_000]);
     // Paid already (member credit, or nothing was due): the number was given as the order went in.
     const queueNumber = reduceOrder(orderId, await d.store.eventsForOrder(orderId))?.queueNumber;
-    return { orderId, orderKey: await issueOrderKey(orderId), ...(queueNumber ? { queueNumber } : {}), totalCents: quote.priced.total, pointsUsed, couponDiscountCents: quote.priced.couponDiscount, ...(promoUsed ? { promoCode: promo!.promo.code } : {}), ...(voucherUsed ? { voucherCode: voucherUsed.code, voucherDiscountCents: quote.priced.voucherDiscount } : {}), ...(tabCtx ? { tabId: tabCtx.tabId, round: roundNo } : {}), paidWithCreditCents: creditCents, creditBalanceCents: member ? await balanceOf(d.db, merchantId, member.id) : undefined, status: creditCents > 0 || nothingDue ? "queued" : "received" };
+    return { orderId, orderKey: await issueOrderKey(orderId), ...(queueNumber ? { queueNumber } : {}), ...(tempNumber ? { tempNumber } : {}), totalCents: quote.priced.total, pointsUsed, couponDiscountCents: quote.priced.couponDiscount, ...(promoUsed ? { promoCode: promo!.promo.code } : {}), ...(voucherUsed ? { voucherCode: voucherUsed.code, voucherDiscountCents: quote.priced.voucherDiscount } : {}), ...(tabCtx ? { tabId: tabCtx.tabId, round: roundNo } : {}), paidWithCreditCents: creditCents, creditBalanceCents: member ? await balanceOf(d.db, merchantId, member.id) : undefined, status: creditCents > 0 || nothingDue ? "queued" : "received" };
     });
     } catch (e) {
       await dropAttempt();
@@ -1275,6 +1280,7 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     return {
       orderId: order.orderId,
       queueNumber: order.queueNumber,
+      tempNumber: order.tempNumber,
       status: shopStatus(order, rules),
       scheduledFor: order.scheduledFor,
       // The menu's state at this order's outlet rides on the poll, so a screen that is already polling learns the menu moved.

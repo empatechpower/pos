@@ -65,7 +65,7 @@ function Transactions({ config }: { config: BusinessConfig }) {
   const shown = orders
     .filter((o) => o.lines.length)
     .filter((o) => (range === "today" ? dayKey(o.openedAt) === today : range === "yesterday" ? dayKey(o.openedAt) === yesterday : range === "week" ? o.openedAt >= weekAgo : true))
-    .filter((o) => !needle || `${o.queueNumber ?? ""} ${o.customerPhone ?? ""} ${o.customerName ?? ""} ${o.spot ?? ""}`.toLowerCase().includes(needle))
+    .filter((o) => !needle || `${o.queueNumber ?? ""} ${o.tempNumber ?? ""} ${o.customerPhone ?? ""} ${o.customerName ?? ""} ${o.spot ?? ""}`.toLowerCase().includes(needle))
     .sort((a, b) => b.openedAt - a.openedAt);
 
   const live = shown.filter((o) => o.stage !== "cancelled");
@@ -115,7 +115,7 @@ function Transactions({ config }: { config: BusinessConfig }) {
         return (
           <div className="tab" key={o.orderId}>
             <div>
-              <b>{o.queueNumber ?? "—"}</b> <span className="muted">· {range === "today" ? "" : `${dateOf(o.openedAt)} `}{timeOf(o.openedAt)} · {o.channelName ?? o.fulfilment}{o.spot ? ` · ${o.spot}` : ""} · {o.source === "online" ? "online" : "till"}</span>
+              <b>{o.queueNumber ?? o.tempNumber ?? "—"}</b> <span className="muted">· {range === "today" ? "" : `${dateOf(o.openedAt)} `}{timeOf(o.openedAt)} · {o.channelName ?? o.fulfilment}{o.spot ? ` · ${o.spot}` : ""} · {o.source === "online" ? "online" : "till"}</span>
               <div className="muted" style={{ fontSize: 13 }}>
                 {items} item{items === 1 ? "" : "s"} · {STAGE[o.stage] ?? o.stage} · <b style={{ color: state === "Paid" ? "inherit" : undefined }}>{state}</b>{methods && ` (${methods})`}
                 {(o.customerName || o.customerPhone) && ` · ${[o.customerName, o.customerPhone].filter(Boolean).join(" ")}`}

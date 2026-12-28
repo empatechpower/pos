@@ -68,7 +68,7 @@ export function Orders({ config }: { config: BusinessConfig }) {
   const matches = (o: OrderState) => {
     const needle = q.trim().toLowerCase();
     if (!needle) return true;
-    return [o.queueNumber, o.spot, o.channelName, o.note, o.customerName, ...o.lines.map((l) => l.name)].some((x) => x?.toLowerCase().includes(needle));
+    return [o.queueNumber, o.tempNumber, o.spot, o.channelName, o.note, o.customerName, ...o.lines.map((l) => l.name)].some((x) => x?.toLowerCase().includes(needle));
   };
   const byTab = (t: Tab) => all.filter((o) => matches(o) && (t === "open" ? stat.get(o.orderId) === "open" : inRange(o, t, now, range)));
   const counts: Record<Tab, number> = { open: byTab("open").length, today: byTab("today").length, week: byTab("week").length, month: byTab("month").length, range: byTab("range").length, all: byTab("all").length };
@@ -129,7 +129,7 @@ export function Orders({ config }: { config: BusinessConfig }) {
               return (
                 <div className="ordline" key={o.orderId}>
                   <button className="ordrow" onClick={() => (st === "open" ? openOnTill(o) : openDetail(o))}>
-                    <span className="ordmain"><strong>Order {o.queueNumber ? `#${o.queueNumber}` : "—"}</strong><small>{whereOf(o)} · {hm(o.openedAt)} · {items} items{left}{o.note ? ` · Note: ${o.note}` : ""}</small></span>
+                    <span className="ordmain"><strong>Order {o.queueNumber ? `#${o.queueNumber}` : o.tempNumber ?? "—"}</strong><small>{whereOf(o)} · {hm(o.openedAt)} · {items} items{left}{o.note ? ` · Note: ${o.note}` : ""}</small></span>
                     <span className="ordamt">{formatMoney(t.total)}</span>
                     <span className={`ordchip ${st === "open" ? "" : LABEL[st].toLowerCase()}`}>{st === "open" && awaitingOnlinePayment(o, config) ? "Awaiting payment" : o.refunds?.some((r) => r.failed) ? "Refund failed" : LABEL[st]}</span>
                   </button>
@@ -144,7 +144,7 @@ export function Orders({ config }: { config: BusinessConfig }) {
       {detail && !preview && !noting && (() => {
         const o = detail, st = stat.get(o.orderId)!, t = orderTotals(o, config);
         return (
-          <ProtoModal title={`Order ${o.queueNumber ? `#${o.queueNumber}` : ""}`} wide onClose={() => setShown(null)}>
+          <ProtoModal title={`Order ${o.queueNumber ? `#${o.queueNumber}` : o.tempNumber ?? ""}`} wide onClose={() => setShown(null)}>
             <p className="muted">{LABEL[st]} · {whereOf(o)} · {timeOf(o.openedAt)} · {formatMoney(t.total)}{o.note ? ` · Note: ${o.note}` : ""}</p>
             {msg && <div className="error warn" role="status">{msg}</div>}
             <div className="choices ordacts">

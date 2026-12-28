@@ -28,6 +28,11 @@ export type OrderEventBody =
       /** How many guests sat down (dine-in). */
       pax?: number;
       queueNumber?: string;
+      /**
+       * A temporary number from the moment the order is created (TengSern, 28 Dec 2026), so the cashier can find an unpaid order, for
+       * example a customer who chose to pay at the counter. Always "U-" and a number, so it is never mistaken for a queue number.
+       */
+      tempNumber?: string;
       /** Which channel the order was sold through, frozen at the moment it was opened. */
       channelId?: string;
       channelName?: string;
@@ -299,6 +304,8 @@ export interface OrderState {
   /** Every table move after the order was placed, oldest first. */
   tableChanges?: Array<{ from?: string; to: string; at: number }>;
   queueNumber?: string;
+  /** The temporary number it was created with ("U-12"); what staff and the customer go by until it has a queue number. */
+  tempNumber?: string;
   openedAt: number;
   lines: OrderLine[];
   payments: Array<{ paymentId: string; method: PaymentMethod; tender?: string; tenderName?: string; reference?: string; amountCents: Cents; confirmed: boolean; shiftId?: string; checkId?: string; tenderedCents?: Cents; byName?: string }>;
@@ -326,6 +333,11 @@ export function mergeEvents(a: readonly OrderEvent[], b: readonly OrderEvent[]):
   return [...byId.values()].sort(compareEvents);
 }
 
+/** A temporary number: "U-" and up to 8 letters or digits. The hyphen is what no queue number has. */
+export const isTempNumber = (v: unknown): v is string => typeof v === "string" && /^U-[A-Z0-9]{1,8}$/.test(v);
+/** What an order is called on a screen for staff or the customer: its queue number, or until it has one, its temporary number. */
+export const orderLabel = (o: { orderId: string; queueNumber?: string | null; tempNumber?: string | null }): string => o.queueNumber || o.tempNumber || `#${o.orderId.slice(0, 6).toUpperCase()}`;
+
 /** Rebuild one order from its events. Returns null until an OrderOpened event is present. */
 export function reduceOrder(orderId: string, events: readonly OrderEvent[]): OrderState | null {
   const mine = mergeEvents(events.filter((e) => e.orderId === orderId), []);
@@ -333,7 +345,7 @@ export function reduceOrder(orderId: string, events: readonly OrderEvent[]): Ord
   for (const e of mine) {
     if (e.type === "OrderOpened") {
       if (state) continue; // first open wins
-      state = { orderId, ...(typeof e.replacesOrderId === "string" && e.replacesOrderId ? { replaces: e.replacesOrderId } : {}), fulfilment: e.fulfilment, channelId: e.channelId, channelName: e.channelName, serviceCharge: e.serviceCharge, ...(typeof e.taxOn === "boolean" ? { taxOn: e.taxOn } : {}), ...(typeof e.serviceRate === "number" && e.serviceRate >= 0 && e.serviceRate <= 0.5 ? { serviceRate: e.serviceRate } : {}), source: e.source ?? "pos", customerName: e.customerName, customerPhone: e.customerPhone, memberId: e.memberId, scheduledFor: e.scheduledFor, fireAt: e.fireAt, ...(e.onTab ? { onTab: true } : {}), spot: e.spot, ...(Number.isInteger(e.pax) && (e.pax as number) > 0 ? { pax: e.pax } : {}), queueNumber: e.queueNumber, openedAt: e.ts, lines: [], payments: [], stage: "open" };
+      state = { orderId, ...(typeof e.replacesOrderId === "string" && e.replacesOrderId ? { replaces: e.replacesOrderId } : {}), fulfilment: e.fulfilment, channelId: e.channelId, channelName: e.channelName, serviceCharge: e.serviceCharge, ...(typeof e.taxOn === "boolean" ? { taxOn: e.taxOn } : {}), ...(typeof e.serviceRate === "number" && e.serviceRate >= 0 && e.serviceRate <= 0.5 ? { serviceRate: e.serviceRate } : {}), source: e.source ?? "pos", customerName: e.customerName, customerPhone: e.customerPhone, memberId: e.memberId, scheduledFor: e.scheduledFor, fireAt: e.fireAt, ...(e.onTab ? { onTab: true } : {}), spot: e.spot, ...(Number.isInteger(e.pax) && (e.pax as number) > 0 ? { pax: e.pax } : {}), queueNumber: e.queueNumber, ...(isTempNumber(e.tempNumber) ? { tempNumber: e.tempNumber } : {}), openedAt: e.ts, lines: [], payments: [], stage: "open" };
       continue;
     }
     if (!state) continue; // events that arrived before the open are applied once it exists on the next replay
