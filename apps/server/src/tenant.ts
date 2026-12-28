@@ -8,6 +8,8 @@ export interface Outlet { id: string; name: string; franchiseId: string | null; 
   serviceMode: "qsr" | "tsr" | "retail" | null;
   /** Minutes to prepare an order here (a setting), shown before ordering. null = not set. */
   prepMinutes: number | null;
+  /** How customers' orders are numbered here: a running number, or the end of the phone number. null = not set (running). */
+  queueStyle?: "running" | "phone" | null;
   /** Where the outlet is. Both or neither; with them, customers can sort outlets by distance. */
   latitude: number | null;
   longitude: number | null;
@@ -35,6 +37,7 @@ const toOutlet = (r: Record<string, unknown>): Outlet => ({
   address: (r.address as string | null) ?? null, phone: (r.phone as string | null) ?? null, hours: (r.hours as string | null) ?? null, active: r.active as boolean,
   serviceMode: r.service_mode === "qsr" || r.service_mode === "tsr" || r.service_mode === "retail" ? r.service_mode : null,
   prepMinutes: r.prep_minutes === null || r.prep_minutes === undefined ? null : Number(r.prep_minutes),
+  queueStyle: r.queue_style === "running" || r.queue_style === "phone" ? r.queue_style : null,
   latitude: r.latitude === null || r.latitude === undefined ? null : Number(r.latitude),
   longitude: r.longitude === null || r.longitude === undefined ? null : Number(r.longitude),
   country: typeof r.country === "string" && r.country ? r.country : "SG",
@@ -89,3 +92,8 @@ export async function visibleOutletIds(db: Db, merchantId: string, staff: Pick<S
 }
 
 export const outletAllowed = (visible: string[] | null, outletId: string): boolean => visible === null || visible.includes(outletId);
+
+/** How this outlet numbers customers' orders (queueNumbers.ts). null puts it back to the default. */
+export async function setOutletQueueStyle(db: Db, merchantId: string, id: string, style: "running" | "phone" | null): Promise<void> {
+  await db.query("UPDATE outlets SET queue_style=$3 WHERE merchant_id=$1 AND id=$2", [merchantId, id, style]);
+}

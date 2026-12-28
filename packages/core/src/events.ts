@@ -77,6 +77,11 @@ export type OrderEventBody =
   | { type: "OnlinePaymentStarted"; provider: string; until: number }
   /** Paid, or staff agreed the customer pays at the counter instead: an ordinary order from here on. */
   | { type: "OnlinePaymentEnded"; byName?: string }
+  /**
+   * The order's queue number, given once the order is confirmed (TengSern, 28 Dec 2026): a customer's own order gets it after payment,
+   * never when it is submitted, so an unpaid or abandoned order uses no number. The first one stands; an order opened with a number keeps it.
+   */
+  | { type: "QueueNumberSet"; queueNumber: string }
   /** A paid table was wiped down and is free for the next guests. */
   | { type: "TableCleared"; byName?: string }
   /** This table was merged into another order: its lines now live there and it is closed. */
@@ -484,6 +489,9 @@ export function reduceOrder(orderId: string, events: readonly OrderEvent[]): Ord
       case "OnlinePaymentEnded":
         delete state.payOnline;
         break;
+      case "QueueNumberSet":
+        if (!state.queueNumber && typeof e.queueNumber === "string" && /^[A-Za-z0-9-]{1,12}$/.test(e.queueNumber)) state.queueNumber = e.queueNumber;
+        break;
       case "TableCleared":
         state.clearedAt = e.ts;
         break;
@@ -664,6 +672,19 @@ export function everFullyPaid(state: OrderState, config: BusinessConfig): boolea
 /** A customer's own order that was sent to a payment page and has not been paid: not for the kitchen yet, and not a new order for staff. */
 export const awaitingOnlinePayment = (state: OrderState, config: BusinessConfig): boolean =>
   state.source === "online" && !!state.payOnline && state.stage !== "cancelled" && state.stage !== "completed" && !state.voided && !everFullyPaid(state, config);
+
+/**
+ * Is a queue number due? Only once the order is confirmed (TengSern, 28 Dec 2026): not while it waits for an online payment, not before
+ * staff accepted a customer's own order, and where the shop takes payment first, not before it is paid. A round on a tab has none.
+ * A scheduled order is confirmed when paid, so it gets its number then, before the kitchen is shown it.
+ */
+export function queueNumberDue(state: OrderState, config: BusinessConfig): boolean {
+  if (state.queueNumber || state.onTab || state.voided || state.stage === "cancelled" || state.lines.length === 0) return false;
+  if (awaitingOnlinePayment(state, config)) return false;
+  if (state.source === "online" && !state.acceptedAt) return false;
+  if (config.paymentTiming === "prepay") return isFullyPaid(state, config);
+  return true;
+}
 
 /**
  * When may the kitchen see an order? This is where payment timing changes behaviour:

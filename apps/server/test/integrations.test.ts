@@ -346,7 +346,8 @@ describe("cancelling and order history", () => {
     await place({}, other.token);
     const h = await call("/api/shop/me/orders", { bearer: m.token });
     expect(h.json.orders.map((x: any) => x.orderId)).toEqual([second.json.orderId, first.json.orderId]);
-    expect(h.json.orders[0]).toMatchObject({ status: "received", itemCount: 5, queueNumber: second.json.queueNumber });
+    expect(h.json.orders[0]).toMatchObject({ status: "received", itemCount: 5 });
+    expect(h.json.orders[0].queueNumber ?? null).toBeNull(); // not confirmed yet, so no queue number (TengSern, 28 Dec 2026)
     expect((await call("/api/shop/me/orders")).status).toBe(401);
   });
 

@@ -3,7 +3,7 @@ import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { SHOP_BASE_HEADER } from "./tenants.js";
-import { formatMoney, cleanRewards, pointsForPaid, stampsForOrder, outletPricebookIds, mixProfit, outletCodeProblem, withTaxPack, isTaxCountry, TAX_PACKS, DEFAULT_COUNTRY, cleanTenderRounding, taxPackFor, type BuilderSpec, guestCheck, plainText, receipt, type OrderState, replacementSaleBodies, type PrintContext, commissionOf, tabPaymentReceipt, type ProductStock, validateProductStock, isTimeZone, validCoordinates, validateOutletOverride, validateWindows, type MenuWindows, confirmedPaid, hourly, isFullyPaid, productMix, summarize, menuFor, newId, orderTotals, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type ChannelKind, type OptionGroup, type OrderEvent, cleanPromotion, type Promotion, simulateReturn, simulationCode, returnSimulationDoc, promoSettlement, readShopAddress } from "@pos/core";
+import { queueNumberDue, formatMoney, cleanRewards, pointsForPaid, stampsForOrder, outletPricebookIds, mixProfit, outletCodeProblem, withTaxPack, isTaxCountry, TAX_PACKS, DEFAULT_COUNTRY, cleanTenderRounding, taxPackFor, type BuilderSpec, guestCheck, plainText, receipt, type OrderState, replacementSaleBodies, type PrintContext, commissionOf, tabPaymentReceipt, type ProductStock, validateProductStock, isTimeZone, validCoordinates, validateOutletOverride, validateWindows, type MenuWindows, confirmedPaid, hourly, isFullyPaid, productMix, summarize, menuFor, newId, orderTotals, reduceAll, reduceOrder, shopStatus, type BusinessConfig, type ChannelKind, type OptionGroup, type OrderEvent, cleanPromotion, type Promotion, simulateReturn, simulationCode, returnSimulationDoc, promoSettlement, readShopAddress } from "@pos/core";
 import { canDo, permissionsOf, PERMISSION_OPTIONS, loadRolePermissions, rolePermissions, saveRolePermissions, setRolePermissions, CASHIER_TOPUP_LIMIT_CENTS, audit, checkStaffPin, authenticate, authenticateAgent, agentScopeAllows, queueChangeRefusal, AGENT_SCOPES, type AgentScope, can, createAgent, createConnectCode, redeemConnectCode, createStaff, listAgents, login, loginByPhone, logout, normalisePhone, setStaffPhone, recentAudit, revokeAgent, type Permission, type Role, type Staff, checkStaffBy, customRoles, setCustomRoles } from "./auth.js";
 import { moneyChecks } from "./moneyChecks.js";
 import type { CatalogStore, ChangeResult, PgCatalogStore } from "./catalog.js";
@@ -50,7 +50,8 @@ import { MemberStore } from "./members.js";
 import { FailureLimiter } from "./rateLimit.js";
 import type { EventStore, StoredEvent } from "./store.js";
 import { loadOutletMenu, loadOutletScheduling, loadOutletWindows, saveOutletOverride, saveOutletScheduling, saveOutletWindows } from "./outletMenu.js";
-import { ensureDefaultOutlet, listFranchises, listOutlets, outletAllowed, upsertFranchise, upsertOutlet, validId, visibleOutletIds } from "./tenant.js";
+import { ensureDefaultOutlet, listFranchises, listOutlets, outletAllowed, setOutletQueueStyle, upsertFranchise, upsertOutlet, validId, visibleOutletIds } from "./tenant.js";
+import { QueueNumbers, queueStyleOf } from "./queueNumbers.js";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -410,6 +411,26 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   // What tills report about money is checked against the ledgers and the menu after it is stored (moneyChecks.ts).
   const checks = db ? moneyChecks({ db, merchantId, store, configFor, defaultOutlet: config.outletName, catalog: () => catalog.load(), tell: tellManagers }) : null;
 
+  // A customer's own order gets its queue number here, at the moment it is confirmed, whichever way that happened: the payment arrived
+  // (PayNow, a payment page, member credit), staff accepted it, or a till took the money for it (queueNumbers.ts).
+  const queueNumbers = new QueueNumbers(db ?? undefined, merchantId);
+  async function giveQueueNumbers(orderIds: string[], outletId?: string): Promise<StoredEvent[]> {
+    const given: StoredEvent[] = [];
+    for (const id of orderIds) {
+      try {
+        const due = async () => { const o = reduceOrder(id, await store.eventsForOrder(id)); const outlet = (await store.outletOfOrder?.(id)) ?? outletId ?? config.outletName; return o && o.source === "online" && queueNumberDue(o, configFor(outlet)) ? { o, outlet } : null; };
+        if (!(await due())) continue;
+        given.push(...await queueNumbers.serially(async () => {
+          const again = await due(); // looked at again inside the turn, so an order confirmed twice at once takes one number
+          if (!again) return [];
+          const now = Date.now();
+          return store.append([{ id: `queue-${id}`.slice(0, 120), orderId: id, deviceId: "server", ts: now, seq: now, type: "QueueNumberSet", queueNumber: await queueNumbers.next(again.outlet, again.o.customerPhone) } as OrderEvent], again.outlet);
+        }));
+      } catch (err) { app.log.error({ err }, "could not give a queue number"); }
+    }
+    return given;
+  }
+
   /** Store events, tell live screens, queue whatever now needs printing. Used for tills and for customers' orders alike. */
   async function ingest(events: OrderEvent[], outletId?: string): Promise<StoredEvent[]> {
     // Tax can only be taken off an order where the country's tax pack allows it; anything else is dropped here, whatever the till sent.
@@ -430,6 +451,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     }
     const added = await store.append(events, outletId);
     if (added.length) for (const push of streams) push(added);
+    if (added.length) { const numbered = await giveQueueNumbers([...new Set(added.map((a) => a.event.orderId))], outletId); if (numbered.length) { for (const push of streams) push(numbered); added.push(...numbered); } }
     // Bounce-back vouchers: a bill that is now paid in full gets the vouchers it earned (before its receipt is queued, so it prints them);
     // a voided or cancelled bill has its vouchers voided with it, and vouchers used on it are freed.
     if (db && added.length) {
@@ -1178,7 +1200,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
    * Create or change an outlet. Adding an outlet, moving it between franchises and switching it off are for the brand owner;
    * a manager of an outlet (or of its franchise) can update its name, address, phone and opening hours.
    */
-  app.put<{ Params: { id: string }; Body: { name?: string; franchiseId?: string | null; address?: string | null; phone?: string | null; hours?: string | null; active?: boolean; serviceMode?: string | null; prepMinutes?: number | null; latitude?: number | null; longitude?: number | null; country?: string; gstRegNo?: string | null; uen?: string | null; gstOn?: boolean | null; receiptFooter?: string | null; customerService?: string | null; tenderRounding?: Record<string, number> | null; taxRemovable?: boolean; serviceRatePct?: number | null } }>("/api/outlets/:id", { preHandler: needs("device.manage") }, async (req, reply) => {
+  app.put<{ Params: { id: string }; Body: { name?: string; franchiseId?: string | null; address?: string | null; phone?: string | null; hours?: string | null; active?: boolean; serviceMode?: string | null; prepMinutes?: number | null; latitude?: number | null; longitude?: number | null; country?: string; gstRegNo?: string | null; uen?: string | null; gstOn?: boolean | null; receiptFooter?: string | null; customerService?: string | null; tenderRounding?: Record<string, number> | null; taxRemovable?: boolean; serviceRatePct?: number | null; queueStyle?: string | null } }>("/api/outlets/:id", { preHandler: needs("device.manage") }, async (req, reply) => {
     const visible = await visibleOutletIds(db, merchantId, req.staff!);
     const id = req.params.id;
     const b = req.body ?? {};
@@ -1229,7 +1251,9 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
     const receiptFooter = b.receiptFooter === undefined ? existing?.receiptFooter ?? null : (String(b.receiptFooter ?? "").split("\n").map((x) => x.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 42)).filter(Boolean).slice(0, 4).join("\n") || null);
     const customerService = b.customerService === undefined ? existing?.customerService ?? null : text(b.customerService, 60);
     await upsertOutlet(db, merchantId, { id, name, franchiseId, receiptFooter, customerService, tenderRounding, taxRemovable, address: text(b.address, 200), phone: text(b.phone, 40), hours: text(b.hours, 120), active, serviceMode, prepMinutes, latitude, longitude, country, gstRegNo, uen, gstOn, serviceRatePct });
-    await audit(db, merchantId, req.staff!.id, "outlet.save", { id, name, franchiseId, serviceMode, prepMinutes, country, gstRegNo, uen, gstOn, serviceRatePct, created: !existing });
+    // How customers' orders are numbered here (TengSern, 28 Dec 2026): a running number, or the end of the phone number.
+    if (b.queueStyle !== undefined) await setOutletQueueStyle(db, merchantId, id, queueStyleOf(b.queueStyle));
+    await audit(db, merchantId, req.staff!.id, "outlet.save", { id, name, franchiseId, serviceMode, prepMinutes, country, gstRegNo, uen, gstOn, serviceRatePct, ...(b.queueStyle !== undefined ? { queueStyle: queueStyleOf(b.queueStyle) } : {}), created: !existing });
     await applyOutletTax();
     return { ok: true };
   });

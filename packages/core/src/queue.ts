@@ -18,15 +18,21 @@ export function nextQueueCounter(deviceCode: string, issuedToday: readonly strin
   return max + 1;
 }
 
+/** How an outlet numbers its orders (TengSern, 28 Dec 2026): a running number that restarts each day, or the end of the customer's phone number. */
+export type QueueStyle = "running" | "phone";
+export const QUEUE_STYLES: readonly QueueStyle[] = ["running", "phone"];
+/** How many digits of the phone number make the queue number. */
+export const PHONE_QUEUE_DIGITS = 3;
+
 /**
- * Collection number for an order that has a phone number (spec 11.2): the last 4 digits, no prefix.
+ * Queue number from the customer's phone number: its last 3 digits, no prefix (TengSern, 28 Dec 2026; spec 11.2 had 4).
  * If another active order already holds it, try base+A, base+B... and take the first free one, so a
  * number freed by a completed order is reused. Returns undefined when there are fewer than 8 digits.
  */
 export function collectionNumber(phone: string | undefined, taken: ReadonlySet<string>): string | undefined {
   const digits = (phone ?? "").replace(/\D/g, "");
   if (digits.length < 8) return undefined;
-  const base = digits.slice(-4);
+  const base = digits.slice(-PHONE_QUEUE_DIGITS);
   if (!taken.has(base)) return base;
   for (let i = 0; i < 26; i++) {
     const c = `${base}${String.fromCharCode(65 + i)}`;

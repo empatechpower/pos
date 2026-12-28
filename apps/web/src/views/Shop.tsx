@@ -40,7 +40,8 @@ export interface Info {
 }
 export interface OrderView {
   orderId: string;
-  queueNumber: string;
+  /** Not there until the order is confirmed (paid). */
+  queueNumber?: string;
   status: ShopStatus;
   scheduledFor?: number;
   channelName?: string;
@@ -67,7 +68,8 @@ export interface OrderView {
 interface PastOrder {
   orderId: string;
   at: string;
-  queueNumber: string;
+  /** Not there until the order is confirmed (paid). */
+  queueNumber?: string;
   status: ShopStatus;
   scheduledFor?: number;
   channelName?: string;
@@ -1598,7 +1600,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
                 history.slice(0, 15).map((o) => (
                   <a key={o.orderId} className="acct-row" href={`/shop/order/${o.orderId}`}>
                     <span className="aic"><Icon name="bell" size={21} /></span>
-                    <span className="at">{o.queueNumber} — {STATUS_TEXT[o.status].title.split(":")[0]}<span className="ad">{o.channelName ?? tx("Order")}{o.spot ? ` · ${spotLabel(o.spot)}` : ""} · {tx(o.itemCount === 1 ? "{n} item" : "{n} items", { n: o.itemCount })}</span></span>
+                    <span className="at">{o.queueNumber ?? `#${o.orderId.slice(0, 6).toUpperCase()}`} — {STATUS_TEXT[o.status].title.split(":")[0]}<span className="ad">{o.channelName ?? tx("Order")}{o.spot ? ` · ${spotLabel(o.spot)}` : ""} · {tx(o.itemCount === 1 ? "{n} item" : "{n} items", { n: o.itemCount })}</span></span>
                     <span className="ad" style={{ flex: "none" }}>{new Date(o.at).toLocaleDateString()}</span>
                   </a>
                 ))
@@ -1717,7 +1719,7 @@ function Menu({ info, catalog, config, loginError, recheck }: { info: Info; cata
                 history.map((o) => (
                   <a key={o.orderId} className="acct-row" href={`/shop/order/${o.orderId}`}>
                     <span className="aic"><Icon name="ticket" size={21} /></span>
-                    <span className="at">{o.queueNumber} — {o.channelName ?? tx("Order")}{o.spot ? ` · ${spotLabel(o.spot)}` : ""}<span className="ad">{STATUS_TEXT[o.status].title.split(":")[0]} · {new Date(o.at).toLocaleDateString()} · {tx(o.itemCount === 1 ? "{n} item" : "{n} items", { n: o.itemCount })}</span></span>
+                    <span className="at">{o.queueNumber ?? `#${o.orderId.slice(0, 6).toUpperCase()}`} — {o.channelName ?? tx("Order")}{o.spot ? ` · ${spotLabel(o.spot)}` : ""}<span className="ad">{STATUS_TEXT[o.status].title.split(":")[0]} · {new Date(o.at).toLocaleDateString()} · {tx(o.itemCount === 1 ? "{n} item" : "{n} items", { n: o.itemCount })}</span></span>
                     <span className="v" style={{ fontWeight: 700 }}>{formatMoney(o.totalCents)}</span>
                   </a>
                 ))
@@ -2435,7 +2437,7 @@ function Status({ orderId, info }: { orderId: string; info: Info }) {
       const next = (await res.json()) as OrderView;
       // The moment it turns ready, tell the customer if they asked to be told.
       if (next.status === "ready" && lastStatus.current && lastStatus.current !== "ready" && (localStorage.getItem(`pos.alert.${orderId}`) === "1" || localStorage.getItem(LS_ORDER_UPDATES) !== "0") && canAlert && Notification.permission === "granted") {
-        try { new Notification(tx("Your order is ready"), { body: next.spot ? tx("We bring your order to {t}.", { t: spotLabel(next.spot) }) : tx("Collect number {n} at the counter.", { n: next.queueNumber }), tag: `ready-${orderId}` }); } catch { /* the phone may refuse; the page still shows it */ }
+        try { new Notification(tx("Your order is ready"), { body: next.spot ? tx("We bring your order to {t}.", { t: spotLabel(next.spot) }) : next.queueNumber ? tx("Collect number {n} at the counter.", { n: next.queueNumber }) : tx("Collect it at the counter."), tag: `ready-${orderId}` }); } catch { /* the phone may refuse; the page still shows it */ }
         try { navigator.vibrate?.([200, 100, 200]); } catch { /* not every phone can */ }
       }
       lastStatus.current = next.status;
@@ -2523,9 +2525,12 @@ function Status({ orderId, info }: { orderId: string; info: Info }) {
         <button className="e2e-back" onClick={goBack}><Icon name="chevL" size={16} /> {tx("Back")}</button>
         <p className="e2e-sub" style={{ marginTop: 2 }}>{cancelled ? tx("Order cancelled") : paid ? "Payment successful" : o.payBy ? tx("Waiting for your payment") : tx("Order sent")}</p>
         {cancelled && (o.paidCents > 0 || !!o.refundedCents || !!o.refundDue) && <p className="e2e-sub" style={{ marginTop: 0 }}>{o.refundDue ? tx("The shop will refund your payment.") : tx("Payment refunded")}</p>}
-        <div className="status-coll-label">{o.spot ? tx("Order number") : t("collectionNo", "Collection number")}</div>
-        <div className="status-headline" aria-label={tx("Your number is {n}", { n: o.queueNumber })}>{o.queueNumber}</div>
-        {!cancelled && <p className="status-coll-hint">{o.spot ? tx("We bring your order to {t}.", { t: spotLabel(o.spot) }) : `Your collection number is ${o.queueNumber} — watch for it on the counter screen`}</p>}
+        {/* The number is given once the order is confirmed (after payment), never before (TengSern, 28 Dec 2026). Until then the customer has a reference to show the cashier. */}
+        <div className="status-coll-label">{o.queueNumber ? (o.spot ? tx("Order number") : t("collectionNo", "Collection number")) : tx("Order reference")}</div>
+        {o.queueNumber
+          ? <div className="status-headline" aria-label={tx("Your number is {n}", { n: o.queueNumber })}>{o.queueNumber}</div>
+          : <div className="status-headline" style={{ fontSize: "2rem" }}>#{o.orderId.slice(0, 6).toUpperCase()}</div>}
+        {!cancelled && <p className="status-coll-hint">{o.spot ? tx("We bring your order to {t}.", { t: spotLabel(o.spot) }) : o.queueNumber ? `Your collection number is ${o.queueNumber} — watch for it on the counter screen` : tx("Your collection number appears here once your payment is received.")}</p>}
         <div className="status-order-row">
           <span className="status-order-line">{tx("Order")} <span className="status-id">{o.orderId}</span></span>
           <button className="copy-id-btn" onClick={(e) => void copyOrderId(o.orderId, e.currentTarget.closest(".status-order-row")?.querySelector(".status-id") ?? null)}><Icon name="ticket" size={15} />{copied ? "ORDER ID copied" : copyFailed ? tx("Long-press to copy") : "Copy ORDER ID"}</button>

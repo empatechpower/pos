@@ -224,7 +224,10 @@ describe("a customer orders from a store's own link", () => {
     expect(pullA1.some((e) => e.event.orderId === id)).toBe(true);
     expect(pullB1.some((e) => e.event.orderId === id)).toBe(false);
     // its status page works whichever outlet it is at
-    expect((await call(`/api/shop/orders/${id}`)).json.queueNumber).toBeTruthy();
+    const page = await call(`/api/shop/orders/${id}`);
+    expect(page.status).toBe(200);
+    expect(page.json.orderId).toBe(id);
+    expect(page.json.queueNumber ?? null).toBeNull(); // not paid yet, so no queue number (TengSern, 28 Dec 2026)
   });
 
   it("the queue counts only that store's orders", async () => {

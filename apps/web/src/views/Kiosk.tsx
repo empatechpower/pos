@@ -696,7 +696,9 @@ function KioskSession({ info, catalog, config }: { info: Info; catalog: Catalog;
         <div className="k-tick">✓</div>
         <h2>{member ? tx("Thank you, {x}!", { x: member.name || tx("member") }) : tx("Thank you!")}</h2>
         <p className="k-sub">{paid ? tx("Your order is being prepared. Listen out for your number at the counter.") : tx("Your order is in. Please pay at the counter and listen for your number.")}</p>
-        {v && <div className="k-number"><small>{tx("Collection number")}</small><b>{v.queueNumber}</b></div>}
+        {v && (v.queueNumber
+          ? <div className="k-number"><small>{tx("Collection number")}</small><b>{v.queueNumber}</b></div>
+          : <div className="k-number"><small>{tx("Show this to the cashier. Your number is on your receipt after you pay.")}</small><b>#{v.orderId.slice(0, 6).toUpperCase()}</b></div>)}
         {v && (
           <ul className="k-receipt">
             {v.items.map((i, n) => <li key={n}><span>{i.name} × {i.qty}</span><span>{formatMoney(i.unitCents * i.qty)}</span></li>)}

@@ -92,33 +92,6 @@ function cleanBuild(raw: unknown): BuildInput | undefined {
 }
 
 const MAX_QTY_LINE = 20;
-const singaporeDay = (now = Date.now()) => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Singapore" }).format(now);
-
-/** 101, 102… restarting each day (the kiosk handover's collection number, K9: a plain number, no prefix). Atomic, so two customers ordering together never share a number. */
-async function nextOnlineNumber(db: Db, merchantId: string): Promise<string> {
-  const r = await db.query(
-    `INSERT INTO counters (merchant_id, name, day, value) VALUES ($1,'online',$2,1)
-     ON CONFLICT (merchant_id, name, day) DO UPDATE SET value = counters.value + 1 RETURNING value`,
-    [merchantId, singaporeDay()],
-  );
-  return String(100 + Number(r.rows[0].value));
-}
-
-/**
- * Queue numbers of orders still in progress today. Their collection numbers are "taken"; a completed or
- * cancelled order frees its number for the next customer.
- */
-async function activeQueueNumbers(db: Db, merchantId: string): Promise<Set<string>> {
-  const r = await db.query(
-    `SELECT o.body->>'queueNumber' AS q FROM events o
-     WHERE o.merchant_id=$1 AND o.type='OrderOpened' AND o.body->>'queueNumber' IS NOT NULL
-       AND o.created_at >= now() - interval '24 hours'
-       AND NOT EXISTS (SELECT 1 FROM events s WHERE s.merchant_id=o.merchant_id AND s.order_id=o.order_id AND s.type='StageSet' AND s.body->>'stage' IN ('completed','cancelled'))`,
-    [merchantId],
-  );
-  return new Set(r.rows.map((x) => x.q as string));
-}
-
 /** "1-26,31,32,33" -> ["Table 1", ..., "Table 26", "Table 31", ...]. Empty or unset means any table text is accepted. */
 export function parseTables(text: string | undefined): string[] {
   const out: string[] = [];
@@ -909,9 +882,8 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     let out: unknown;
     try {
     out = await serially(async () => {
-    const taken = await activeQueueNumbers(d.db, merchantId);
-    // A round on a tab carries no collection number (Spec 11.2); everything else gets one.
-    const queueNumber = tabCtx ? undefined : (collectionNumber(phone ?? member?.phone ?? undefined, taken) ?? (await nextOnlineNumber(d.db, merchantId)));
+    // No queue number yet (TengSern, 28 Dec 2026): it is given when the order is confirmed, which for a customer's own order is after
+    // payment (app.ts, giveQueueNumbers). An unpaid or abandoned order uses no number. A round on a tab never has one (Spec 11.2).
     const ts = Date.now();
     // Credit first: if it is short, nothing else has been touched. Taken in one step that cannot go below zero.
     const creditCents = b.payWithCredit && member ? quote.priced.total : 0;
@@ -973,7 +945,6 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
         ...(tabCtx ? { onTab: true } : {}),
         ...(pickupAt !== undefined ? { scheduledFor: pickupAt, fireAt: pickupAt - (outlet.prepMinutes ?? 0) * 60_000 } : {}),
         spot: quote.channel.kind === "dine_in" && (outlet.mode === "tsr" || !outlet.chosen) ? table ?? clean(b.spot, 30)?.replace(/[^\w #-]/g, "") : undefined,
-        queueNumber,
       }),
       // One discount slot on the order: the member's coupon, the typed code, or both (when the merchant allows) read as one line.
       ...(couponUsed || promoUsed ? [mk({ type: "CouponApplied", title: [couponUsed ? coupon!.title : "", promoUsed ? `Code ${promo!.promo.code}` : ""].filter(Boolean).join(" + "), amountCents: quote.priced.couponDiscount, minSpendCents: couponUsed ? coupon!.minSpendCents : 0 })] : []),
@@ -998,7 +969,9 @@ export function registerShop(app: FastifyInstance, d: ShopDeps) {
     let roundNo: number | undefined;
     if (tabCtx) roundNo = await d.tabs!.addRound(tabCtx.tabId, orderId, tabCtx.participantId);
     if (pickupAt !== undefined) await d.db.query("INSERT INTO scheduled_orders (merchant_id, order_id, outlet_id, fire_at) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING", [merchantId, orderId, outlet.id, pickupAt - (outlet.prepMinutes ?? 0) * 60_000]);
-    return { orderId, orderKey: await issueOrderKey(orderId), queueNumber, totalCents: quote.priced.total, pointsUsed, couponDiscountCents: quote.priced.couponDiscount, ...(promoUsed ? { promoCode: promo!.promo.code } : {}), ...(voucherUsed ? { voucherCode: voucherUsed.code, voucherDiscountCents: quote.priced.voucherDiscount } : {}), ...(tabCtx ? { tabId: tabCtx.tabId, round: roundNo } : {}), paidWithCreditCents: creditCents, creditBalanceCents: member ? await balanceOf(d.db, merchantId, member.id) : undefined, status: creditCents > 0 || nothingDue ? "queued" : "received" };
+    // Paid already (member credit, or nothing was due): the number was given as the order went in.
+    const queueNumber = reduceOrder(orderId, await d.store.eventsForOrder(orderId))?.queueNumber;
+    return { orderId, orderKey: await issueOrderKey(orderId), ...(queueNumber ? { queueNumber } : {}), totalCents: quote.priced.total, pointsUsed, couponDiscountCents: quote.priced.couponDiscount, ...(promoUsed ? { promoCode: promo!.promo.code } : {}), ...(voucherUsed ? { voucherCode: voucherUsed.code, voucherDiscountCents: quote.priced.voucherDiscount } : {}), ...(tabCtx ? { tabId: tabCtx.tabId, round: roundNo } : {}), paidWithCreditCents: creditCents, creditBalanceCents: member ? await balanceOf(d.db, merchantId, member.id) : undefined, status: creditCents > 0 || nothingDue ? "queued" : "received" };
     });
     } catch (e) {
       await dropAttempt();

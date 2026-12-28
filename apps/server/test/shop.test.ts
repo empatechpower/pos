@@ -101,29 +101,47 @@ describe("the shop front", () => {
 });
 
 describe("placing an order", () => {
-  it("with a phone number the collection number is its last 4 digits; a clash gets A, B; a freed number is reused", async () => {
-    const mk = (phone: string) => order({ channelId: "take-away", items: [kaya()], customerPhone: phone });
-    const a = await mk("+65 9333 6666");
-    expect(a.json.queueNumber).toBe("6666");
-    const b = await mk("+65 9333 6666");
-    expect(b.json.queueNumber).toBe("6666A");
-    const c = await mk("+65 9333 6666");
-    expect(c.json.queueNumber).toBe("6666B");
-    // order a completes: its number is free again
-    await tillPush(a.json.orderId, { type: "StageSet", stage: "completed" });
-    const d = await mk("+65 9333 6666");
-    expect(d.json.queueNumber).toBe("6666");
+  // TengSern, 28 Dec 2026: a queue number is given only when the order is confirmed (for a customer's own order, after payment).
+  const confirmed = async (orderId: string, cents = 200) => {
+    await tillPush(orderId, { type: "OrderAccepted" });
+    await tillPush(orderId, { type: "PaymentRecorded", paymentId: `pay-${orderId}`, method: "cash", amountCents: cents, confirmed: true });
+    return reduceOrder(orderId, await events(orderId))!.queueNumber;
+  };
+  const styleOf = (style: string | null) => db.query("UPDATE outlets SET queue_style=$1 WHERE merchant_id='bp' AND id='EV'", [style]);
+
+  it("no number when the order is submitted; numbers follow the order of payment, and an abandoned order uses none", async () => {
+    const mk = async () => (await order({ channelId: "take-away", items: [kaya()], customerPhone: "+65 9333 6666" })).json;
+    const a = await mk(), abandoned = await mk(), c = await mk();
+    for (const o of [a, abandoned, c]) { expect(o.queueNumber).toBeUndefined(); expect(reduceOrder(o.orderId, await events(o.orderId))!.queueNumber).toBeUndefined(); }
+    await tillPush(a.orderId, { type: "OrderAccepted" });
+    expect(reduceOrder(a.orderId, await events(a.orderId))!.queueNumber).toBeUndefined(); // accepted but unpaid: still none
+    const first = Number(await confirmed(c.orderId)), second = Number(await confirmed(a.orderId)); // c pays before a
+    expect(first).toBeGreaterThan(100);
+    expect(second).toBe(first + 1); // the running number, in the order they were confirmed, with no gap for the abandoned one
+    expect(await confirmed(a.orderId)).toBe(String(second)); // told again: the number does not change
+    expect((await events(a.orderId)).filter((e) => e.type === "QueueNumberSet")).toHaveLength(1);
+    expect(reduceOrder(abandoned.orderId, await events(abandoned.orderId))!.queueNumber).toBeUndefined();
   });
 
-  it("without a phone number it falls back to the daily W number", async () => {
-    const r = await order({ channelId: "take-away", items: [kaya()] });
-    expect(r.json.queueNumber).toBe("101");
+  it("phone style: the last 3 digits; a clash gets A, B; a freed number is reused; no phone number gets the running number", async () => {
+    await styleOf("phone");
+    try {
+      const mk = async (phone?: string) => (await order({ channelId: "take-away", items: [kaya()], ...(phone ? { customerPhone: phone } : {}) })).json.orderId as string;
+      const a = await mk("+65 9333 6666");
+      expect(await confirmed(a)).toBe("666");
+      expect(await confirmed(await mk("+65 9333 6666"))).toBe("666A");
+      expect(await confirmed(await mk("+65 8111 2666"))).toBe("666B"); // another customer whose number ends the same
+      await tillPush(a, { type: "StageSet", stage: "completed" }); // order a completes: its number is free again
+      expect(await confirmed(await mk("+65 9333 6666"))).toBe("666");
+      expect(await confirmed(await mk())).toMatch(/^1\d\d$/);
+    } finally { await styleOf(null); }
   });
 
-  it("is created from the server's prices, held for staff, and numbered from the phone", async () => {
+  it("is created from the server's prices, held for staff, and not numbered yet", async () => {
     const r = await order({ channelId: "take-away", items: [kaya(2)], customerName: "Sam", customerPhone: "9123 4567" });
     expect(r.status).toBe(200);
-    expect(r.json).toMatchObject({ queueNumber: "4567", totalCents: 400, status: "received" });
+    expect(r.json).toMatchObject({ totalCents: 400, status: "received" });
+    expect(r.json.queueNumber).toBeUndefined();
     const o = reduceOrder(r.json.orderId, await events(r.json.orderId))!;
     expect(o).toMatchObject({ source: "online", channelName: "Take away", customerName: "Sam", customerPhone: "9123 4567" });
     expect(o.lines).toHaveLength(1);
@@ -278,7 +296,10 @@ describe("placing an order", () => {
   it("gives 20 simultaneous customers 20 different numbers", async () => {
     const rs = await Promise.all(Array.from({ length: 20 }, (_, i) => order({ channelId: "take-away", items: [kaya()] }, baseP, { "x-forwarded-for": `10.0.0.${i + 1}` })));
     expect(rs.every((r) => r.status === 200)).toBe(true);
-    const nums = rs.map((r) => r.json.queueNumber as string);
+    // All 20 are paid at the same moment: each gets a number of its own.
+    await Promise.all(rs.map((r) => tillPush(r.json.orderId, { type: "OrderAccepted" }, { type: "PaymentRecorded", paymentId: `p20-${r.json.orderId}`, method: "cash", amountCents: 200, confirmed: true })));
+    const nums = await Promise.all(rs.map(async (r) => reduceOrder(r.json.orderId, await events(r.json.orderId))!.queueNumber));
+    expect(nums.every((n) => /^\d{3,}$/.test(n ?? ""))).toBe(true);
     expect(new Set(nums).size).toBe(20);
   });
 
@@ -298,11 +319,14 @@ describe("the customer's status page", () => {
     expect((await status()).status).toBe("received");
     await tillPush(o.orderId, { type: "OrderAccepted" });
     expect((await status()).status).toBe("awaiting_payment");
+    expect((await status()).queueNumber ?? null).toBeNull(); // no number until it is paid
     await tillPush(o.orderId, { type: "PaymentRecorded", paymentId: "pp", method: "cash", amountCents: 200, confirmed: true });
     expect((await status()).status).toBe("queued");
+    const number = (await status()).queueNumber;
+    expect(number).toMatch(/^\d{3,}$/);
     await tillPush(o.orderId, { type: "StageSet", stage: "ready" });
     const s = await status();
-    expect(s).toMatchObject({ status: "ready", queueNumber: o.queueNumber, totalCents: 200, paidCents: 200, items: [{ name: "Kaya Toast", qty: 1, unitCents: 200 }] });
+    expect(s).toMatchObject({ status: "ready", queueNumber: number, totalCents: 200, paidCents: 200, items: [{ name: "Kaya Toast", qty: 1, unitCents: 200 }] });
   });
 
   it("shows where an order is in line while the kitchen has it, and not before or after", async () => {
@@ -356,7 +380,8 @@ describe("printing follows acceptance", () => {
     await tillPush(o.orderId, { type: "PaymentRecorded", paymentId: "pq", method: "cash", amountCents: 200, confirmed: true });
     expect(await jobs()).toEqual(["kitchen", "receipt"]);
     const title = (await db.query("SELECT title FROM print_jobs WHERE order_id=$1 LIMIT 1", [o.orderId])).rows[0].title;
-    expect(title).toBe(o.queueNumber);
+    expect(title).toMatch(/^\d{3,}$/); // the ticket carries the number the order was given when it was paid
+    expect(title).toBe(reduceOrder(o.orderId, await events(o.orderId))!.queueNumber);
   });
 });
 
