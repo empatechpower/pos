@@ -11,6 +11,7 @@ import { useFailedPrintJobs, useNewOnlineOrders } from "./hooks";
 import { needsEnrollment, useDevice } from "./device";
 import { Credit } from "./views/Credit";
 import { Devices } from "./views/Devices";
+import { MerchantsPanel, usePlatformAdmin } from "./views/MerchantsPanel";
 import { Enroll } from "./views/Enroll";
 import { Login } from "./views/Login";
 import { Manager } from "./views/Manager";
@@ -93,10 +94,10 @@ function useStaffTheme(signedIn: boolean) {
 }
 
 const SIGNED_IN_ONLY = new Set<string>(["pos", "dashboard", "orders", "settings", "tabs"]);
-type Route = "dashboard" | "settings" | "tabs" | "display" | "pos" | "kitchen" | "queue" | "credit" | "login" | "devices" | "prices" | "printers" | "orders" | "online" | "shop" | "kiosk" | "soundbox" | "manager" | "tg" | "pricebook" | "pair" | "clock";
+type Route = "dashboard" | "settings" | "tabs" | "display" | "pos" | "kitchen" | "queue" | "credit" | "login" | "devices" | "prices" | "printers" | "orders" | "online" | "shop" | "kiosk" | "soundbox" | "manager" | "tg" | "pricebook" | "pair" | "clock" | "merchants";
 const routeFromHash = (): Route => {
   const h = routeParts()[0] ?? (BASE ? "shop" : ""); // a shop's own address (rezein.com/sgd/soi19/mber) is its ordering page
-  return h === "dashboard" || h === "settings" || h === "tabs" || h === "display" || h === "kitchen" || h === "queue" || h === "credit" || h === "login" || h === "devices" || h === "prices" || h === "printers" || h === "orders" || h === "online" || h === "shop" || h === "kiosk" || h === "soundbox" || h === "manager" || h === "pos" || h === "tg" || h === "pricebook" || h === "pair" || h === "clock" ? h : "manager";
+  return h === "dashboard" || h === "settings" || h === "tabs" || h === "display" || h === "kitchen" || h === "queue" || h === "credit" || h === "login" || h === "devices" || h === "prices" || h === "printers" || h === "orders" || h === "online" || h === "shop" || h === "kiosk" || h === "soundbox" || h === "manager" || h === "pos" || h === "tg" || h === "pricebook" || h === "pair" || h === "clock" || h === "merchants" ? h : "manager";
 };
 
 export function App() {
@@ -104,6 +105,7 @@ export function App() {
   const [code, setCode] = useState(getDeviceCode());
   const [customerId, setCustomerId] = useState("");
   const staff = useStaff();
+  const platformAdmin = usePlatformAdmin(staff);
   const theme = useStaffTheme(!!staff);
   const device = useDevice();
   const failedJobs = useFailedPrintJobs();
@@ -178,7 +180,7 @@ export function App() {
   const tillStyle = route === "pos" || route === "dashboard" || route === "orders" || route === "settings" || route === "login";
   const hasTables = !!config && config.paymentTiming === "postpay" && config.serviceMode !== "retail" && !!catalog?.channels.some((c) => c.active && c.kind === "dine_in"); // a retail outlet has no tables
   // The staff screens outside the till. The customer-facing ones (shop, kiosk, queue, display) keep the shop's own look.
-  const backOffice = route === "manager" || route === "prices" || route === "pricebook" || route === "printers" || route === "devices" || route === "online" || route === "credit" || route === "tabs";
+  const backOffice = route === "manager" || route === "prices" || route === "pricebook" || route === "printers" || route === "devices" || route === "online" || route === "credit" || route === "tabs" || route === "merchants";
   const waffleBar = waffleLook && route !== "pos" && route !== "login";
   const shellStyle = { ...(staff ? theme.style : {}), ...(tillStyle ? { "--t-scale": TEXT_SCALE[prefs.textSize] } : {}) } as React.CSSProperties;
   return (
@@ -206,6 +208,7 @@ export function App() {
           <a href="/online" className={route === "online" ? "on" : ""}>Online{newOnline > 0 ? <b className="dot">{newOnline}</b> : null}</a>
           {/* Printers, Prices and Devices live under Settings > Menu & prices; Printers shows here only when a print job has failed. */}
           {hasPerm(staff, "print.manage") && catalog && failedJobs > 0 && <a href="/printers" className={route === "printers" ? "on" : ""}>Printers<b className="dot">{failedJobs}</b></a>}
+          {platformAdmin && <a href="/merchants" className={route === "merchants" ? "on" : ""}>Merchants</a>}
           {staff && <a href="/settings" className={(route as string) === "settings" ? "on" : ""}>Settings</a>}
         </nav>
         <div className="right">
@@ -271,6 +274,8 @@ export function App() {
           <Prices catalog={catalog} outletId={config.outletName} />
         ) : route === "devices" ? (
           <Devices />
+        ) : route === "merchants" ? (
+          <MerchantsPanel />
         ) : route === "login" ? (
           <Login online={connected} problem={status.error} />
         ) : route === "credit" ? (

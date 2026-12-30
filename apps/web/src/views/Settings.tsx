@@ -5,6 +5,7 @@ import { formatMoney, type Catalog } from "@pos/core";
 import { deviceRole, setDeviceRole } from "../device";
 import { go } from "../nav";
 import { hasPerm, staffFetch, useStaff } from "../auth";
+import { usePlatformAdmin } from "./MerchantsPanel";
 import { TEXT_SCALE, setPref, usePrefs } from "../prefs";
 import { ACTION_POOL, DEFAULT_KDS, TENDER_POOL, actionsPref, tendersPref, arrangeAll, isHidden, loadTillSettings, saveTill, useTillSettings, type ArrangePref, type CustomAction, type CustomTender, type KdsTimers, type KitchenStation, type TillSettings } from "../till/tillSettings";
 import { appVersion, checkForUpdate, useUpdatePending } from "../pwaUpdate";
@@ -843,6 +844,7 @@ function MerchantSettings({ till, save }: { till: TillSettings; save: (patch: Pa
 export function Settings({ catalog }: { catalog?: Catalog | null } = {}) {
   const [pretend, setPretend] = useState(() => scaleSource() === "pretend");
   const staff = useStaff();
+  const platformAdmin = usePlatformAdmin(staff);
   const prefs = usePrefs();
   const till = useTillSettings();
   const updateReady = useUpdatePending();
@@ -950,7 +952,7 @@ export function Settings({ catalog }: { catalog?: Catalog | null } = {}) {
           <>
             <h3>Menu & prices</h3>
             <p className="muted">Items, prices, dining options and the printers that take the orders.</p>
-            <div className="settingsgroup"><button onClick={() => go("/prices")}>Prices and menu</button><button onClick={() => go("/printers")}>Printers</button><button onClick={() => go("/devices")}>Devices</button></div>
+            <div className="settingsgroup"><button onClick={() => go("/prices")}>Prices and menu</button><button onClick={() => go("/printers")}>Printers</button><button onClick={() => go("/devices")}>Devices</button>{platformAdmin && <button onClick={() => go("/merchants")}>Merchants (Rezein)</button>}</div>
             {till.layout && <><h3>Shop menu layout</h3><p className="muted">The shop has its own standard layout. People who have not made their own see it.</p><button onClick={async () => { if (await askConfirm({ title: "Reset the shop layout?", message: "Go back to the automatic layout for everyone who has no layout of their own?", ok: "Reset to automatic", cancel: "Keep layout" })) void save({ layout: null }); }}>Reset to automatic</button></>}
           </>
         )}

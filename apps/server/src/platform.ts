@@ -44,21 +44,29 @@ export function registerPlatform(app: FastifyInstance, d: PlatformDeps) {
     const verified = new Map((await db.query("SELECT DISTINCT ON (merchant_id) merchant_id, verified_by, firm, to_char(verified_on,'YYYY-MM-DD') AS verified_on FROM tax_verifications ORDER BY merchant_id, recorded_at DESC, id DESC")).rows.map((r) => [r.merchant_id as string, { by: r.verified_by as string, firm: (r.firm as string | null) ?? null, on: r.verified_on as string }]));
     // The merchant's storage tier: how many months its documents are kept before the monthly review deletes them (six unless raised).
     const kept = new Map((await db.query("SELECT merchant_id, value FROM merchant_settings WHERE key='retention.months'")).rows.map((r) => [r.merchant_id as string, cleanKeepMonths(r.value) ?? DEFAULT_KEEP_MONTHS]));
-    return (await listMerchants(db)).map((m) => ({ ...m, keepMonths: kept.get(m.id) ?? DEFAULT_KEEP_MONTHS, path: shopPath(m), rewardsLive: !!d.setRewards, devices: counts.get(m.id) ?? 0, owners: owners.get(m.id) ?? 0, running: d.running(m.id), taxVerified: verified.get(m.id) ?? null }));
+    // How each merchant's first outlet serves (a grocery is "retail"): the kind of shop alone does not say it.
+    const serves = new Map((await db.query("SELECT o.merchant_id, o.service_mode FROM outlets o JOIN merchants m ON m.id=o.merchant_id AND m.outlet_name=o.id")).rows.map((r) => [r.merchant_id as string, (r.service_mode as string | null) ?? null]));
+    return (await listMerchants(db)).map((m) => ({ ...m, serviceMode: serves.get(m.id) ?? null, keepMonths: kept.get(m.id) ?? DEFAULT_KEEP_MONTHS, path: shopPath(m), rewardsLive: !!d.setRewards, devices: counts.get(m.id) ?? 0, owners: owners.get(m.id) ?? 0, running: d.running(m.id), taxVerified: verified.get(m.id) ?? null }));
   };
 
   app.get("/api/platform/merchants", { preHandler: admin }, async () => ({ first: firstId, merchants: await view(), startsByItself: d.several() }));
 
-  app.post<{ Body: { id?: string; name?: string; outletName?: string; host?: string; currency?: string; mode?: string } | undefined }>("/api/platform/merchants", { preHandler: admin }, async (req, reply) => {
+  // serviceMode, address and uen are the first outlet's (onboarding, 30 Dec 2026): a grocery is "retail", which is an outlet's way of
+  // serving and not one of the kinds of shop, so until now it had to be set by hand after the merchant was added.
+  app.post<{ Body: { id?: string; name?: string; outletName?: string; host?: string; currency?: string; mode?: string; serviceMode?: string; address?: string; uen?: string } | undefined }>("/api/platform/merchants", { preHandler: admin }, async (req, reply) => {
     const b = req.body ?? {};
     const id = String(b.id ?? "").trim().toLowerCase();
     if (await getMerchant(db, id)) return reply.code(409).send({ error: "exists", problems: [`There is already a merchant "${id}".`] });
     const outletName = String(b.outletName ?? "").trim().toUpperCase();
+    const serviceMode = b.serviceMode ? String(b.serviceMode) : null;
+    if (serviceMode !== null && serviceMode !== "qsr" && serviceMode !== "tsr" && serviceMode !== "retail") return reply.code(400).send({ error: "invalid", problems: ["The way of serving is quick service, table service or retail."] });
+    const text = (v: unknown, max: number) => (v == null || String(v).trim() === "" ? null : String(v).trim().slice(0, max));
     const problems = await saveMerchant(db, { id, name: String(b.name ?? ""), outletName, host: String(b.host ?? ""), currency: b.currency || undefined, mode: b.mode || undefined }, firstId);
     if (problems.length) return reply.code(400).send({ error: "invalid", problems });
     await ensureDefaultOutlet(db, id, outletName, outletName);
+    await db.query("UPDATE outlets SET service_mode=COALESCE($3, service_mode), address=COALESCE($4, address), uen=COALESCE($5, uen) WHERE merchant_id=$1 AND id=$2", [id, outletName, serviceMode, text(b.address, 200), text(b.uen, 20)]);
     const m = (await getMerchant(db, id))!;
-    await audit(db, firstId, who(req).id, "platform.merchant_added", { merchant: id, name: m.name, host: m.host || null, path: shopPath(m), firstOutlet: m.outletName, mode: m.mode });
+    await audit(db, firstId, who(req).id, "platform.merchant_added", { merchant: id, name: m.name, host: m.host || null, path: shopPath(m), firstOutlet: m.outletName, mode: m.mode, serviceMode });
     return { ok: true, merchant: m, startsByItself: d.several() };
   });
 

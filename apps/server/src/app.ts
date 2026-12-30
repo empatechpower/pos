@@ -33,6 +33,7 @@ import { cleanLayout, registerTill } from "./tillSettings.js";
 import { registerMailboxes } from "./mailboxes.js";
 import type { ImapFactory } from "./imapMailbox.js";
 import { registerDiscountPolicy } from "./discountPolicy.js";
+import { registerOnboarding } from "./onboarding.js";
 import { registerOrderTrail } from "./orderTrail.js";
 import { Kds, registerKds } from "./kds.js";
 import { PrinterFinds, registerPrinterFinds, unreachable } from "./printerFinds.js";
@@ -1518,6 +1519,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   registerFloor(app, { db, merchantId, needs, payAtTable: () => !!integrations?.qlub });
   registerGiftCards(app, { db, merchantId, needs, outletOf: (req) => req.device?.outletId });
   registerTill(app, { db, merchantId, needs });
+  registerOnboarding(app, { db, merchantId, needs });
   registerMailboxes(app, { db, merchantId, needs, imapFactory, now, env });
   registerDiscountPolicy(app, { db, merchantId, needs });
   registerOrderTrail(app, { db, merchantId, store, needs, kds, print });

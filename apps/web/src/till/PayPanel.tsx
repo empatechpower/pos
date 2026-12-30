@@ -52,7 +52,7 @@ export function PayPanel({ totalCents, title, venue, tenders, busy, onBack, onDo
   return (
     <section className="catalog" id="catalog" aria-label="Payment">
       <div className="paypanel">
-        <div className="paypanel-head"><strong>Payment · {title}</strong>{venue && <span className="muted">{venue}</span>}</div>
+        <div className="paypanel-head"><strong>{title ? `Payment · ${title}` : "Payment"}</strong>{venue && <span className="muted">{venue}</span>}</div>
         {/* Ours: everything above the payment types scrolls on its own, so the payment types, Done, Back and Split Bill are always on screen. */}
         <div className="payscroll">
         <div className="payfigures">

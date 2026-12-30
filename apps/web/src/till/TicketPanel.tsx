@@ -86,7 +86,7 @@ function Line({ l, kitchen, collapsed, onToggle, onHold, onEdit, onQty, onRemove
  * The markup and class names are the prototype's own (proto-reference/index.html, render and lineHTML), styled by its stylesheet.
  */
 export function TicketPanel(p: {
-  channelName: string; title: string; subline: string; shiftChip: ReactNode; bag: BagLine[]; flash: string | null;
+  channelName: string; /** A retail outlet has no dining options, so the chip is not shown there. */ hideDining?: boolean; title: string; subline: string; shiftChip: ReactNode; bag: BagLine[]; flash: string | null;
   onDining: () => void; onNew: () => void; onQty: (key: string, d: number) => void; onEdit: (key: string) => void; onRemove: (key: string) => void;
   lineRemove?: "bin" | "swipe";
   /** Press and hold a line that is not sent yet. */
@@ -103,7 +103,7 @@ export function TicketPanel(p: {
       <div className="billtop">
         <div className="billtitle">
           <button className="closebill" onClick={p.onCloseSheet} aria-label="Close bill">⌄</button>
-          <button className="chanchip" onClick={p.onDining} title="Dining option — tap to change">{p.channelName} ▾</button>
+          {!p.hideDining && <button className="chanchip" onClick={p.onDining} title="Dining option — tap to change">{p.channelName} ▾</button>}
           <h2>{p.title}</h2>
           <button className="primary newcircle" onClick={p.onNew} aria-label="New order">+</button>
           <small>{p.subline}</small>

@@ -250,13 +250,20 @@ describe("several merchants on one server", () => {
     // The named owner sees the merchants, with no orders, sales or menu in what comes back.
     const seen = (await call(A, "/api/platform/merchants", { device: a.token, staff: ownerA })).json;
     expect(seen.merchants.find((m: any) => m.id === "soi19")).toMatchObject({ name: "Soi19", host: B, running: true, owners: 1, devices: 1 });
-    expect(Object.keys(seen.merchants[0]).sort()).toEqual(["active", "currency", "devices", "host", "id", "keepMonths", "mode", "name", "outletName", "owners", "path", "rewards", "rewardsLive", "running", "taxVerified"]); // taxVerified: who last checked its tax setup and when, nothing else of its books
+    expect(Object.keys(seen.merchants[0]).sort()).toEqual(["active", "currency", "devices", "host", "id", "keepMonths", "mode", "name", "outletName", "owners", "path", "rewards", "rewardsLive", "running", "serviceMode", "taxVerified"]); // taxVerified: who last checked its tax setup and when, nothing else of its books
     expect(seen.merchants.find((m: any) => m.id === "soi19").path).toBe("/sgd/soi19");
     // Adding one: checked, then its first outlet exists, an owner can be made, and a code for its first device.
     expect((await call(A, "/api/platform/merchants", { body: { id: "Bad Id", name: "", outletName: "", host: "x" }, device: a.token, staff: ownerA })).status).toBe(400);
     expect((await call(A, "/api/platform/merchants", { body: { id: "soi19", name: "Again", outletName: "X", host: "again.shop.test" }, device: a.token, staff: ownerA })).status).toBe(409);
     expect((await call(A, "/api/platform/merchants", { body: { id: "hm-mart", name: "HM Mart", outletName: "hq", host: "HMMart.shop.test", mode: "fastServe" }, device: a.token, staff: ownerA })).json).toMatchObject({ ok: true, merchant: { id: "hm-mart", host: "hmmart.shop.test", outletName: "HQ" }, startsByItself: true });
     expect((await db.query("SELECT id FROM outlets WHERE merchant_id='hm-mart'")).rows).toEqual([{ id: "HQ" }]);
+    // Onboarding (TengSern, 30 Dec 2026): a grocery is added as retail in the same step, with its first outlet's address and UEN.
+    expect((await call(A, "/api/platform/merchants", { body: { id: "grocer", name: "Grocer", outletName: "MAIN", serviceMode: "drive-through" }, device: a.token, staff: ownerA })).status).toBe(400);
+    expect((await call(A, "/api/platform/merchants", { body: { id: "grocer", name: "Grocer", outletName: "MAIN", mode: "fastServe", serviceMode: "retail", address: " 1 Market Street ", uen: "202600001A" }, device: a.token, staff: ownerA })).json).toMatchObject({ ok: true, merchant: { id: "grocer", outletName: "MAIN" } });
+    expect((await db.query("SELECT id, service_mode, address, uen FROM outlets WHERE merchant_id='grocer'")).rows).toEqual([{ id: "MAIN", service_mode: "retail", address: "1 Market Street", uen: "202600001A" }]);
+    expect((await call(A, "/api/platform/merchants", { device: a.token, staff: ownerA })).json.merchants.map((m: any) => `${m.id}:${m.serviceMode}`)).toEqual(expect.arrayContaining(["grocer:retail", "hm-mart:null"]));
+    // The first one, added with none of these, is as before.
+    expect((await db.query("SELECT service_mode, address, uen FROM outlets WHERE merchant_id='hm-mart'")).rows).toEqual([{ service_mode: null, address: null, uen: null }]);
     expect((await call(A, "/api/platform/merchants/hm-mart/owner", { body: { code: "own", name: "Mart Owner", pin: "123" }, device: a.token, staff: ownerA })).status).toBe(400); // too short for an owner
     expect((await call(A, "/api/platform/merchants/hm-mart/owner", { body: { code: "own", name: "Mart Owner", pin: "654321" }, device: a.token, staff: ownerA })).json).toEqual({ ok: true, code: "OWN", name: "Mart Owner" });
     expect((await call(A, "/api/platform/merchants/hm-mart/owner", { body: { code: "own", name: "Twice", pin: "654321" }, device: a.token, staff: ownerA })).status).toBe(409);
@@ -267,8 +274,34 @@ describe("several merchants on one server", () => {
     expect((await call(B, "/api/devices/enroll", { body: { code: code.code, name: "Stray" } })).status).toBe(401);
     // Everything was written down, in Rezein's own audit log.
     const log = (await db.query("SELECT action FROM audit_log WHERE merchant_id='bp' AND action LIKE 'platform.%' ORDER BY id")).rows.map((r) => r.action);
-    expect(log).toEqual(["platform.merchant_added", "platform.owner_added", "platform.device_code"]);
+    expect(log).toEqual(["platform.merchant_added", "platform.merchant_added", "platform.owner_added", "platform.device_code"]);
     // Switching one off.
     expect((await call(A, "/api/platform/merchants/hm-mart", { method: "PUT", body: { active: false }, device: a.token, staff: ownerA })).json.merchant.active).toBe(false);
+  });
+
+  it("a shop's getting-started list is judged from what the shop holds, and is its own (TengSern, 30 Dec 2026)", async () => {
+    const list = (await call(B, "/api/onboarding", { device: b.token, staff: ownerB })).json;
+    expect(list.steps.map((x: any) => x.id)).toEqual(["details", "tax", "items", "staff", "device", "sale"]);
+    const step = (l: any, id: string) => l.steps.find((x: any) => x.id === id);
+    // Soi19 here has one till and nothing else filled in: no address, no tax check.
+    expect(step(list, "device")).toEqual({ id: "device", done: true, count: 1 });
+    expect(step(list, "details").done).toBe(false);
+    expect(step(list, "tax").done).toBe(false);
+    expect(list.done).toBe(false);
+    expect(list.dismissed).toBe(false);
+    // Filling in the outlet's address finishes that step, with nobody ticking anything.
+    await db.query("UPDATE outlets SET address='1 Test Road' WHERE merchant_id='soi19'");
+    expect(step((await call(B, "/api/onboarding", { device: b.token, staff: ownerB })).json, "details").done).toBe(true);
+    // A second person who can sign in finishes "staff"; a cashier cannot read or put away the list.
+    const before = step(list, "staff").count;
+    await createStaff(db, { merchantId: "soi19", code: "CASH9", name: "New Cashier", role: "cashier", pin: "4321" });
+    expect(step((await call(B, "/api/onboarding", { device: b.token, staff: ownerB })).json, "staff")).toEqual({ id: "staff", done: true, count: before + 1 });
+    const cashier = await login(B, b.token, "CASH9", "4321");
+    expect((await call(B, "/api/onboarding", { device: b.token, staff: cashier })).status).toBe(403);
+    expect((await call(B, "/api/onboarding", { method: "PUT", body: { dismissed: true }, device: b.token, staff: cashier })).status).toBe(403);
+    // Putting it away is this shop's alone.
+    expect((await call(B, "/api/onboarding", { method: "PUT", body: { dismissed: true }, device: b.token, staff: ownerB })).json.dismissed).toBe(true);
+    expect((await call(A, "/api/onboarding", { device: a.token, staff: ownerA })).json.dismissed).toBe(false);
+    expect((await call(B, "/api/onboarding", { method: "PUT", body: {}, device: b.token, staff: ownerB })).json.dismissed).toBe(false);
   });
 });

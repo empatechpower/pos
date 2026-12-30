@@ -5,6 +5,7 @@ import { useOrders } from "../hooks";
 import { useShift } from "../shift";
 import { isTraining } from "../training";
 import { openCustomAction, useTillSettings } from "../till/tillSettings";
+import { GettingStarted } from "./GettingStarted";
 
 const startOfDay = () => new Date().setHours(0, 0, 0, 0);
 
@@ -30,6 +31,7 @@ export function Dashboard({ config }: { config: BusinessConfig }) {
   return (
     <div className="proto protohead dashwrap">
       <main className="dashmain">
+        <GettingStarted />
         <div className="dashstats">
           <div className="dashstat"><small>Today's sales</small><strong>{formatMoney(sales)}</strong></div>
           <div className="dashstat"><small>Orders paid today</small><strong>{paidToday.length}</strong></div>

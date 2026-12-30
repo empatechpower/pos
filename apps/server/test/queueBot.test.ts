@@ -287,6 +287,22 @@ describe("queue bot: the way back (results, proposals with Confirm / Cancel, que
     expect((await agent(`/queue/requests/${id}/claim`, { agent_run_id: "late" })).error).toBe("already_claimed");
   });
 
+  it("a summary nobody touched loses its buttons at the 30 minute mark, with nobody pressing anything (TengSern, 29 Dec 2026)", async () => {
+    const { id, message_id } = await asks(OWNER, "Change Mushroom Soup to $6.20");
+    await agent(`/queue/requests/${id}/proposal`, { claim_token: await claimOf(id), proposal: PROPOSAL });
+    await lookForResults();
+    const b = buttonsOf(); said = []; other = [];
+    clock += 29 * 60_000;
+    expect(await queue.sweep()).toBe(0);
+    await lookForResults();
+    expect(other.some((o) => o.method === "editMessageReplyMarkup")).toBe(false); // still there before the mark
+    clock += 61_000;
+    expect(await queue.sweep()).toBe(1);
+    await lookForResults();
+    expect(other.some((o) => o.method === "editMessageReplyMarkup" && o.body.message_id === b.message_id)).toBe(true); // gone
+    expect(said).toEqual([{ chat_id: OWNER, text: T5(await ref(id)), reply_to: message_id }]);
+  });
+
   it("someone else pressing Confirm is refused and nothing changes", async () => {
     const { id } = await asks(OWNER, "Change Iced Lemon Tea to $3.60");
     await agent(`/queue/requests/${id}/proposal`, { claim_token: await claimOf(id), proposal: PROPOSAL });

@@ -1648,8 +1648,9 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   const chips = (
     <>
       {mustOpenShift && <button className="selected" onClick={() => setDialog("shift")}>Open your shift</button>}
-      {dineIn && <button onClick={() => setDialog("table")}>{spot || "Select table"}</button>}
-      {dineIn && <button onClick={() => setDialog("guests")}>{pax} guest{pax === 1 ? "" : "s"}</button>}
+      {/* A retail outlet has no tables or guests (onboarding, 30 Dec 2026: a grocery's till showed both). */}
+      {dineIn && !retail && <button onClick={() => setDialog("table")}>{spot || "Select table"}</button>}
+      {dineIn && !retail && <button onClick={() => setDialog("guests")}>{pax} guest{pax === 1 ? "" : "s"}</button>}
       <button className={customerId ? "selected" : ""} aria-label="Attach member" onClick={() => setDialog("customer")}>{customerId ? `👤 ${memberInfo ? memberInfo.member.name?.split(" ")[0] || `···· ${(memberInfo.member.phone ?? "").slice(-4)}` : `···· ${customerId.slice(-4)}`}${balance !== null ? ` · ${formatMoney(balance)}` : ""}${memberInfo?.rewards.pointsEnabled ? ` · ${memberInfo.member.points} pts` : ""}` : "👤 Member"}</button>
     </>
   );
@@ -1658,7 +1659,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   const payPanelFor = (startTender?: Tender) => (payView && bag.length ? (
           <PayPanel key={startTender ?? "cash"} startTender={startTender}
             totalCents={payCheckId && checkDue ? checkDue.exactDueCents : dueLeft}
-            title={payCheckId && linked?.split ? `Check #${String(linked.split.checks.find((c) => c.id === payCheckId)?.no ?? 0).padStart(2, "0")}` : linked?.queueNumber ? `Order ${linked.queueNumber}` : nextQueue ? `Order ${nextQueue}` : channel.name}
+            title={payCheckId && linked?.split ? `Check #${String(linked.split.checks.find((c) => c.id === payCheckId)?.no ?? 0).padStart(2, "0")}` : linked?.queueNumber ? `Order ${linked.queueNumber}` : nextQueue ? `Order ${nextQueue}` : retail ? "" : channel.name}
             venue={`${config.name}${dineIn && spot ? ` · ${spot}` : ""}`}
             tenders={tenders} busy={paying || qrBusy} partial={!!payCheckId} rounding={config.pricing.tenderRounding} taken={payCheckId ? undefined : preTenders.map((v) => ({ label: v.tenderName, cents: v.amountCents }))}
             onBack={async () => { if (preTenders.length && !payCheckId && !(await askConfirm({ title: "Go back to the order?", message: `This will remove existing payments made on this order (${preTenders.map((v) => v.tenderName).join(", ")}). Hand the vouchers back to the customer.`, ok: "Remove payments and go back", cancel: "Stay" }))) return; setPayView(false); if (payCheckId) { setPayCheckId(null); setView("checks"); } }}
@@ -1773,7 +1774,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
         kitchen={linked ? Object.fromEntries(linked.lines.filter((l) => l.readyAt).map((l) => [l.lineId, l.servedAt ? "served" as const : "ready" as const])) : undefined}
         lineRemove={till.lineRemove}
         onHoldLine={channels.length > 1 && !linked?.split ? cycleLineChannel : undefined}
-        channelName={channel.name} title={linked ? (linked.queueNumber ? `Order ${linked.queueNumber}` : linked.spot ?? "Order") : nextQueue ? `Order ${nextQueue}` : "New order"} open={sheetOpen} onCloseSheet={() => setSheetOpen(false)}
+        channelName={channel.name} hideDining={retail} title={linked ? (linked.queueNumber ? `Order ${linked.queueNumber}` : linked.spot ?? "Order") : nextQueue ? `Order ${nextQueue}` : "New order"} open={sheetOpen} onCloseSheet={() => setSheetOpen(false)}
         subline={[dineIn ? spot : "", staff?.name ?? ""].filter(Boolean).join(" · ")}
         shiftChip={chips} bag={bag} flash={flash}
         onDining={() => (orderId ? notify("This order was already sent. The dining option can no longer change.") : setDialog("dining"))} onNew={newOrder}
