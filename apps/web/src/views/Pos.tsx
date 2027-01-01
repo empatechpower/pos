@@ -1826,8 +1826,8 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   const gridCents = !grid ? {} : staffDiscountCents(bag.map((b) => ({ lineId: b.key, unitCents: effUnit(b), qty: b.qty, pack: packOf(b), options: optionsOf(b) })), staffDiscounts).byDiscount;
   const gridItemCents = bag.reduce((n, l) => n + (l.discounts ?? []).reduce((m, d) => m + (gridCents[d.id] ?? 0), 0), 0);
   const gridOff: WaffleRow[] = !grid ? [] : [
-    ...billDiscounts.filter((d) => (gridCents[d.id] ?? 0) > 0).map((d) => ({ label: `${d.reason || "Discount"}${d.kind === "percent" ? ` ${d.value}%` : ""}`, cents: gridCents[d.id]! })),
-    ...(priced.couponDiscount > 0 ? [{ label: `${coupon?.title || "Discount code"}${coupon?.kind === "percent" ? ` ${coupon.value}%` : ""}`, cents: priced.couponDiscount }] : []),
+    ...billDiscounts.filter((d) => (gridCents[d.id] ?? 0) > 0).map((d) => ({ label: `${d.reason || "Discount"}${d.kind === "percent" && !(d.reason || "").includes(`${d.value}%`) ? ` ${d.value}%` : ""}`, cents: gridCents[d.id]! })),
+    ...(priced.couponDiscount > 0 ? [{ label: `${coupon?.title || "Discount code"}${coupon?.kind === "percent" && !(coupon.title || "").includes(`${coupon.value}%`) ? ` ${coupon.value}%` : ""}`, cents: priced.couponDiscount }] : []),
     ...(gridItemCents > 0 ? [{ label: "Total Item Discounts", cents: gridItemCents }] : []),
     ...promo.applied.filter((x) => x.savingCents > 0).map((x) => ({ label: x.name, cents: x.savingCents })),
     ...[...vouchers, ...(openedOrder?.vouchersRedeemed ?? [])].map((v) => ({ label: `Voucher ${v.code}`, cents: v.amountCents })),
