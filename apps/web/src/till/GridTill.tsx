@@ -718,7 +718,7 @@ export function GridStockMore({ page, online, shop, outletId, onHome, onLeave, m
         ) : (
           <>
             {ok.items.length ? (
-              <div className="scroll"><table className="plain"><thead><tr><th>Item</th><th>System Qty</th><th>Counted Qty</th></tr></thead><tbody>{ok.items.map((i) => <tr key={i.id}><td><b>{i.name}</b></td><td>{i.onHand} {i.unit}</td><td><input className="gt-count" type="number" min={0} inputMode="numeric" aria-label={`Counted quantity for ${i.name}`} value={counted[i.id] ?? ""} onChange={(e) => setCounted((c) => ({ ...c, [i.id]: e.target.value }))} /></td></tr>)}</tbody></table></div>
+              <div className="scroll"><table className="plain"><thead><tr><th>Item</th><th>System Qty</th><th>Counted Qty</th></tr></thead><tbody>{ok.items.map((i) => <tr key={i.id}><td><b>{i.name}</b></td><td>{i.onHand} {i.unit}</td><td><input className="gt-stcount" type="number" min={0} inputMode="numeric" aria-label={`Counted quantity for ${i.name}`} value={counted[i.id] ?? ""} onChange={(e) => setCounted((c) => ({ ...c, [i.id]: e.target.value }))} /></td></tr>)}</tbody></table></div>
             ) : <p className="gt-none">No stock items yet. A manager adds them in Manager.</p>}
             {said ? <p className="gt-said" role="status">{said}</p> : null}
             <p className="gt-cashbtns">{ok.items.length ? <button disabled={busy} onClick={() => void submit()}>SAVE STOCK TAKING</button> : null}<button className="alt" onClick={() => (Object.values(counted).some((v) => v.trim() !== "") ? setLeave(true) : onLeave())}>Leave Stock Taking</button></p>
@@ -838,7 +838,7 @@ function DayBlocks({ d, extra }: { d: ReturnType<typeof useDay>; extra?: React.R
           <div><span>Net Sales</span><b>{formatMoney(s.netCents)}</b></div>
           <div><span>Number of Receipt</span><b>{d.receipts}</b></div>
           <div><span>Number of Pax</span><b>{d.pax}</b></div>
-          <div><span>Avg Net Sales Per Receipt</span><b>{formatMoney(s.orders ? Math.round(s.netCents / s.orders) : 0)}</b></div>
+          <div><span>Avg Net Sales Per Receipt</span><b>{formatMoney(d.receipts ? Math.round(s.netCents / d.receipts) : 0)}</b></div>
           {extra}
         </div>
         {block("Discount", [["Total Discount", formatMoney(s.discountsCents)]])}
@@ -894,7 +894,7 @@ export function GridSettlement({ online, shop, orders, config, categoryOf, unpai
     setBusy(false);
     if (!("res" in r)) return setSaid(r.problem);
     const j = (await r.res.json().catch(() => ({}))) as { error?: string; count?: number; dayEnd?: DayEnd };
-    if (r.res.ok && j.dayEnd) return setSaid(`Day closed: ${j.dayEnd.shifts} shift${j.dayEnd.shifts === 1 ? "" : "s"}, ${j.dayEnd.orders} orders, ${formatMoney(j.dayEnd.salesCents)}.`);
+    if (r.res.ok && j.dayEnd) return setSaid(`Day closed: ${j.dayEnd.shifts} shift${j.dayEnd.shifts === 1 ? "" : "s"}, ${j.dayEnd.orders} order${j.dayEnd.orders === 1 ? "" : "s"}, ${formatMoney(j.dayEnd.salesCents)}.`);
     setSaid(j.error === "shifts_still_open" ? `${j.count} shift${j.count === 1 ? " is" : "s are"} still open. Close every shift first.` : r.res.status === 403 ? "Only a manager can close the day." : "The day could not be closed.");
   };
   return (

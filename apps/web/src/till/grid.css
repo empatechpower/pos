@@ -326,7 +326,7 @@ p.gt-cashbtns { margin-top: 4px; }
 .gt-chips button.urgent b { color: var(--red); font-weight: 800; }
 .gt-urg { font-style: normal; background: var(--red); color: #fff; font-weight: 700; font-size: .75em; padding: 2px 8px; border-radius: 99px; margin-left: 8px; }
 .gt-side .sub button { padding-left: 46px; font-size: .95em; }
-.gt-count { width: 110px; border: 1.5px solid #b9c6cf; border-radius: 6px; padding: 7px 9px; font: inherit; }
+.gt-stcount { width: 110px; border: 1.5px solid #b9c6cf; border-radius: 6px; padding: 7px 9px; font: inherit; }
 
 /* A customer's own order nobody has accepted yet: a mark on the top bar, and a notice at the bottom left that never covers the cart. */
 .gt-newbadge { background: #c0392b; color: #fff; border-radius: 1em; padding: .35em .8em; font-size: .8em; font-weight: 700; text-decoration: none; white-space: nowrap; margin-right: .6em; animation: gt-pulse 1.2s ease-in-out infinite; }
