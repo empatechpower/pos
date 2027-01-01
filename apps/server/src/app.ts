@@ -651,7 +651,7 @@ export async function buildApp({ config, store, db, catalog, catalogAdmin, print
   });
 
   // Screen choices that belong to the person, not the till: which side the menu sits on, and how big the text is.
-  const PREF_VALUES: Record<string, string[]> = { menuSide: ["left", "right"], textSize: ["compact", "standard", "large", "xl"], look: ["standard", "orange-waffle"] };
+  const PREF_VALUES: Record<string, string[]> = { menuSide: ["left", "right"], textSize: ["compact", "standard", "large", "xl"], look: ["standard", "orange-waffle", "blue-grid"] };
   // A person's own menu layout rides along with their other choices (null clears it, so they see the shop's again).
   const cleanPrefs = (v: unknown) => {
     const o = (v ?? {}) as Record<string, unknown>;

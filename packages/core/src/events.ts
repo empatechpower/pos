@@ -43,6 +43,8 @@ export type OrderEventBody =
       serviceRate?: number;
       /** "online" = placed by a customer in the ordering app; the shop must accept it before the kitchen sees it. */
       source?: "pos" | "online";
+      /** The staff member who opened it on a till (the Order List's "Created By"). Missing on customers' own orders and on older orders. */
+      byName?: string;
       customerName?: string;
       customerPhone?: string;
       /** The signed-in member who placed it (set by the server only, never by a client). */
@@ -73,6 +75,8 @@ export type OrderEventBody =
   | { type: "LineFired"; lineId: string; byName?: string }
   /** The guest count changed after the order was opened. */
   | { type: "GuestsChanged"; pax: number; byName?: string }
+  /** The order's place in the kitchen's queue: Normal or Urgent. An urgent order is marked on the kitchen screen. */
+  | { type: "PrioritySet"; urgent: boolean; byName?: string }
   /** The guest check was printed or the bill was asked for. */
   | { type: "BillRequested"; byName?: string }
   /** The waiter lets the guests pay this bill from the table (kickoff specification C4: nothing is paid at a table until staff release it), and takes that back. Anything added to the bill afterwards locks it again. */
@@ -237,6 +241,10 @@ export interface OrderState {
   /** The service charge rate the order was opened at. Undefined on older orders: the shop's rate applies. */
   serviceRate?: number;
   source: "pos" | "online";
+  /** The staff member who opened it on a till, when that was recorded. */
+  openedByName?: string;
+  /** Marked Urgent for the kitchen. */
+  urgent?: boolean;
   customerName?: string;
   customerPhone?: string;
   memberId?: string;
@@ -346,7 +354,7 @@ export function reduceOrder(orderId: string, events: readonly OrderEvent[]): Ord
   for (const e of mine) {
     if (e.type === "OrderOpened") {
       if (state) continue; // first open wins
-      state = { orderId, ...(typeof e.replacesOrderId === "string" && e.replacesOrderId ? { replaces: e.replacesOrderId } : {}), fulfilment: e.fulfilment, channelId: e.channelId, channelName: e.channelName, serviceCharge: e.serviceCharge, ...(typeof e.taxOn === "boolean" ? { taxOn: e.taxOn } : {}), ...(typeof e.serviceRate === "number" && e.serviceRate >= 0 && e.serviceRate <= 0.5 ? { serviceRate: e.serviceRate } : {}), source: e.source ?? "pos", customerName: e.customerName, customerPhone: e.customerPhone, memberId: e.memberId, scheduledFor: e.scheduledFor, fireAt: e.fireAt, ...(e.onTab ? { onTab: true } : {}), spot: e.spot, ...(Number.isInteger(e.pax) && (e.pax as number) > 0 ? { pax: e.pax } : {}), queueNumber: e.queueNumber, ...(isTempNumber(e.tempNumber) ? { tempNumber: e.tempNumber } : {}), openedAt: e.ts, lines: [], payments: [], stage: "open" };
+      state = { orderId, ...(typeof e.replacesOrderId === "string" && e.replacesOrderId ? { replaces: e.replacesOrderId } : {}), ...(typeof e.byName === "string" && e.byName.trim() ? { openedByName: e.byName.trim().slice(0, 60) } : {}), fulfilment: e.fulfilment, channelId: e.channelId, channelName: e.channelName, serviceCharge: e.serviceCharge, ...(typeof e.taxOn === "boolean" ? { taxOn: e.taxOn } : {}), ...(typeof e.serviceRate === "number" && e.serviceRate >= 0 && e.serviceRate <= 0.5 ? { serviceRate: e.serviceRate } : {}), source: e.source ?? "pos", customerName: e.customerName, customerPhone: e.customerPhone, memberId: e.memberId, scheduledFor: e.scheduledFor, fireAt: e.fireAt, ...(e.onTab ? { onTab: true } : {}), spot: e.spot, ...(Number.isInteger(e.pax) && (e.pax as number) > 0 ? { pax: e.pax } : {}), queueNumber: e.queueNumber, ...(isTempNumber(e.tempNumber) ? { tempNumber: e.tempNumber } : {}), openedAt: e.ts, lines: [], payments: [], stage: "open" };
       continue;
     }
     if (!state) continue; // events that arrived before the open are applied once it exists on the next replay
@@ -486,6 +494,9 @@ export function reduceOrder(orderId: string, events: readonly OrderEvent[]): Ord
       }
       case "GuestsChanged":
         if (Number.isInteger(e.pax) && e.pax > 0 && e.pax < 100) state.pax = e.pax;
+        break;
+      case "PrioritySet":
+        if (e.urgent === true) state.urgent = true; else delete state.urgent;
         break;
       case "BillRequested":
         state.billAskedAt = e.ts;

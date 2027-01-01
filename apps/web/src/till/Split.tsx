@@ -12,8 +12,8 @@ export interface KeepSet { name: string; lineIds: string[] }
  * with its name and a line saying what it does; tapping one goes straight to its own dialog. Check totals are fixed when the split is made and always
  * add up to the order total.
  */
-export function SplitDialog({ totalCents, lines, keep = [], guests, onCreate, onClose }: { totalCents: number; lines: SplitLineIn[]; /** Promotion sets that may not be divided across checks. */ keep?: KeepSet[]; /** The order's guest count: the starting number of people for an even split. */ guests?: number; onCreate: (method: Method, plan: CheckPlan[]) => void; onClose: () => void }) {
-  const [step, setStep] = useState<"pick" | "even" | "manual" | "item">("pick");
+export function SplitDialog({ totalCents, lines, keep = [], guests, onCreate, onClose, start }: { /** Open straight at one method (the F-Template's Split Options box has already asked). */ start?: "even" | "item"; totalCents: number; lines: SplitLineIn[]; /** Promotion sets that may not be divided across checks. */ keep?: KeepSet[]; /** The order's guest count: the starting number of people for an even split. */ guests?: number; onCreate: (method: Method, plan: CheckPlan[]) => void; onClose: () => void }) {
+  const [step, setStep] = useState<"pick" | "even" | "manual" | "item">(start ?? "pick");
   const [n, setN] = useState(String(Math.max(2, guests ?? 2)));
   const [draft, setDraft] = useState<number[]>([]); // manual: the amounts carved out so far
   const [amount, setAmount] = useState("");

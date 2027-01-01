@@ -244,7 +244,7 @@ describe("merchant queue API", () => {
     // The same message again adds nothing.
     expect((await bot("POST", `/queue/requests/${id}/followup`, { telegram_user_id: OWNER, telegram_message_id: 9001, text: "Iced Lemon Tea, $3.50" })).json).toMatchObject({ changed: false });
     expect((await bot("GET", `/queue/requests/${id}`)).json.followups).toHaveLength(1);
-    expect((await bot("POST", `/queue/requests/${id}/followup`, { telegram_user_id: OTHER_SHOP, telegram_message_id: 9002, text: "x" })).status).toBe(200); // not waiting for an answer any more: ignored
+    expect((await bot("POST", `/queue/requests/${id}/followup`, { telegram_user_id: OTHER_SHOP, telegram_message_id: 9002, text: "x" })).status).toBe(403); // waiting to be worked on, so it could take more words, but never another shop's
     expect((await claim(id)).status).toBe(200);
   });
 

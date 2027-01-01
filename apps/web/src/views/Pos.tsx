@@ -4,7 +4,9 @@ import { getSyncStatus } from "../sync";
 import { askConfirm, askText } from "../proto/confirm";
 import { ProtoDialog, ProtoModal } from "../proto/ProtoDialog";
 import { lookOf } from "../looks";
-import { WaffleTill, WaffleDiscounts, type WaffleRow, WaffleRetrieve, WaffleMember } from "../till/WaffleTill";
+import { GridMerge, GridPax, GridSplitOptions, GridVoid, GridCash, GridCredit, GridDaily, GridPending, GridScheduled, GridStockMore, GridFulfilled, GridSettings, GridSettlement, GridHome, GridPreSettlement, GridStock, GridOrders, GridServing, TillShell, type ActiveOrder, type OrderRow } from "../till/GridTill";
+import { statusOf } from "./Orders";
+import { WaffleDiscounts, type WaffleRow, WaffleRetrieve, WaffleMember } from "../till/WaffleTill";
 import { WaffleMemberCard, WaffleVoid } from "../till/WaffleDialogs";
 import { cachedPolicy, loadDiscountPolicy, needsApproval } from "../discountPolicy";
 import { WaffleOptions } from "../till/WaffleOptions";
@@ -34,16 +36,16 @@ import { ManageItem } from "../till/ManageItem";
 import { CancelOrderDialog, OpenPriceDialog, CustomerDialog, GiftCardDialog, DiningDialog, DoneDialog, ExtraItemDialog, FeeDialog, GuestsDialog, HeldDialog, QuantityDialog, TaxDialog, loadMember, BarcodeDialog, BarcodeChoiceDialog, CouponDialog, HandoverDialog, InvoiceDialog, couponCents, memberVoucherCoupon, type HandoverOrder, type MemberSummary, type TillCoupon , type TillVoucher } from "../till/Dialogs";
 import { TEXT_SCALE, loadPrefs, setLayout, usePrefs } from "../prefs";
 import { arrange, arrangeAll, loadTillSettings, openCustomAction, saveTill, useTillSettings, actionsPref, tendersPref, ACTION_POOL } from "../till/tillSettings";
-import { onRouteChange, queryParams } from "../nav";
+import { go, onRouteChange, queryParams } from "../nav";
 import { isTraining } from "../training";
-import { logCancelled } from "../cancelLog";
+import { cancelReasons, logCancelled } from "../cancelLog";
 import { loadFloor, saveFloor, tableNames, useFloor } from "../floor";
 import { TableMap } from "../till/TableMap";
 import { ChecksBoard, SplitDialog } from "../till/Split";
 import { askForBill, courseProgress, fireNextCourse, isSeatedOrder, mergeTables, setBillReleased, tableInfo, transferTable, unmergeProblem, unmergeTables } from "../till/tableOps";
 import { RefundPanel } from "./RefundPanel";
 import { BuilderSheet } from "./BuilderSheet";
-import { couponWorth, tillMenuFor, groupedBuild, hasBuilder, priceBuild, upsellOffers, type BuildInput, type StoredBuild, type UpsellOffer } from "@pos/core";
+import { couponWorth, kitchenLines, orderLabel, tillMenuFor, type OrderLine, groupedBuild, hasBuilder, priceBuild, upsellOffers, type BuildInput, type StoredBuild, type UpsellOffer } from "@pos/core";
 import { simulatePayment, usePaySound } from "../paySound";
 
 const startOfDay = () => new Date().setHours(0, 0, 0, 0);
@@ -84,6 +86,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
   const [orderId, setOrderId] = useState<string | null>(() => saved?.orderId ?? null);
   const [view, setView] = useState<"order" | "tables" | "checks">(() => (queryParams().get("view") === "tables" ? "tables" : "order"));
   const [payCheckId, setPayCheckId] = useState<string | null>(null);
+  const urgentRef = useRef(false);
   const [splitOpen, setSplitOpen] = useState(false);
   const [clearAsk, setClearAsk] = useState(false);
   const [clearMsg, setClearMsg] = useState("");
@@ -470,6 +473,18 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     else setBag((cur) => cur.map((l) => (l.key === target.key ? { ...l, discounts: [...(l.discounts ?? []), d] } : l)));
   }
 
+  /** The F-Template's line panel: other choices for a line still on the till. The same choices as a line already there become one line. */
+  const gridOptions = (old: BagLine, selection: ChosenOptionInput[]) => {
+    if (splitLocked()) return notify(SPLIT_LOCKED);
+    const r = resolveOptions(old.item.options, selection);
+    if (!r.ok) return;
+    const key = `${old.item.id}#${r.key}`;
+    if (key === old.key) return;
+    setBag((cur) => (cur.some((l) => l.key === key)
+      ? cur.filter((l) => l.key !== old.key).map((l) => (l.key === key ? { ...l, qty: l.qty + old.qty } : l))
+      : cur.map((l) => (l.key === old.key ? { ...l, key, selection, options: r.options, ...unitOf(l.item, r.extraCents), override: undefined } : l))));
+    return key;
+  };
   const [picking, setPicking] = useState<MenuEntry | null>(null);
   /** A scanned code that is on more than one item, waiting for the cashier to say which. */
   const [codeChoice, setCodeChoice] = useState<{ code: string; matches: BarcodeMatch<MenuEntry>[] } | null>(null);
@@ -862,6 +877,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       queueNumber = config.modules.queue && config.queuePrefix ? formatQueueNumber(code, nextQueueCounter(code, todays)) : undefined;
       await record(id, {
         type: "OrderOpened",
+        ...(staff ? { byName: staff.name } : {}),
         fulfilment,
         channelId,
         channelName: channel.name,
@@ -872,6 +888,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
         ...(channel.kind === "dine_in" && pax > 0 ? { pax } : {}),
         queueNumber,
       });
+      if (urgentRef.current) await record(id, { type: "PrioritySet", urgent: true, ...(staff ? { byName: staff.name } : {}) });
     } else if (linked && channel.kind === "dine_in" && pax > 0 && pax !== linked.pax) {
       await record(id, { type: "GuestsChanged", pax, ...(staff ? { byName: staff.name } : {}) });
     }
@@ -1115,6 +1132,22 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     await record(orderId, { type: "LineVoided", lineId: l.sent.lineId, reason, approvedBy: approver.id, approvedByName: approver.name, ...(staff ? { byName: staff.name } : {}) });
     setBag((cur) => cur.filter((x) => x.key !== key));
     notify(`${l.item.name} voided.`);
+  };
+  /** The F-Template's VOID: the ticked items go, with one reason. Unsent ones simply leave the cart; ones the kitchen has are voided with who allowed it. */
+  const gridVoidDone = async (keys: string[], reason: string) => {
+    const chosen = bag.filter((l) => keys.includes(l.key));
+    if (!chosen.length) return;
+    // The whole of a ticket never sent: the shop's own cancel (its record, and a manager where this cashier may not).
+    if (!orderId && chosen.length === bag.length) return void doCancelOrder(reason, "");
+    const sentOnes = chosen.filter((l) => l.sent);
+    if (sentOnes.length && orderId) {
+      if (!staff) return notify("Sign in first.");
+      const approver = hasPerm(staff, "item.void") || hasPerm(staff, "order.refund") ? { id: staff.code, name: staff.name } : await askManager("item.void", "void an item", `Voiding ${sentOnes.map((l) => l.item.name).join(", ")}`);
+      if (!approver) return notify("Nothing was voided.");
+      for (const l of sentOnes) await record(orderId, { type: "LineVoided", lineId: l.sent!.lineId, reason, approvedBy: approver.id, approvedByName: approver.name, byName: staff.name });
+    }
+    setBag((cur) => cur.filter((l) => !keys.includes(l.key)));
+    notify(`${chosen.length} item${chosen.length === 1 ? "" : "s"} voided.`);
   };
   /** Retail: a shop that sells by scanning. No tables, no kitchen; a scan anywhere on the selling screen adds the item. */
   const retail = config.serviceMode === "retail";
@@ -1664,11 +1697,13 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
             tenders={tenders} busy={paying || qrBusy} partial={!!payCheckId} rounding={config.pricing.tenderRounding} taken={payCheckId ? undefined : preTenders.map((v) => ({ label: v.tenderName, cents: v.amountCents }))}
             onBack={async () => { if (preTenders.length && !payCheckId && !(await askConfirm({ title: "Go back to the order?", message: `This will remove existing payments made on this order (${preTenders.map((v) => v.tenderName).join(", ")}). Hand the vouchers back to the customer.`, ok: "Remove payments and go back", cancel: "Stay" }))) return; setPayView(false); if (payCheckId) { setPayCheckId(null); setView("checks"); } }}
             onDone={(t, r, ref) => void payDone(t, r, ref)}
-            onSplit={!payCheckId && floor.splitBill && bag.length > 0 && !linked?.split ? () => setSplitOpen(true) : undefined}
+          onSplit={!payCheckId && floor.splitBill && bag.length > 0 && !linked?.split ? () => setSplitOpen(true) : undefined}
           />
   ) : null);
   const payPanel = payPanelFor();
   const waffle = lookOf(prefs.look) === "orange-waffle";
+  // The F-Template: its own layout over the same till. `shell` is either of the two looks that draw the whole order screen themselves.
+  const grid = lookOf(prefs.look) === "blue-grid", shell = waffle || grid;
   // The W-Template's discount list (the shop's own reasons), and whether the usual discount screen was asked for from it ("Variable").
   const [waffleReasons, setWaffleReasons] = useState<string[]>(() => cachedPolicy().reasons ?? []);
   const [waffleFixed, setWaffleFixed] = useState<Record<string, number>>(() => cachedPolicy().fixed ?? {});
@@ -1690,15 +1725,123 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     setBillDiscounts((cur) => cur.filter((d) => d.existing));
     applyChoice({ kind: "percent", value: percent, reason: name, ...(approver ? { approver } : {}) });
   };
+  // The F-Template's "Add Discount" box: the shop's own named discounts (Manager > Discounts), given to the whole bill (one only) or
+  // to the lines the cashier ticks. The sums, the cashier's limit and the manager's approval are the till's own.
+  const gridFixed = !grid ? [] : Object.entries(waffleFixed).filter(([, pc]) => pc > 0 && pc <= 100).map(([name, percent]) => ({ name, percent }));
+  const gridDisc = !grid ? undefined : {
+    list: gridFixed,
+    bill: billDiscounts.find((d) => !d.existing && d.kind === "percent" && waffleFixed[d.reason] === d.value)?.reason ?? null,
+    item: Object.fromEntries(gridFixed.map((f) => [f.name, bag.filter((l) => l.discounts?.some((d) => !d.existing && d.reason === f.name)).map((l) => l.key)] as const).filter(([, keys]) => keys.length)) as Record<string, string[]>,
+  };
+  const gridApply = async (bill: string | null, item: Record<string, string[]>, account?: { id: string; name: string }) => {
+    if (splitLocked()) return notify(SPLIT_LOCKED);
+    const top = Math.max(0, bill ? waffleFixed[bill] ?? 0 : 0, ...Object.keys(item).map((n) => waffleFixed[n] ?? 0));
+    // "Select Account": the person who typed their code and PIN there gives the discount, so nobody is asked again.
+    const approver = account ? account : top > 0 && needsApproval(hasPerm(staff, "discount.approve"), cachedPolicy(), { kind: "percent", value: top }) ? await askManager("discount.approve", "discount", `${bill ?? Object.keys(item)[0]}: ${top}% off`) : undefined;
+    if (approver === null) return;
+    const by = approver ? { approver } : {};
+    const names = new Set(gridFixed.map((f) => f.name));
+    // One bill discount at a time: choosing one here replaces any other the cashier gave on this screen.
+    setBillDiscounts((cur) => [...cur.filter((d) => d.existing || (!bill && !names.has(d.reason))), ...(bill ? [{ id: newId(), kind: "percent" as const, value: waffleFixed[bill]!, reason: bill, ...by }] : [])]);
+    setBag((cur) => cur.map((l) => {
+      const kept = (l.discounts ?? []).filter((d) => d.existing || !names.has(d.reason));
+      const add = Object.entries(item).filter(([, keys]) => keys.includes(l.key)).map(([n]) => ({ id: newId(), kind: "percent" as const, value: waffleFixed[n]!, reason: n, ...by }));
+      return add.length || kept.length !== (l.discounts?.length ?? 0) ? { ...l, discounts: [...kept, ...add] } : l;
+    }));
+  };
+  // A closed order opened from its ORDER LIST, and the till's own Return or Void box opened from its REFUND button.
+  const [gridPaid, setGridPaid] = useState<string | null>(null);
+  const [gridRefund, setGridRefund] = useState<string | null>(null);
+  /** The look's own boxes: VOID's pick-the-items box, Split Options (and the method it chose), MERGE. */
+  const [gridVoid, setGridVoid] = useState(false);
+  const [gridSplit, setGridSplit] = useState<null | "ask" | "even" | "item">(null);
+  const [gridMerge, setGridMerge] = useState(false);
+  /** After COMBINE ORDERS: the cart is read again once the combined order has arrived (this many merges on it). */
+  const [mergeWait, setMergeWait] = useState<number | null>(null);
+  useEffect(() => { if (mergeWait === null || !linked) return; if ((linked.mergedFrom?.length ?? 0) >= mergeWait) { setMergeWait(null); loadOrder(linked); } }, [mergeWait, linked]); // eslint-disable-line react-hooks/exhaustive-deps
+  const gridCombine = async (ids: string[]): Promise<string | null> => {
+    if (!linked) return "Send this order first.";
+    let into = linked;
+    for (const id of ids) {
+      const from = orders.find((o) => o.orderId === id);
+      if (!from) continue;
+      const bad = await mergeTables(from, into, staff?.name);
+      if (bad) return bad;
+      // The next one adds to what this one left (guests and note), not to what the order had before.
+      into = { ...into, ...(from.pax || into.pax ? { pax: (from.pax ?? 0) + (into.pax ?? 0) } : {}), ...(from.note ? { note: [into.note, from.note].filter(Boolean).join(" | ").slice(0, 200) } : {}) };
+    }
+    setMergeWait((linked.mergedFrom?.length ?? 0) + ids.length);
+    notify("Orders combined into this order.");
+    return null;
+  };
+  // The "queue" chip: Normal or Urgent. On an order not yet opened it is remembered and recorded when the order opens.
+  const [urgentPick, setUrgentPick] = useState(false);
+  const urgentNow = linked ? !!linked.urgent : urgentPick;
+  urgentRef.current = grid && !linked && urgentPick;
+  // The choice is for one order: once that order exists (or its cart is emptied) the next one starts as Normal.
+  useEffect(() => { if (orderId || !bag.length) setUrgentPick(false); }, [orderId, bag.length]);
+  const toggleUrgent = () => { if (linked) void record(linked.orderId, { type: "PrioritySet", urgent: !linked.urgent, ...(staff ? { byName: staff.name } : {}) }); else setUrgentPick((x) => !x); };
+  useEffect(() => { if (!bag.length && !orderId) setUrgentPick(false); }, [bag.length, orderId]);
+  // An order voided from that box while it is on the till: the till lets go of it and goes back to HOME.
+  const gridGone = grid && !!orderId && !!orders.find((o) => o.orderId === orderId)?.voided;
+  useEffect(() => { if (!gridGone) return; setGridRefund(null); setPayView(false); setPayCheckId(null); resetOrder(); if (tableService) goTables(); else setView("tables"); notify("Order voided."); }, [gridGone]); // eslint-disable-line react-hooks/exhaustive-deps
+  // SERVE: the same record the kitchen screen's "Served" makes, so the two always agree. A line the kitchen had not marked made is
+  // marked made by it; once everything is served, an order that is not a table's open bill is finished, exactly as on the kitchen screen.
+  const [gridServe, setGridServe] = useState<string | null>(null);
+  const serveLines = async (o: OrderState, ids: string[]) => {
+    if (!ids.length) return;
+    await record(o.orderId, { type: "LinesServed", lineIds: ids, ...(staff ? { byName: staff.name } : {}) });
+    const k = kitchenLines(o);
+    if ([...k.toMake, ...k.ready].every((l) => ids.includes(l.lineId))) {
+      if (o.stage === "open" || o.stage === "preparing") await record(o.orderId, { type: "StageSet", stage: "ready" });
+      if (o.stage !== "completed" && o.stage !== "cancelled" && (o.fulfilment !== "dine_in" || config.paymentTiming === "prepay")) await record(o.orderId, { type: "StageSet", stage: "completed" });
+    }
+  };
+  const canServe = (id?: string | null) => { const o = id ? orders.find((x) => x.orderId === id) : undefined; if (!o || o.voided || o.stage === "cancelled") return false; const k = kitchenLines(o); return k.toMake.length + k.ready.length + k.served.length > 0; };
+  // Its side menu, the same on its three screens.
+  const gridMenu = { staff: staff?.name ?? "", config, onHome: () => { setGridList(false); if (tableService) goTables(); else setView("tables"); }, onList: () => setGridList(true), onFulfilled: () => setGridPage("fulfilled"), onPre: staff ? () => setGridPage("pre") : undefined, onStock: staff ? () => setGridPage("stock") : undefined, onBalance: staff ? () => setGridPage("cash") : undefined, onSettle: staff ? () => setGridPage("settle") : undefined, onDaily: staff ? () => setGridPage("daily") : undefined, onSettings: staff ? () => setGridPage("settings") : undefined, onPage: staff ? (pg: "credit" | "pending" | "scheduled" | "stockhistory" | "stocktaking" | "stocktakinghistory") => setGridPage(pg) : undefined, onCash: staff ? () => setDialog("shift") : undefined, onReports: staff ? () => setDialog("reports") : undefined };
+  // Its ORDER LIST: every order this till knows, newest first.
+  const [gridPage, setGridPage] = useState<null | "list" | "fulfilled" | "pre" | "stock" | "cash" | "settle" | "daily" | "settings" | "credit" | "pending" | "scheduled" | "stockhistory" | "stocktaking" | "stocktakinghistory">(null);
+  const gridList = gridPage === "list", setGridList = (on: boolean) => setGridPage(on ? "list" : null);
+  const gridRows: OrderRow[] = !grid || !(gridList || gridPage === "credit" || gridPage === "scheduled") ? [] : [...orders].filter((o) => o.lines.length > 0).sort((a, b) => b.openedAt - a.openedAt).slice(0, 300).map((o) => {
+    const st = statusOf(o, config), total = orderTotals(o, config).total, got = confirmedPaid(o);
+    return { id: o.orderId, no: orderLabel(o), dest: o.spot ? `Table ${o.spot.replace(/^table\s+/i, "")}` : o.channelName ?? (o.fulfilment === "dine_in" ? "Dine In" : o.fulfilment === "delivery" ? "Delivery" : "Takeaway"),
+      status: st === "open" ? (got > 0 ? "Part Paid" : "Open") : st === "paid" ? "Paid" : st === "refunded" ? "Refunded" : st === "voided" ? "Voided" : "Cancelled", tone: st === "paid" ? "green" : st === "open" ? "" : "red", active: st === "open",
+      ...(o.customerName ? { customer: o.customerName } : {}), ...(o.payments.some((x) => x.confirmed && x.method === "credit") ? { storeCents: o.payments.reduce((n, x) => n + (x.confirmed && x.method === "credit" ? x.amountCents : 0), 0) } : {}),
+      ...(o.scheduledFor ? { scheduledFor: o.scheduledFor, items: o.lines.filter((l) => l.qty > 0).map((l) => ({ name: l.name, qty: l.qty })) } : {}),
+      by: o.openedByName ?? (o.source === "online" ? "Customer" : "-"), ...(o.urgent ? { urgent: true } : {}), src: o.source === "online" ? "Online" : "POS", cents: total, media: o.payments.filter((x) => x.confirmed).map((x) => `${(x.tenderName ?? x.method).toUpperCase()} (${formatMoney(x.amountCents)})`).join(" · "), balCents: st === "open" ? Math.max(0, total - got) : 0,
+      type: o.fulfilment === "dine_in" ? "di" : o.fulfilment === "delivery" ? "dl" : "ta" };
+  });
+  // Its "Fulfilled Order" page: what today's orders asked the kitchen for, what is made, and what is still to do, by category and by item.
+  const gridFulfilled = !grid || gridPage !== "fulfilled" ? [] : (() => {
+    const day = new Date(); day.setHours(0, 0, 0, 0);
+    const catOf = new Map(tillMenu.map((m) => [m.id, m.category]));
+    return orders.filter((o) => o.openedAt >= day.getTime() && !o.voided && o.stage !== "cancelled" && !o.mergedInto).flatMap((o) => { const k = kitchenLines(o); return [...k.toMake.map((l) => ({ l, done: false })), ...k.ready.map((l) => ({ l, done: true })), ...k.served.map((l) => ({ l, done: true }))]; })
+      .map(({ l, done }) => ({ category: catOf.get(l.productId) ?? "Other", item: l.name, qty: l.qty, done: done ? l.qty : 0 }));
+  })();
+  // Its HOME screen's "Active Orders": the outlet's orders that still have something to pay, newest first.
+  const gridActive: ActiveOrder[] = !grid || view !== "tables" ? [] : orders.filter((o) => !o.voided && o.stage !== "cancelled" && !o.mergedInto && !o.refunds?.length && o.lines.length > 0).map((o) => ({ o, total: orderTotals(o, config).total, got: confirmedPaid(o) })).filter((x) => x.got < x.total)
+    .sort((a, b) => b.o.openedAt - a.o.openedAt).map(({ o, total, got }): ActiveOrder => ({ id: o.orderId, no: orderLabel(o), at: o.openedAt, type: o.channelName ?? (o.fulfilment === "dine_in" ? "Dine In" : "Takeaway"), tag: o.spot ?? "", cents: total - got, paid: got > 0 }));
+  // Its totals: each bill discount by its own name directly under SUBTOTAL, the lines' discounts as one sum, a code by the discount's name.
+  const gridCents = !grid ? {} : staffDiscountCents(bag.map((b) => ({ lineId: b.key, unitCents: effUnit(b), qty: b.qty, pack: packOf(b), options: optionsOf(b) })), staffDiscounts).byDiscount;
+  const gridItemCents = bag.reduce((n, l) => n + (l.discounts ?? []).reduce((m, d) => m + (gridCents[d.id] ?? 0), 0), 0);
+  const gridOff: WaffleRow[] = !grid ? [] : [
+    ...billDiscounts.filter((d) => (gridCents[d.id] ?? 0) > 0).map((d) => ({ label: `${d.reason || "Discount"}${d.kind === "percent" ? ` ${d.value}%` : ""}`, cents: gridCents[d.id]! })),
+    ...(priced.couponDiscount > 0 ? [{ label: `${coupon?.title || "Discount code"}${coupon?.kind === "percent" ? ` ${coupon.value}%` : ""}`, cents: priced.couponDiscount }] : []),
+    ...(gridItemCents > 0 ? [{ label: "Total Item Discounts", cents: gridItemCents }] : []),
+    ...promo.applied.filter((x) => x.savingCents > 0).map((x) => ({ label: x.name, cents: x.savingCents })),
+    ...[...vouchers, ...(openedOrder?.vouchersRedeemed ?? [])].map((v) => ({ label: `Voucher ${v.code}`, cents: v.amountCents })),
+    ...(priced.pointsDiscount > 0 ? [{ label: `Points (${priced.pointsUsed})`, cents: priced.pointsDiscount }] : []),
+  ];
   // The W-Template's rows: what comes off before the service charge, and what is added after it. The figures are the till's own.
-  const waffleOff: WaffleRow[] = !waffle ? [] : [
+  const waffleOff: WaffleRow[] = !shell ? [] : [
     ...promo.applied.filter((x) => x.savingCents > 0).map((x) => ({ label: x.name, cents: x.savingCents })),
     ...(priced.discountCents > 0 ? [{ label: billDiscounts.length === 1 && !bag.some((l) => l.discounts?.length) ? billDiscounts[0]!.reason || "Discount" : "Discounts", cents: priced.discountCents }] : []),
     ...(priced.couponDiscount > 0 ? [{ label: coupon?.memberVoucher ? `Voucher · ${coupon.title}` : `Coupon${coupon ? ` ${coupon.code}` : ""}`, cents: priced.couponDiscount }] : []),
     ...[...vouchers, ...(openedOrder?.vouchersRedeemed ?? [])].map((v) => ({ label: `Voucher ${v.code}`, cents: v.amountCents })),
     ...(priced.pointsDiscount > 0 ? [{ label: `Points (${priced.pointsUsed})`, cents: priced.pointsDiscount }] : []),
   ];
-  const waffleAdded: WaffleRow[] = !waffle ? [] : [
+  const waffleAdded: WaffleRow[] = !shell ? [] : [
     ...(priced.fee > 0 ? [{ label: "Service fee", cents: priced.fee }] : []),
     ...(priced.gst > 0 ? [{ label: config.pricing.taxName ?? "GST", cents: priced.gst }] : []),
     ...(priced.bcrs > 0 ? [{ label: "BCRS deposits", cents: priced.bcrs }] : []),
@@ -1708,7 +1851,64 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
     <>
     {view !== "order" && header && <div className="proto protohead">{isValidElement(header) ? cloneElement(header as ReactElement<{ showOrder?: boolean }>, { showOrder: true }) : header}</div>}
     <div className={`till ${prefs.menuSide === "left" ? "menu-left" : ""}`} data-look={lookOf(prefs.look)} style={{ "--t-scale": TEXT_SCALE[prefs.textSize] } as React.CSSProperties}>
-      {view === "tables" ? (
+      {grid && flash && (gridPage || view !== "order") ? <div className="gt-flash" role="status">{flash}</div> : null}
+      {grid && (gridPage === "credit" || gridPage === "scheduled") ? (() => {
+        const open = (r: OrderRow) => { const o = orders.find((x) => x.orderId === r.id); if (!o) return; if (!r.active) return setGridPaid(o.orderId); setGridPage(null); if (o.orderId === orderId) return setView(o.split ? "checks" : "order"); parkCurrent(); resetOrder(); loadOrder(o); };
+        return gridPage === "credit" ? <GridCredit online={online} shop={config.name} menu={gridMenu} rows={gridRows} onOpen={open} onHome={gridMenu.onHome} /> : <GridScheduled online={online} shop={config.name} menu={gridMenu} rows={gridRows} onOpen={open} onHome={gridMenu.onHome} />;
+      })() : grid && gridPage === "pending" ? (
+        <GridPending online={online} shop={config.name} menu={gridMenu} onHome={gridMenu.onHome} labelOf={(id) => { const o = orders.find((x) => x.orderId === id); return o ? orderLabel(o) : "Order"; }} />
+      ) : grid && (gridPage === "stockhistory" || gridPage === "stocktaking" || gridPage === "stocktakinghistory") ? (
+        <GridStockMore page={gridPage} online={online} shop={config.name} outletId={config.outletName} menu={gridMenu} onHome={gridMenu.onHome} onLeave={() => setGridPage("stock")} />
+      ) : grid && gridPage === "settings" ? (
+        <GridSettings online={online} shop={config.name} outlet={config.outletName} menu={gridMenu} onHome={gridMenu.onHome} />
+      ) : grid && gridPage === "daily" ? (
+        <GridDaily online={online} shop={config.name} menu={gridMenu} onHome={gridMenu.onHome} />
+      ) : grid && gridPage === "settle" ? (
+        <GridSettlement online={online} shop={config.name} menu={gridMenu} orders={orders} config={config} categoryOf={(id) => catalog.products.find((x) => x.id === id)?.category ?? ""} dayEnd={shiftSettings().dayEnd} onHome={gridMenu.onHome} onShift={gridMenu.onCash} onPrint={gridMenu.onReports}
+          unpaid={orders.filter((o) => !o.voided && o.stage !== "cancelled" && !o.mergedInto && !o.refunds?.length && o.lines.length > 0).map((o) => ({ o, due: orderTotals(o, config).total - confirmedPaid(o) })).filter((x) => x.due > 0).map(({ o, due }) => ({ id: o.orderId, cents: due, label: `${orderLabel(o)} — ${o.channelName ?? (o.fulfilment === "dine_in" ? "Dine In" : "Takeaway")}${o.spot ? ` · ${o.spot}` : ""}` }))}
+          onOpen={(id) => { const o = orders.find((x) => x.orderId === id); if (!o) return; setGridPage(null); if (o.orderId === orderId) return setView(o.split ? "checks" : "order"); parkCurrent(); resetOrder(); loadOrder(o); }} />
+      ) : grid && gridPage === "cash" ? (
+        <GridCash online={online} shop={config.name} menu={gridMenu} onHome={gridMenu.onHome} onDrawer={staff && online && !training ? () => void openDrawer() : undefined} onShift={gridMenu.onCash} />
+      ) : grid && gridPage === "stock" ? (
+        <GridStock online={online} shop={config.name} outletId={config.outletName} menu={gridMenu} items={tillMenu} canManage={hasPerm(staff, "device.manage")} onHome={gridMenu.onHome} />
+      ) : grid && gridPage === "pre" ? (
+        <GridPreSettlement online={online} shop={config.name} outlet={config.name} menu={gridMenu} orders={orders} config={config} categoryOf={(id) => catalog.products.find((x) => x.id === id)?.category ?? ""} onHome={gridMenu.onHome} onPrint={gridMenu.onReports} />
+      ) : grid && gridPage === "fulfilled" ? (
+        <GridFulfilled online={online} shop={config.name} menu={gridMenu} rows={gridFulfilled} onHome={gridMenu.onHome} />
+      ) : grid && gridList ? (
+        <GridOrders online={online} shop={config.name} menu={gridMenu} rows={gridRows} onHome={() => { setGridList(false); if (tableService) goTables(); else setView("tables"); }}
+          onOpen={(r) => { const o = orders.find((x) => x.orderId === r.id); if (!o) return; if (!r.active) return setGridPaid(o.orderId); setGridList(false); if (o.orderId === orderId) return setView(o.split ? "checks" : "order"); parkCurrent(); resetOrder(); loadOrder(o); }} />
+      ) : view === "tables" && grid ? (
+        <GridHome online={online} shop={config.name} menu={gridMenu} onList={() => setGridList(true)} active={gridActive} onNew={() => setView("order")}
+          onOpen={(id) => { const o = orders.find((x) => x.orderId === id); if (!o) return; if (o.orderId === orderId) return setView(o.split ? "checks" : "order"); parkCurrent(); resetOrder(); loadOrder(o); }}
+          floor={tableService ? (
+        <div className="t-fullview">
+          <TableMap
+            floor={floor} config={config} orders={orders} held={held} courses={floor.courses} canTransfer={tableService}
+            onOpen={openTable} onNewTab={startTab}
+            onTransfer={(o, to) => transferTable(o, to, staff?.name)}
+            onMerge={(from, into) => mergeTables(from, into, staff?.name)}
+            onUnmerge={async (into, fromId) => {
+              const bad = unmergeProblem(into, fromId, orders, config);
+              if (bad) return bad;
+              const back = into.mergedFrom?.find((x) => x.orderId === fromId)?.spot ?? "the other table";
+              // Reversible by a manager (kickoff specification C4.3): someone who may void items, or their code and PIN on this till.
+              const approver = hasPerm(staff, "item.void") || hasPerm(staff, "order.refund") ? { id: staff!.code, name: staff!.name } : await askManager("item.void", "undo a table merge", `Undoing the merge of ${back} into ${into.spot ?? "this table"}`);
+              if (!approver) return null;
+              const e = await unmergeTables(into, fromId, orders, config, { byName: staff?.name, approvedBy: approver.id, approvedByName: approver.name });
+              if (!e) notify(`Merge undone. ${back} is open again as it was.`);
+              return e;
+            }}
+            onFire={async (o) => { if (await fireNextCourse(o, staff?.name)) notify("Course fired."); }}
+            onBill={async (o) => { await askForBill(o, staff?.name); notify("Guest check requested."); }}
+            onRelease={floor.payAtTable ? releaseBill : undefined}
+            onBack={() => setView("order")}
+            staffName={staff?.name} canArrange={maySetUp} onSaveFloor={saveFloor}
+          />
+        </div>
+          ) : null}
+        />
+      ) : view === "tables" ? (
         <div className="t-fullview">
           <TableMap
             floor={floor} config={config} orders={orders} held={held} courses={floor.courses} canTransfer={tableService}
@@ -1744,28 +1944,41 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
           />
         </div>
       ) : null}
-      {view === "order" && waffle && (
-        <WaffleTill
+      {view === "order" && shell && !(grid && gridPage) && (
+        <TillShell look={lookOf(prefs.look)}
+          dineIn={dineIn} channelName={channel.name} pax={pax} onPax={() => setDialog("guests")} onHome={() => (tableService ? goTables() : setView("tables"))}
+          onDining={() => (orderId ? notify("This order was already sent. The order type can no longer change.") : setDialog("dining"))}
+          onQty={(k, d) => change(k, d)} orderNo={linked?.queueNumber ? String(linked.queueNumber) + (payCheckId && linked.split ? ` - ${linked.split.checks.find((c) => c.id === payCheckId)?.no ?? ""}` : "") : undefined}
+          onRemove={(k) => { if (splitLocked()) return notify(SPLIT_LOCKED); if (bag.find((l) => l.key === k)?.sent) return void voidSent(k); setBag((cur) => cur.filter((l) => l.key !== k)); }}
+          kitchen={linked ? Object.fromEntries(linked.lines.filter((l) => l.readyAt).map((l) => [l.lineId, l.servedAt ? "served" as const : "ready" as const])) : undefined}
+          onServe={canServe(orderId) ? () => setGridServe(orderId!) : undefined}
+          onOptions={(k, sel) => { const l = bag.find((b) => b.key === k); return l ? gridOptions(l, sel) ?? undefined : undefined; }}
+          onList={() => setGridList(true)} onReports={gridMenu.onReports} onFulfilled={gridMenu.onFulfilled} onPre={gridMenu.onPre} onStock={gridMenu.onStock} onBalance={gridMenu.onBalance} onSettle={gridMenu.onSettle} onDaily={gridMenu.onDaily} onSettings={gridMenu.onSettings} onPage={gridMenu.onPage} urgent={urgentNow} onUrgent={staff && !retail ? toggleUrgent : undefined} canHold={tableService} onLinePatch={(k, x) => setBag((cur) => cur.map((l) => (l.key === k ? { ...l, ...("hold" in x ? { hold: x.hold || undefined } : {}), ...("note" in x ? { note: x.note || undefined } : {}) } : l)))}
+          disc={gridDisc} onDisc={(b, i, acc) => void gridApply(b, i, acc)} onAccount={() => askManager("discount.approve", "discount", "This discount")} discCents={gridCents} onCode={() => setDialog("coupon")}
+          onSplit={!payCheckId && floor.splitBill && bag.length > 0 && !linked?.split ? () => (grid ? setGridSplit("ask") : setSplitOpen(true)) : undefined}
           config={config} menu={tillMenu} bag={bag} shop={config.name} online={online} staff={staff?.name ?? ""} flash={flash}
           channels={channels.map((c) => ({ id: c.id, name: c.name }))} channelId={channelId}
           onChannel={(id) => (id === channelId ? undefined : orderId ? notify("This order was already sent. The order type can no longer change.") : changeOrderChannel(id))}
           onAdd={(m) => (m.off ? notify(`${m.name} is switched off here.`) : m.soldOut ? notify("Sold out") : add(m))}
-          onLine={(k) => { if (splitLocked()) return notify(SPLIT_LOCKED); const l = bag.find((b) => b.key === k); if (l && waffleEditable(l)) return setWaffleLine(k); setLineKey(k); setDialog("line"); }}
+          onLine={(k) => { if (splitLocked()) return notify(SPLIT_LOCKED); const l = bag.find((b) => b.key === k); if (waffle && l && waffleEditable(l)) return setWaffleLine(k); setLineKey(k); setDialog("line"); }}
           onDiscount={() => (staff && bag.length ? setSheet({ scope: "bill" }) : notify(staff ? "Add an item first." : "Sign in to give a discount."))}
           onCustomer={() => setDialog("customer")}
           customer={customerId ? (memberInfo ? memberInfo.member.name?.split(" ")[0] || `···· ${(memberInfo.member.phone ?? "").slice(-4)}` : `···· ${customerId.slice(-4)}`) : null}
-          subtotal={priced.subtotal} off={waffleOff} added={waffleAdded} service={priced.service > 0 || (dineIn && channel.serviceCharge !== false && config.pricing.serviceOn !== false && config.pricing.serviceRate > 0) ? priced.service : null}
-          total={priced.total} due={payView && !payCheckId ? dueLeft : due} taken={preTenders.map((v) => ({ label: v.tenderName, cents: v.amountCents }))} onVoucher={(t, c) => takeVoucher(t, c)} onPart={payCheckId ? undefined : (t, c) => takePart(t, c)}
+          subtotal={priced.subtotal} off={grid ? gridOff : waffleOff} added={waffleAdded} service={priced.service > 0 || (dineIn && channel.serviceCharge !== false && config.pricing.serviceOn !== false && config.pricing.serviceRate > 0) ? priced.service : null}
+          total={priced.total} due={payView && payCheckId && checkDue ? checkDue.exactDueCents : payView ? dueLeft : due} taken={preTenders.map((v) => ({ label: v.tenderName, cents: v.amountCents }))} onVoucher={(t, c) => takeVoucher(t, c)} onPart={payCheckId ? undefined : (t, c) => takePart(t, c)}
           spot={spot} onSpot={setSpot} note={orderNote} onNote={setOrderNote}
           held={held.length} heldOld={held.filter((h) => heldSince(h.savedAt)).length} onOpenItem={staff && !linked?.split ? () => setDialog("extra") : undefined} onManage={staff ? (m) => setManaging(m) : undefined} onRegister={staff ? () => setDialog("shift") : undefined} onPark={() => { if (!bag.length) return notify("Order is empty"); holdCurrent(); if (!orderId) setSpot(""); }} onRetrieve={() => setDialog("held")}
-          onVoid={() => (bag.length ? cancelOrder() : notify("Order is empty"))}
+          onVoid={() => (!bag.length ? notify("Order is empty") : !grid ? cancelOrder() : splitLocked() ? notify(SPLIT_LOCKED) : orderId && linked?.payments.some((x) => x.confirmed) ? setGridRefund(orderId) : setGridVoid(true))}
+          onClear={cancelOrder}
+          onPrintBill={grid ? () => (linked && !bag.some((l) => !l.sent) ? void printGuestCheck() : notify("Send the order first, then print the bill.")) : undefined}
+          onMerge={grid && !payCheckId && !prepay ? () => (!linked || bag.some((l) => !l.sent) ? notify("Send this order first, then combine another order into it.") : setGridMerge(true)) : undefined}
           onSend={prepay ? undefined : () => (bag.some((l) => !l.sent) ? void sendOrder() : notify(bag.length ? "Already sent to the kitchen." : "Order is empty"))}
           onShift={mustOpenShift ? () => setDialog("shift") : undefined}
           onCharge={() => { if (linked?.split) setView("checks"); else setPayView(true); }}
           pay={payPanel ? (t) => payPanelFor(t) : null} tenders={tenders} busy={paying || qrBusy} cashStep={config.pricing.tenderRounding?.cash ?? 0} onCash={(c) => void payDone("cash", c)} onQr={payCheckId ? undefined : () => void payDone("qr", dueLeft)} onTerminal={(t) => void payDone(t, payCheckId ? checkDue?.exactDueCents ?? 0 : dueLeft)} onPayBack={() => { setPayView(false); if (payCheckId) { setPayCheckId(null); setView("checks"); } }}
         />
       )}
-      {view === "order" && !waffle && (
+      {view === "order" && !shell && (
       <div className="proto">
       <div className={`app ${prefs.menuSide === "left" ? "menu-left" : ""}`}>
       {header}
@@ -1805,7 +2018,8 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       {cancelAsk && waffle && <WaffleVoid items={(orderId ? bag.filter((l) => !l.sent) : bag).reduce((n, l) => n + l.qty, 0)} totalCents={priced.total} sent={!!orderId} needManager={!orderId && !hasPerm(staff, "order.cancel") && !hasPerm(staff, "order.refund")} onConfirm={(r, n, a) => void doCancelOrder(r, n, a)} onClose={() => setCancelAsk(false)} />}
       {cancelAsk && !waffle && <CancelOrderDialog items={(orderId ? bag.filter((l) => !l.sent) : bag).reduce((n, l) => n + l.qty, 0)} sent={!!orderId} onConfirm={(r, n) => void doCancelOrder(r, n)} onClose={() => setCancelAsk(false)} />}
       {dialog === "dining" && <DiningDialog channels={channels.map((c) => ({ id: c.id, name: c.name }))} current={channelId} onPick={(id) => changeOrderChannel(id)} onClose={() => setDialog(null)} />}
-      {dialog === "guests" && <GuestsDialog current={pax} onSave={(n) => { setPax(n); if (linked && n !== linked.pax) void record(linked.orderId, { type: "GuestsChanged", pax: n, ...(staff ? { byName: staff.name } : {}) }); }} onClose={() => setDialog(null)} />}
+      {dialog === "guests" && !grid && <GuestsDialog current={pax} onSave={(n) => { setPax(n); if (linked && n !== linked.pax) void record(linked.orderId, { type: "GuestsChanged", pax: n, ...(staff ? { byName: staff.name } : {}) }); }} onClose={() => setDialog(null)} />}
+      {dialog === "guests" && grid && <div className="gt gt-solo"><GridPax current={pax} onSave={(n) => { setPax(n); if (linked && n !== linked.pax) void record(linked.orderId, { type: "GuestsChanged", pax: n, ...(staff ? { byName: staff.name } : {}) }); }} onClose={() => setDialog(null)} /></div>}
       {dialog === "qty" && <QuantityDialog current={pendingQty} onSave={setPendingQty} onClose={() => setDialog(null)} />}
       {dialog === "held" && waffle && <WaffleRetrieve held={held} total={heldTotal} channelName={(id) => channels.find((c) => c.id === id)?.name ?? ""} onRetrieve={recall} onClose={() => setDialog(null)} />}
       {dialog === "held" && !waffle && <HeldDialog held={held} onRecall={recall} onDrop={(id) => { setDialog(null); setDropAsk(id); }} onClose={() => setDialog(null)} formatTotal={heldTotal} />}
@@ -1814,7 +2028,7 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
       {dialog === "customer" && !(waffle && !customerId && !memberByName) && !(waffle && !!customerId && !!memberInfo) && <CustomerDialog reward={coupon?.memberVoucher?.id ?? null} rewardBlocked={!bag.length ? "Add items first, then redeem a voucher." : linked?.coupon || (coupon && !coupon.memberVoucher) ? "This order already has a coupon." : linked?.split ? "A split bill cannot take a voucher." : null} onReward={(v) => setCoupon(v ? memberVoucherCoupon(v) : null)} current={customerId} info={memberInfo} usePoints={usePoints} pointsWorthCents={usePoints ? priced.pointsDiscount : priceOrder({ ...priceInput, points: memberInfo?.rewards.pointsEnabled ? { balance: memberInfo.member.points, requested: null } : null }).pointsDiscount} onUsePoints={setUsePoints} onSave={(id) => { setCustomerId(id); setUsePoints(false); }} onClose={() => setDialog(null)} />}
       {dialog === "extra" && <ExtraItemDialog onClose={() => setDialog(null)} onAdd={(name, cents, qty) => void addOpenItem(name, cents, qty)} />}
       {managing && <ManageItem readOnly={!hasPerm(staff, "catalog.manage")} item={managing} catalog={catalog} outletId={config.outletName} channels={channels.map((c) => ({ id: c.id, name: c.name }))} onClose={() => setManaging(null)} />}
-      {dialog === "coupon" && <CouponDialog vouchers={vouchers} onVoucher={(v) => setVouchers((cur) => (cur.some((x) => x.code === v.code) ? cur : [...cur, v]))} current={coupon} subtotalCents={priced.subtotal - priced.promoDiscount} memberId={isMember ? memberInfo!.member.id : null} onSet={setCoupon} onClose={() => setDialog(null)} />}
+      {dialog === "coupon" && <CouponDialog grid={grid} vouchers={vouchers} onVoucher={(v) => setVouchers((cur) => (cur.some((x) => x.code === v.code) ? cur : [...cur, v]))} current={coupon} subtotalCents={priced.subtotal - priced.promoDiscount} memberId={isMember ? memberInfo!.member.id : null} onSet={setCoupon} onClose={() => setDialog(null)} />}
       {dialog === "barcode" && <BarcodeDialog find={addByBarcode} onClose={() => setDialog(null)} />}
       {codeChoice && <BarcodeChoiceDialog code={codeChoice.code} onClose={() => setCodeChoice(null)}
         choices={codeChoice.matches.map((f, i) => { const r = resolveOptions(f.item.options, f.variant ?? []); const words = variantWords(f); return { key: `${f.item.id}:${i}`, name: words ? `${f.item.name} (${words})` : f.item.name, detail: f.item.byWeight ? `${formatMoney(f.item.priceCents)} per kg` : f.item.openPrice ? "Price at the till" : formatMoney(f.item.priceCents + (f.variant && r.ok ? r.extraCents : 0)), category: f.item.category, soldOut: !!f.item.soldOut }; })}
@@ -2012,7 +2226,8 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
           lines={(linked && !bag.some((l) => !l.sent) ? linked.lines.filter((l) => l.qty > 0).map((l) => ({ lineId: l.lineId, name: l.name, qty: l.qty, unitCents: l.unitCents, seat: l.seat, packs: packCents(l) })) : bag.map((l) => ({ lineId: l.sent?.lineId ?? l.key, name: l.item.name, qty: l.qty, unitCents: effUnit(l), seat: l.seat, packs: packCents({ qty: l.qty, pack: packOf(l), options: optionsOf(l) }) }))).map(({ packs, ...l }) => ({ ...l, netCents: l.qty * l.unitCents + packs - (promoByLine.get(l.lineId) ?? 0) }))}
           keep={config.pricing.splitSharePromo ? [] : promoSets}
           guests={pax}
-          onCreate={(m, plan) => void createSplit(m, plan)} onClose={() => setSplitOpen(false)}
+          start={grid && gridSplit && gridSplit !== "ask" ? gridSplit : undefined}
+          onCreate={(m, plan) => { setGridSplit(null); void createSplit(m, plan); }} onClose={() => { setSplitOpen(false); setGridSplit(null); }}
         />
       )}
       {clearAsk && (
@@ -2040,7 +2255,23 @@ export function Pos({ config, catalog, online, customerId, setCustomerId, header
         </div>
       )}
       {refundOpen && linked && <ProtoModal title="Return or Void" wide onClose={() => setRefundOpen(false)}><p className="muted">A return voids the whole bill and rings the kept items up again, so the customer settles only the difference. A full refund is a void.</p><div className="setours refundbody"><RefundPanel order={linked} config={config} onDone={() => setRefundOpen(false)} startOpen /></div><div className="actions"><button onClick={() => setRefundOpen(false)}>Done</button></div></ProtoModal>}
-      {done && <DoneDialog waffle={waffle} orderId={done.orderId} queue={done.queue ?? orders.find((x) => x.orderId === done.orderId)?.queueNumber} changeCents={done.change} totalCents={done.total} onClose={() => setDone(null)} />}
+      {grid && gridPaid && !done && (() => { const o = orders.find((x) => x.orderId === gridPaid); return o ? <DoneDialog grid={{ paid: statusOf(o, config) === "paid" ? "PAID" : statusOf(o, config).toUpperCase(), onRefund: staff ? () => setGridRefund(o.orderId) : undefined, onServe: canServe(o.orderId) ? () => setGridServe(o.orderId) : undefined }} orderId={o.orderId} queue={o.queueNumber} changeCents={0} totalCents={orderTotals(o, config).total} onClose={() => setGridPaid(null)} /> : null; })()}
+      {grid && gridServe && (() => { const o = orders.find((x) => x.orderId === gridServe); if (!o) return null; const k = kitchenLines(o); const row = (l: OrderLine, served: boolean) => ({ id: l.lineId, name: l.name, qty: l.qty, opts: (l.options ?? []).map((x) => x.name).join(", "), served });
+        return <GridServing title={`${o.spot ? `Table ${o.spot.replace(/^table\s+/i, "")}  ` : ""}${orderLabel(o)}  ${new Date(o.openedAt).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}`} lines={[...k.toMake.map((l) => row(l, false)), ...k.ready.map((l) => row(l, false)), ...k.served.map((l) => row(l, true))]} onServe={(ids) => void serveLines(o, ids)} onClose={() => setGridServe(null)} />; })()}
+      {grid && gridVoid && bag.length > 0 && <div className="gt gt-solo"><GridVoid
+        title={`${linked?.queueNumber ? `Order ${linked.queueNumber}` : "Order Not Sent"}${dineIn && spot ? ` at ${spot}` : ""}`}
+        lines={bag.map((l) => ({ key: l.key, name: l.item.name, qty: l.qty, cents: effUnit(l) * l.qty, sent: !!l.sent }))}
+        reasons={cancelReasons(cachedPolicy().cancelReasons)}
+        onWhole={orderId && bag.some((l) => l.sent) ? () => { setBag((cur) => cur.filter((l) => l.sent)); setGridRefund(orderId); } : undefined}
+        onDone={(keys, reason) => void gridVoidDone(keys, reason)} onClose={() => setGridVoid(false)} /></div>}
+      {grid && gridSplit === "ask" && <div className="gt gt-solo"><GridSplitOptions onItems={() => { setGridSplit("item"); setSplitOpen(true); }} onGuests={() => { setGridSplit("even"); setSplitOpen(true); }} onClose={() => setGridSplit(null)} /></div>}
+      {grid && gridMerge && linked && <div className="gt gt-solo"><GridMerge
+        title={`Order ${linked.queueNumber ?? ""}${dineIn && spot ? ` at ${spot}` : ""}`}
+        orders={orders.filter((o) => o.orderId !== linked.orderId && !o.voided && o.stage !== "cancelled" && !o.mergedInto && !o.split && !o.payments.length && !(o.source === "online" && !o.acceptedAt) && o.lines.some((l) => l.qty > 0) && confirmedPaid(o) < orderTotals(o, config).total)
+          .sort((a, b) => b.openedAt - a.openedAt).map((o) => ({ id: o.orderId, label: `${orderLabel(o)} — ${o.channelName ?? (o.fulfilment === "dine_in" ? "Dine In" : "Takeaway")}${o.spot ? ` · ${o.spot}` : ""}`, cents: orderTotals(o, config).total }))}
+        onDone={gridCombine} onClose={() => setGridMerge(false)} /></div>}
+      {grid && gridRefund && (() => { const o = orders.find((x) => x.orderId === gridRefund); return o ? <ProtoModal title={o.payments.length ? "Refund" : "Void"} wide onClose={() => setGridRefund(null)}><p className="muted">A return voids the whole bill and rings the kept items up again, so the customer settles only the difference. A full refund is a void.</p><div className="setours refundbody"><RefundPanel order={o} config={config} onDone={() => setGridRefund(null)} startOpen /></div></ProtoModal> : null; })()}
+      {done && <DoneDialog waffle={waffle} grid={grid ? { onDrawer: staff && online && !training ? () => void openDrawer() : undefined, onRefund: staff && done.orderId ? () => setGridRefund(done.orderId!) : undefined, onServe: canServe(done.orderId) ? () => setGridServe(done.orderId!) : undefined } : undefined} orderId={done.orderId} queue={done.queue ?? orders.find((x) => x.orderId === done.orderId)?.queueNumber} changeCents={done.change} totalCents={done.total} onClose={() => setDone(null)} />}
       {noteFor && (() => {
         const line = noteFor.scope === "line" ? bag.find((b) => b.key === noteFor.key) : undefined;
         if (noteFor.scope === "line" && !line) return null;

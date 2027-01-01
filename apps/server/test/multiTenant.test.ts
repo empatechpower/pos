@@ -262,6 +262,9 @@ describe("several merchants on one server", () => {
     expect((await call(A, "/api/platform/merchants", { body: { id: "grocer", name: "Grocer", outletName: "MAIN", mode: "fastServe", serviceMode: "retail", address: " 1 Market Street ", uen: "202600001A" }, device: a.token, staff: ownerA })).json).toMatchObject({ ok: true, merchant: { id: "grocer", outletName: "MAIN" } });
     expect((await db.query("SELECT id, service_mode, address, uen FROM outlets WHERE merchant_id='grocer'")).rows).toEqual([{ id: "MAIN", service_mode: "retail", address: "1 Market Street", uen: "202600001A" }]);
     expect((await call(A, "/api/platform/merchants", { device: a.token, staff: ownerA })).json.merchants.map((m: any) => `${m.id}:${m.serviceMode}`)).toEqual(expect.arrayContaining(["grocer:retail", "hm-mart:null"]));
+    // Shift open / close is on for every merchant unless it is added with it off (TengSern, 31 Dec 2026).
+    expect((await call(A, "/api/platform/merchants", { body: { id: "noshift", name: "No Shift", outletName: "MAIN", mode: "fastServe", shiftOff: true }, device: a.token, staff: ownerA })).json).toMatchObject({ ok: true });
+    expect((await db.query("SELECT merchant_id, value FROM merchant_settings WHERE key='shifts' AND merchant_id IN ('noshift','grocer','hm-mart')")).rows).toEqual([{ merchant_id: "noshift", value: { required: false } }]);
     // The first one, added with none of these, is as before.
     expect((await db.query("SELECT service_mode, address, uen FROM outlets WHERE merchant_id='hm-mart'")).rows).toEqual([{ service_mode: null, address: null, uen: null }]);
     expect((await call(A, "/api/platform/merchants/hm-mart/owner", { body: { code: "own", name: "Mart Owner", pin: "123" }, device: a.token, staff: ownerA })).status).toBe(400); // too short for an owner
@@ -274,7 +277,7 @@ describe("several merchants on one server", () => {
     expect((await call(B, "/api/devices/enroll", { body: { code: code.code, name: "Stray" } })).status).toBe(401);
     // Everything was written down, in Rezein's own audit log.
     const log = (await db.query("SELECT action FROM audit_log WHERE merchant_id='bp' AND action LIKE 'platform.%' ORDER BY id")).rows.map((r) => r.action);
-    expect(log).toEqual(["platform.merchant_added", "platform.merchant_added", "platform.owner_added", "platform.device_code"]);
+    expect(log).toEqual(["platform.merchant_added", "platform.merchant_added", "platform.merchant_added", "platform.owner_added", "platform.device_code"]);
     // Switching one off.
     expect((await call(A, "/api/platform/merchants/hm-mart", { method: "PUT", body: { active: false }, device: a.token, staff: ownerA })).json.merchant.active).toBe(false);
   });

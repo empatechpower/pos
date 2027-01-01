@@ -336,6 +336,93 @@ describe("queue bot: the way back (results, proposals with Confirm / Cancel, que
     expect(said).toEqual([{ chat_id: OWNER, text: T1(await ref(id)), reply_to: answer.message.message_id }]);
   });
 
+  // TengSern, 31 Dec 2026: "Replying the first task launched second task".
+  const count = async () => Number((await db.query("SELECT count(*) AS n FROM mq_requests")).rows[0].n);
+  const replying = (who: number, text: string, to: number) => { const m = message(who, text); (m.message as any).reply_to_message = { message_id: to }; return m; };
+
+  it("a Reply to a request that is still waiting joins it: no second request, the same reference, and it keeps its place", async () => {
+    const { id, message_id } = await asks(OWNER, "What sold best today?");
+    const ack = nextMessageId, before = await count();
+    const queuedAt = (await db.query("SELECT queued_at FROM mq_requests WHERE request_id=$1", [id])).rows[0].queued_at as Date;
+    clock += 60_000;
+    const how = replying(OWNER, "How?", ack); // a Reply to the bot's "received"
+    await telegram(how);
+    await telegram(how); // delivered twice
+    const also = replying(OWNER, "And yesterday too", message_id); // a Reply to the merchant's own first message
+    await telegram(also);
+    expect(await count()).toBe(before);
+    const row = (await db.query("SELECT status, phase, followups, queued_at, reply_to FROM mq_requests WHERE request_id=$1", [id])).rows[0];
+    expect(row).toMatchObject({ status: "queued", phase: "prepare", reply_to: null });
+    expect(row.followups.map((f: any) => f.text)).toEqual(["How?", "And yesterday too"]);
+    expect(new Date(row.queued_at).getTime()).toBe(new Date(queuedAt).getTime());
+    expect(said).toEqual([{ chat_id: OWNER, text: T1(await ref(id)), reply_to: how.message.message_id }, { chat_id: OWNER, text: T1(await ref(id)), reply_to: also.message.message_id }]);
+    // The agent is handed both messages when it takes the request.
+    const taken = await agent(`/queue/requests/${id}/claim`, { agent_run_id: "run-joined" });
+    expect(taken.followups.map((f: any) => f.text)).toEqual(["How?", "And yesterday too"]);
+  });
+
+  it("a Reply to a request the agent is preparing joins it: the run that held it can no longer answer, and it is worked on again with the new words", async () => {
+    const { id } = await asks(OWNER, "Change the price of Kopi");
+    const ack = nextMessageId, before = await count();
+    const token = await claimOf(id);
+    clock += 30_000;
+    await telegram(replying(OWNER, "to $2.20", ack));
+    expect(await count()).toBe(before);
+    expect(await statusOf(id)).toMatchObject({ status: "queued", phase: "prepare" });
+    expect(said.map((x) => x.text)).toEqual([T1(await ref(id))]);
+    const late = await app.inject({ method: "POST", url: `/queue/requests/${id}/result`, headers: { authorization: `Bearer ${AGENT}`, "content-type": "application/json" }, payload: JSON.stringify({ claim_token: token, outcome: "needs_info", result: { text: "To what price?" } }) });
+    expect(late.statusCode).toBe(409);
+    const again = await agent(`/queue/requests/${id}/claim`, { agent_run_id: "run-again" });
+    expect(again).toMatchObject({ status: "processing", attempts: 1 });
+    expect(again.followups.map((f: any) => f.text)).toEqual(["to $2.20"]);
+    expect((await logged("followup")).at(-1)!.detail).toMatchObject({ text: "to $2.20", while: "processing" });
+  });
+
+  it("a Reply to a request that is already answered is a new request, which carries the earlier one as context", async () => {
+    const { id } = await asks(OWNER, "How many items are sold out?");
+    await agent(`/queue/requests/${id}/result`, { claim_token: await claimOf(id), outcome: "done", type: "question", result: { text: "5 items are sold out." } });
+    await lookForResults();
+    const answer = nextMessageId, before = await count(); said = [];
+    const which = replying(OWNER, "Which ones?", answer);
+    await telegram(which);
+    expect(await count()).toBe(before + 1);
+    const fresh = (await requests()).at(-1)!;
+    expect(fresh).toMatchObject({ message_text: "Which ones?", status: "queued" });
+    expect(fresh.reply_to).toEqual({ request_id: id, reference: await ref(id), status: "delivered", message_text: "How many items are sold out?", followups: [], result_text: "5 items are sold out." });
+    expect(said).toEqual([{ chat_id: OWNER, text: T1(fresh.reference), reply_to: which.message.message_id }]);
+    expect((await statusOf(id)).status).toBe("delivered"); // a closed request stays closed
+    const taken = await agent(`/queue/requests/${fresh.request_id}/claim`, { agent_run_id: "run-context" });
+    expect(taken.reply_to).toMatchObject({ request_id: id, result_text: "5 items are sold out." });
+  });
+
+  it("a Reply to a change that is waiting for Confirm, or already confirmed, never alters it: it is a new request with that change as context", async () => {
+    const { id } = await asks(OWNER, "Change Iced Lemon Tea to $3.50");
+    await agent(`/queue/requests/${id}/proposal`, { claim_token: await claimOf(id), proposal: PROPOSAL });
+    await lookForResults();
+    const b = buttonsOf(); said = [];
+    let before = await count();
+    await telegram(replying(OWNER, "Make it $3.80 instead", b.message_id));
+    expect(await count()).toBe(before + 1);
+    expect((await requests()).at(-1)!.reply_to).toMatchObject({ request_id: id, status: "awaiting_confirmation", proposal_summary: PROPOSAL.summary });
+    expect(await statusOf(id)).toMatchObject({ status: "awaiting_confirmation", merchant_decision: "none" });
+    await press(OWNER, b.reply_markup.inline_keyboard[0]![0]!.callback_data, b.message_id);
+    expect(await statusOf(id)).toMatchObject({ status: "queued", phase: "execute", merchant_decision: "confirmed" });
+    before = await count();
+    await telegram(replying(OWNER, "Wait, how much was it before?", b.message_id));
+    expect(await count()).toBe(before + 1);
+    expect(await statusOf(id)).toMatchObject({ status: "queued", phase: "execute", merchant_decision: "confirmed" }); // the confirmed change goes on as confirmed
+    expect((await db.query("SELECT followups FROM mq_requests WHERE request_id=$1", [id])).rows[0].followups).toEqual([]);
+  });
+
+  it("a Reply to another shop's or another chat's request brings no context with it", async () => {
+    await queue.saveMerchant({ merchant_id: "OTHER-01", display_name: "Other Cafe", rezein_ref: "other" });
+    await queue.saveUser({ telegram_user_id: 7070, merchant_id: "OTHER-01", role: "owner", display_name: "Other" });
+    const { id } = await asks(OWNER, "What is my best seller?");
+    const made = await app.inject({ method: "POST", url: "/queue/requests", headers: { authorization: `Bearer ${BOT}`, "content-type": "application/json" }, payload: JSON.stringify({ source: "telegram", telegram_user_id: 7070, telegram_chat_id: 7070, telegram_message_id: ++messageId, telegram_update_id: ++update, message_text: "And mine?", reply_to_request_id: id }) });
+    expect(made.statusCode).toBe(201);
+    expect(JSON.parse(made.body).reply_to).toBeUndefined();
+  });
+
   it("a merchant's answer that Telegram has to deliver again (the acknowledgement could not be sent) is still one answer, not a new request", async () => {
     const { id } = await asks(TESTER, "Change the price");
     await agent(`/queue/requests/${id}/result`, { claim_token: await claimOf(id), outcome: "needs_info", result: { text: "Which item?" } });
@@ -815,7 +902,7 @@ describe("questions never block the chat, and our own failures reach us (brief 7
 });
 
 describe("a request the agent does not pick up is made visible to us (brief 17)", () => {
-  it("after 3 minutes unclaimed the admin channel is told once, told when it is picked up, and told again for the wait after Confirm; the merchant hears nothing of it", async () => {
+  it("a request left unclaimed for the alert wait is told to the admin channel once, told when it is picked up, and told again for the wait after Confirm; the merchant hears nothing of it", async () => {
     const ADMIN = -1005550001111;
     const usual = app, usualLook = lookForResults;
     let waitingLook: () => Promise<number> = async () => 0;
@@ -834,7 +921,7 @@ describe("a request the agent does not pick up is made visible to us (brief 17)"
       clock += 20_000;
       await waitingLook();
       expect(ours()).toHaveLength(1);
-      for (const part of [`Not picked up for 3 min: ${r} (${id})`, "Queue Test Cafe (TEST-MERCHANT-01)", "for its answer", "Nothing is lost"]) expect(ours()[0]).toContain(part);
+      for (const part of [`Not picked up for ${Math.floor((WAIT_ALERT_MS + 5_000) / 60_000)} min: ${r} (${id})`, "Queue Test Cafe (TEST-MERCHANT-01)", "for its answer", "Nothing is lost"]) expect(ours()[0]).toContain(part);
       clock += 60_000;
       await waitingLook();
       expect(ours()).toHaveLength(1); // once per wait
@@ -857,7 +944,7 @@ describe("a request the agent does not pick up is made visible to us (brief 17)"
 });
 
 describe("the watcher's heartbeat (TengSern, 27 Dec 2026)", () => {
-  it("no check-in for 2 minutes is told to the admin channel once, and once more when the watcher is back; a check-in in time says nothing", async () => {
+  it("no check-in for the silent wait is told to the admin channel once, and once more when the watcher is back; a check-in in time says nothing", async () => {
     const ADMIN = -1005550002222, SEG = "Hb7".repeat(16), WATCH = `/queue/watcher-revision/${SEG}`;
     let watcherLook: () => Promise<number> = async () => 0;
     const live = await buildQueueApp({ queue, tokens: { bot: BOT, agent: AGENT }, watchSegment: SEG, watchKeepMs: 0, before: (x) => { watcherLook = registerQueueBot(x, { db, queue, botToken: BOT, secret: SECRET, send, now: () => new Date(clock), everyMs: 0, atOnce: false, progress: false, adminChat: ADMIN, watcher: true }).alertWatcher; } });
@@ -876,16 +963,16 @@ describe("the watcher's heartbeat (TengSern, 27 Dec 2026)", () => {
       clock += 10_000;
       await watcherLook();
       expect(ours()).toHaveLength(1);
-      expect(ours()[0]).toContain("Muse watcher: no check-in for 2 min");
+      expect(ours()[0]).toContain(`Muse watcher: no check-in for ${Math.round(WATCHER_SILENT_MS / 60_000)} min`);
       expect(ours()[0]).toContain("Nothing is lost. Waiting now: ");
       clock += 18 * 60_000;
       await watcherLook();
       expect(ours()).toHaveLength(1); // once per silence
-      const last = clock - 20 * 60_000;
+      const last = clock - (WATCHER_SILENT_MS + 18 * 60_000);
       await checkIn();
       await watcherLook();
       expect(ours()).toEqual([ours()[0], WATCHER_BACK(new Date(last), new Date(clock))]);
-      expect(ours()[1]).toContain("after 20 min of silence");
+      expect(ours()[1]).toContain(`after ${Math.round((WATCHER_SILENT_MS + 18 * 60_000) / 60_000)} min of silence`);
       await watcherLook();
       expect(ours()).toHaveLength(2);
       // A second silence is told of again.

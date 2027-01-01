@@ -290,6 +290,7 @@ function Ticket({ order, label, added, since, now, tone, lines, others, doneCoun
       <div className="th" style={{ background: head.bg, color: head.fg }}>
         <b className="qn">{label ?? order.queueNumber ?? order.spot ?? "—"}</b>
         {added && <span className="kds-added">Added</span>}
+        {order.urgent && <span className="kds-urgent">Urgent</span>}
         <span>{order.fulfilment === "dine_in" ? (order.spot ?? order.channelName) : (order.channelName ?? (order.fulfilment === "takeaway" ? "Take away" : "Delivery"))}</span>
         <span className="muted kds-timer">{ago(since, now)}</span>
       </div>

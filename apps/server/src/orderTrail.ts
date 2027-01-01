@@ -66,6 +66,7 @@ export function eventTrail(events: readonly OrderEvent[], deviceName: (id: strin
       case "FeeRemoved": add("discount", "Fee removed", x.byName ?? dev); break;
       case "LineFired": add("stage", "An item was sent to the kitchen", x.byName ?? dev); break;
       case "GuestsChanged": add("note", `Guests changed to ${x.pax}`, x.byName ?? dev); break;
+      case "PrioritySet": add("note", x.urgent ? "Marked Urgent" : "Back to Normal", x.byName ?? dev); break;
       case "BillRequested": add("stage", "Guest check printed", x.byName ?? dev); break;
       case "BillReleased": add("payment", "Bill released for payment at the table", x.byName ?? dev); break;
       case "BillLocked": add("payment", "Payment at the table locked again", x.byName ?? dev); break;

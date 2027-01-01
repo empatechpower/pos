@@ -68,7 +68,22 @@ export interface QueueEntry {
   notified_seq: number;
   /** Only in the agent's list: in "processing" for longer than the stuck time. */
   stuck?: boolean;
+  /**
+   * The merchant sent this request as a Reply to an earlier one that could take no more words (answered, closed, or already confirmed):
+   * what that request was, as it stood then, so that "How?" or "make it 4 instead" can be understood. Context only, never an instruction.
+   */
+  reply_to?: ReplyContext;
 }
+/** An earlier request, as much of it as is needed to understand a Reply to it. Read the request itself (GET) for how it stands now. */
+export interface ReplyContext {
+  request_id: string; reference: string | null; status: QueueStatus; message_text: string; heard?: string; followups: string[];
+  proposal_summary?: string; result_text?: string;
+}
+/** How many later messages one request takes. A Reply beyond that is a new request, which the hourly limit counts. */
+export const FOLLOWUPS_MAX = 10;
+/** Can this request still take more of the merchant's words? While it waits for an answer, and while it is waiting or being prepared (never once a change is confirmed). */
+export const takesMore = (e: { status: string; phase: string; followups?: unknown[] | null }): boolean =>
+  (e.status === "needs_info" || (e.phase === "prepare" && (e.status === "queued" || e.status === "processing"))) && (e.followups?.length ?? 0) < FOLLOWUPS_MAX;
 /** A voice note of a request: where the recording is read (GET, agent's token), how long it is and its kind. */
 export interface VoiceRef { url: string; duration_seconds: number; mime: string }
 /** The longest and largest voice note taken. A minute of Telegram voice is about a quarter of a megabyte. */
@@ -116,8 +131,16 @@ function entryOf(r: Record<string, unknown>): QueueEntry {
     merchant_decision: r.merchant_decision as QueueEntry["merchant_decision"], confirmation_expires_at: iso(r.confirmation_expires_at), result: (r.result ?? null) as Result | null,
     claimed_at: iso(r.claimed_at), attempts: Number(r.attempts), created_at: iso(r.created_at)!, updated_at: iso(r.updated_at)!, delivered_at: iso(r.delivered_at),
     category: (r.category as string | null) ?? null, risk_flag: r.risk_flag === true, risk_reasons: (r.risk_reasons as string[] | null) ?? null, alerted_at: iso(r.alerted_at),
-    notify_seq: Number(r.notify_seq), notified_seq: Number(r.notified_seq),
+    notify_seq: Number(r.notify_seq), notified_seq: Number(r.notified_seq), ...(r.reply_to ? { reply_to: r.reply_to as ReplyContext } : {}),
   }; // the claim token is never part of what is read back: it is given once, to the run that claimed
+}
+
+function contextOf(r: Record<string, unknown>): ReplyContext {
+  const e = entryOf(r);
+  return {
+    request_id: e.request_id, reference: e.reference, status: e.status, message_text: e.message_text, ...(e.heard ? { heard: e.heard } : {}), followups: e.followups.map((f) => f.text),
+    ...(e.proposal ? { proposal_summary: e.proposal.summary } : {}), ...(e.result?.text ? { result_text: e.result.text } : {}),
+  };
 }
 
 const text = (v: unknown, max: number): string | null => (typeof v === "string" && v.trim() && v.length <= max ? v : null);
@@ -254,6 +277,10 @@ export class MerchantQueue {
       const told = Number((await this.db.query("SELECT count(*) AS n FROM mq_audit_log WHERE event='rate_limited' AND at > $2 AND (detail->>'telegram_user_id')::bigint = $1", [user, hourAgo])).rows[0].n);
       return this.refuse(null, "bot", "rate_limited", { telegram_user_id: user, in_last_hour: recent, limit: this.rules.ratePerHour }, 429, "rate_limited", { first: told === 0 });
     }
+    // A Reply to an earlier request of the same shop in the same chat: that request goes along as context. Anything else named here is left out.
+    const about = typeof b.reply_to_request_id === "string" && /^REQ-\d{1,12}$/.test(b.reply_to_request_id)
+      ? (await this.db.query("SELECT * FROM mq_requests WHERE request_id=$1 AND merchant_id=$2 AND telegram_chat_id=$3", [b.reply_to_request_id, allowed.merchant_id, chat])).rows[0] : undefined;
+    const context = about ? contextOf(about) : null;
     try {
       return await this.tx(async (c) => {
         const at = this.now();
@@ -264,10 +291,10 @@ export class MerchantQueue {
         const count = Number((await c.query("INSERT INTO mq_reference_days (merchant_id, day, last) VALUES ($1,$2,1) ON CONFLICT (merchant_id, day) DO UPDATE SET last = mq_reference_days.last + 1 RETURNING last", [allowed.merchant_id, day])).rows[0].last);
         const reference = referenceOf(day, count);
         const row = (await c.query(
-          "INSERT INTO mq_requests (request_id, merchant_id, telegram_user_id, telegram_chat_id, telegram_message_id, telegram_update_id, message_text, created_at, updated_at, queued_at, reference, reference_day) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,$8,$9,$10) RETURNING *",
-          [id, allowed.merchant_id, user, chat, message, update, words, at, reference, day])).rows[0];
+          "INSERT INTO mq_requests (request_id, merchant_id, telegram_user_id, telegram_chat_id, telegram_message_id, telegram_update_id, message_text, created_at, updated_at, queued_at, reference, reference_day, reply_to) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,$8,$9,$10,$11) RETURNING *",
+          [id, allowed.merchant_id, user, chat, message, update, words, at, reference, day, context ? JSON.stringify(context) : null])).rows[0];
         // The merchant's own words are part of the trail (8.6: completeness; TC-10: an attempt to talk the agent round must be visible here).
-        await this.log(c, id, "bot", "created", { reference, reference_day: day, merchant_id: allowed.merchant_id, telegram_user_id: user, by: allowed.display_name, message_text: words, ...(spoken ? { voice: { duration_seconds: spoken.duration_seconds, bytes: spoken.bytes.length } } : {}) });
+        await this.log(c, id, "bot", "created", { reference, reference_day: day, merchant_id: allowed.merchant_id, telegram_user_id: user, by: allowed.display_name, message_text: words, ...(context ? { reply_to: context.request_id } : {}), ...(spoken ? { voice: { duration_seconds: spoken.duration_seconds, bytes: spoken.bytes.length } } : {}) });
         if (!spoken) return { entry: entryOf(row), created: true };
         const ref = await this.keepVoice(c, id, message, spoken);
         return { entry: entryOf((await c.query("UPDATE mq_requests SET voice=$2 WHERE request_id=$1 RETURNING *", [id, JSON.stringify(ref)])).rows[0]), created: true };
@@ -327,7 +354,13 @@ export class MerchantQueue {
     return out;
   }
 
-  /** The merchant's answer to the agent's question (7.3): added to the same request, which then waits to be worked on again from the start. */
+  /**
+   * More words from the merchant for a request that can still take them: the answer to the agent's question (7.3), or a Reply to a
+   * request that is waiting or being prepared (TengSern, 31 Dec 2026: such a Reply must not start a second request). They are added
+   * to the same request. One that was waiting keeps its place; one that was being prepared, or had asked a question, waits to be
+   * worked on again from the start, and the run that held it can no longer write (preparing changes nothing in the shop, so nothing
+   * is lost). A request whose change is confirmed, and one that is answered or closed, takes nothing more: `changed` is then false.
+   */
   async followup(id: string, b: Record<string, unknown>): Promise<{ entry: QueueEntry; changed: boolean }> {
     const spoken = b.voice === undefined ? null : voiceOf(b.voice);
     if (b.voice !== undefined && !spoken) throw new QueueError(400, "bad_voice");
@@ -337,17 +370,17 @@ export class MerchantQueue {
     const out = await this.tx(async (c) => {
       const row = await this.locked(c, id);
       if (((row.followups ?? []) as QueueEntry["followups"]).some((f) => f.telegram_message_id === message)) return { entry: entryOf(row), changed: false }; // the same message again
-      if (row.status !== "needs_info") {
-        await this.log(c, id, "bot", "followup_ignored", { telegram_user_id: user, status: row.status });
+      if (!takesMore({ status: row.status as string, phase: row.phase as string, followups: row.followups as unknown[] | null })) {
+        await this.log(c, id, "bot", "followup_ignored", { telegram_user_id: user, status: row.status, phase: row.phase });
         return { entry: entryOf(row), changed: false };
       }
       if (!(await this.mayActOn(c, row, user))) { refused = true; return null; }
       const at = this.now();
       // An earlier Confirm never carries over to what is proposed next: the request goes back to the preparing pass.
       const r = (await c.query(
-        "UPDATE mq_requests SET followups = followups || $2::jsonb, status='queued', phase='prepare', merchant_decision='none', confirmation_expires_at=NULL, claim_token=NULL, claimed_at=NULL, attempts=0, updated_at=$3, queued_at=$3 WHERE request_id=$1 RETURNING *",
+        "UPDATE mq_requests SET followups = followups || $2::jsonb, status='queued', phase='prepare', merchant_decision='none', confirmation_expires_at=NULL, claim_token=NULL, claimed_at=NULL, attempts=CASE WHEN status='queued' THEN attempts ELSE 0 END, updated_at=$3, queued_at=CASE WHEN status='queued' THEN queued_at ELSE $3 END WHERE request_id=$1 RETURNING *",
         [id, JSON.stringify([{ at: at.toISOString(), telegram_message_id: message, text: words, ...(spoken ? { voice: await this.keepVoice(c, id, message, spoken) } : {}) }]), at])).rows[0];
-      await this.log(c, id, "merchant", "followup", { telegram_user_id: user, telegram_message_id: message, text: words, ...(spoken ? { voice: { duration_seconds: spoken.duration_seconds, bytes: spoken.bytes.length } } : {}) });
+      await this.log(c, id, "merchant", "followup", { telegram_user_id: user, telegram_message_id: message, text: words, while: row.status, ...(spoken ? { voice: { duration_seconds: spoken.duration_seconds, bytes: spoken.bytes.length } } : {}) });
       return { entry: entryOf(r), changed: true };
     });
     if (!out) return this.refuse(id, "bot", "followup_refused", { telegram_user_id: user }, 403, "not_your_request");

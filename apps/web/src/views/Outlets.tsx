@@ -115,7 +115,7 @@ export function Outlets() {
       </div>
 
       {editing && (
-        <div className="rp-card">
+        <div className="rp-card outletform">
           <h3>{isNew ? "New outlet" : editing.name}</h3>
           {isNew && <label className="cust"><span>Short code</span><input value={editing.id} onChange={(e) => setEditing({ ...editing, id: e.target.value.trim() })} placeholder="e.g. AMK-01" /></label>}
           <label className="cust"><span>Name</span><input value={editing.name} onChange={(e) => setEditing({ ...editing, name: e.target.value })} /></label>

@@ -53,7 +53,7 @@ export function registerPlatform(app: FastifyInstance, d: PlatformDeps) {
 
   // serviceMode, address and uen are the first outlet's (onboarding, 30 Dec 2026): a grocery is "retail", which is an outlet's way of
   // serving and not one of the kinds of shop, so until now it had to be set by hand after the merchant was added.
-  app.post<{ Body: { id?: string; name?: string; outletName?: string; host?: string; currency?: string; mode?: string; serviceMode?: string; address?: string; uen?: string } | undefined }>("/api/platform/merchants", { preHandler: admin }, async (req, reply) => {
+  app.post<{ Body: { id?: string; name?: string; outletName?: string; host?: string; currency?: string; mode?: string; serviceMode?: string; address?: string; uen?: string; /** Shift open / close is on for every merchant; one that does not want it is added with it off (TengSern, 31 Dec 2026). */ shiftOff?: boolean } | undefined }>("/api/platform/merchants", { preHandler: admin }, async (req, reply) => {
     const b = req.body ?? {};
     const id = String(b.id ?? "").trim().toLowerCase();
     if (await getMerchant(db, id)) return reply.code(409).send({ error: "exists", problems: [`There is already a merchant "${id}".`] });
@@ -65,8 +65,10 @@ export function registerPlatform(app: FastifyInstance, d: PlatformDeps) {
     if (problems.length) return reply.code(400).send({ error: "invalid", problems });
     await ensureDefaultOutlet(db, id, outletName, outletName);
     await db.query("UPDATE outlets SET service_mode=COALESCE($3, service_mode), address=COALESCE($4, address), uen=COALESCE($5, uen) WHERE merchant_id=$1 AND id=$2", [id, outletName, serviceMode, text(b.address, 200), text(b.uen, 20)]);
+    // Only "off" is written: a merchant added with nothing said keeps the default (on), and follows it if the default ever changes.
+    if (b.shiftOff === true) await db.query("INSERT INTO merchant_settings (merchant_id, key, value) VALUES ($1,'shifts',$2::jsonb) ON CONFLICT (merchant_id, key) DO UPDATE SET value = merchant_settings.value || EXCLUDED.value, updated_at=now()", [id, JSON.stringify({ required: false })]);
     const m = (await getMerchant(db, id))!;
-    await audit(db, firstId, who(req).id, "platform.merchant_added", { merchant: id, name: m.name, host: m.host || null, path: shopPath(m), firstOutlet: m.outletName, mode: m.mode, serviceMode });
+    await audit(db, firstId, who(req).id, "platform.merchant_added", { merchant: id, name: m.name, host: m.host || null, path: shopPath(m), firstOutlet: m.outletName, mode: m.mode, serviceMode, shifts: b.shiftOff === true ? "off" : "on" });
     return { ok: true, merchant: m, startsByItself: d.several() };
   });
 

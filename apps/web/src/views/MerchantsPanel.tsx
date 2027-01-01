@@ -6,7 +6,7 @@ interface Merchant { id: string; name: string; outletName: string; mode: string;
 const MODES: Array<[string, string]> = [["fastServe", "Quick service (pay first)"], ["restaurant", "Table service (pay after)"], ["delivery", "Delivery"]];
 /** What the person adding a merchant chooses from. Retail is an outlet's way of serving, not a kind of shop of its own, so it is a quick-service shop whose first outlet is set to retail in the same step. */
 const KINDS: Array<[string, string]> = [...MODES, ["retail", "Retail or grocery (sells by scanning; no tables or kitchen)"]];
-const EMPTY = { id: "", name: "", outletName: "", host: "", currency: "sgd", mode: "fastServe", address: "", uen: "" };
+const EMPTY = { id: "", name: "", outletName: "", host: "", currency: "sgd", mode: "fastServe", address: "", uen: "", shiftOff: false };
 /** The guided run for one new merchant (onboarding, 30 Dec 2026): after the shop is added, the owner step opens by itself, then the first device's code, then what to pass on. */
 interface Wizard { id: string; name: string; where: string; step: 2 | 3; ownerCode?: string; ownerName?: string }
 
@@ -174,6 +174,9 @@ export function MerchantsPanel() {
         <div className="row">
           <label className="field">First outlet's address (optional)<input value={f.address} maxLength={200} onChange={(e) => setF({ ...f, address: e.target.value })} placeholder="138 Pasir Ris Street 11 #01-207, Singapore 510138" /><span className="muted" style={{ fontSize: 12 }}>Prints on the receipt. The owner can change it later.</span></label>
           <label className="field">UEN (optional)<input value={f.uen} maxLength={20} onChange={(e) => setF({ ...f, uen: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "") })} /></label>
+        </div>
+        <div className="row">
+          <label className="field">Shift open / close<select value={f.shiftOff ? "off" : "on"} onChange={(e) => setF({ ...f, shiftOff: e.target.value === "off" })}><option value="on">On (the usual)</option><option value="off">Off</option></select><span className="muted" style={{ fontSize: 12 }}>On: a cashier opens a shift with a float before the first payment and closes it with a count. Off: the till takes payment without one. The owner can change it later under Shifts.</span></label>
         </div>
         <div className="row"><button className="primary sm" disabled={!ok || busy} onClick={() => void add()}>Add merchant</button></div>
       </fieldset>

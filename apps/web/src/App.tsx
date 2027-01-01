@@ -145,8 +145,9 @@ export function App() {
   // The W-Template look follows its person onto every staff page: the look is written on the page body (windows drawn outside the
   // page frame read it there), and the pages get the prototype's white bar with a back arrow in place of the standard headers.
   // (Before the pages that return early below: a hook after them leaves the page blank when a till goes from set-up or signed-out to signed-in.)
-  const waffleLook = !!staff && staffScreen && !["kitchen", "clock", "pair", "tg"].includes(route) && lookOf(prefs.look) === "orange-waffle";
-  useEffect(() => { if (!waffleLook) return; document.body.dataset.look = "orange-waffle"; return () => { delete document.body.dataset.look; }; }, [waffleLook]);
+  const waffleLook = !!staff && staffScreen && !["kitchen", "clock", "pair", "tg"].includes(route) && lookOf(prefs.look) !== "standard";
+  const lookNow = lookOf(prefs.look);
+  useEffect(() => { if (!waffleLook) return; document.body.dataset.look = lookNow; return () => { delete document.body.dataset.look; }; }, [waffleLook, lookNow]);
 
   // The customer ordering page is public: no enrolment, no sign-in, none of the staff chrome.
   if (route === "shop") return <ErrorBoundary><Shop /></ErrorBoundary>;

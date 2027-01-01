@@ -1,7 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import type { Db } from "./db/pool.js";
-import { QUEUE_DAY_ZONE, VOICE_MAX_BYTES, VOICE_MAX_SECONDS, WATCH_PREFIX, type MerchantQueue, type QueueEntry } from "./merchantQueue.js";
+import { QUEUE_DAY_ZONE, VOICE_MAX_BYTES, VOICE_MAX_SECONDS, WATCH_PREFIX, takesMore, type MerchantQueue, type QueueEntry } from "./merchantQueue.js";
 
 /**
  * The Telegram side of the merchant queue (Developer Brief v1, sections 6.2, 7 and 11): the bot service.
@@ -114,9 +114,12 @@ export const FAULT = (e: QueueEntry, merchantName?: string) => [
 ].join("\n").slice(0, 3900);
 /**
  * How long a request may wait to be picked up before TengSern and CJ are told (brief 17: a stuck request must be visible to them).
- * The agent normally claims within about 20 seconds; minutes of nothing means its machine is down or not waking.
+ * The agent claims within seconds while its machine is awake, and otherwise at its next wake; longer than that means its machine is down or not waking.
  */
-export const WAIT_ALERT_MS = 3 * 60_000;
+/** Minutes from the environment (1 to 720), else the default: these two waits follow how often the agent wakes, which is set in Muse, not here. */
+const minutesFrom = (name: string, byDefault: number): number => { const n = Number(process.env[name]); return (Number.isInteger(n) && n >= 1 && n <= 720 ? n : byDefault) * 60_000; };
+/** A request is picked up within seconds once the agent's machine is awake or woken; minutes of nothing means the wake did not reach it. QUEUE_WAIT_ALERT_MINUTES changes it. */
+export const WAIT_ALERT_MS = minutesFrom("QUEUE_WAIT_ALERT_MINUTES", 3);
 const clockOf = (at: Date) => new Intl.DateTimeFormat("en-GB", { timeZone: QUEUE_DAY_ZONE, hour: "2-digit", minute: "2-digit", hour12: false }).format(at);
 export const WAITING = (r: { request_id: string; reference?: string | null; merchant_id: string; merchant_name?: string; phase: string; queued_at: Date }, now: Date) => [
   `Not picked up for ${Math.floor((now.getTime() - r.queued_at.getTime()) / 60_000)} min: ${refOf(r)}${r.reference ? ` (${r.request_id})` : ""}`,
@@ -130,7 +133,8 @@ export const PICKED_UP = (r: { request_id: string; reference?: string | null }) 
  * check-in. No check-in for this long means its machine is down or being replaced, and TengSern and CJ are told at once, whether or
  * not a request is waiting.
  */
-export const WATCHER_SILENT_MS = 2 * 60_000;
+/** QUEUE_WATCHER_SILENT_MINUTES changes it, for a watcher that is not expected to ask all the time. */
+export const WATCHER_SILENT_MS = minutesFrom("QUEUE_WATCHER_SILENT_MINUTES", 2);
 const minutes = (ms: number) => Math.max(1, Math.round(ms / 60_000));
 export const WATCHER_SILENT = (last: Date, now: Date, waiting: number) => [
   `Muse watcher: no check-in for ${minutes(now.getTime() - last.getTime())} min (last at ${clockOf(last)} Singapore).`,
@@ -259,35 +263,40 @@ export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePe
   }
 
   /**
-   * Is this message the merchant's answer to a question the agent asked (7.3)? It is when it replies to that question, or when it
-   * comes straight after the only question just asked. Anything else is a new request. Returns true when it was dealt with here.
+   * Does this message belong to a request that exists already? It does when it is a Reply to a request that can still take more
+   * words (one waiting for the merchant's answer, 7.3, or one waiting or being prepared: TengSern, 31 Dec 2026), or when it comes
+   * straight after the only question just asked. `dealt` then says it was added there. Anything else is a new request; when it is
+   * a Reply to an earlier request, `about` names that request so the new one carries it as context.
    */
-  async function answered(m: TgMessage, user: number, said: { text: string } | { voice: object }): Promise<boolean> {
+  async function answered(m: TgMessage, user: number, said: { text: string } | { voice: object }): Promise<{ dealt: boolean; about?: string }> {
     const list = await d.api("GET", `/queue/requests?telegram_user_id=${user}`);
     if (list.status !== 200) throw new Error(`queue answered ${list.status} to the look for open questions`);
     const mine = (list.json.requests as QueueEntry[]).filter((e) => e.telegram_chat_id === m.chat.id);
     const followupAck = async (e: QueueEntry) => { if (!(await sent(e.request_id, "followup_ack", m.message_id))) await record(e.request_id, "followup_ack", m.message_id, m.chat.id, await say(m.chat.id, T1(refOf(e)), m.message_id)); };
     // Telegram delivering the same message again: it is already part of a request, and must not become a new one.
     const already = mine.find((e) => e.followups.some((f) => f.telegram_message_id === m.message_id));
-    if (already) { await followupAck(already); return true; }
-    const waiting = mine.filter((e) => e.status === "needs_info");
-    if (!waiting.length) return false;
-    let target: QueueEntry | undefined;
+    if (already) { await followupAck(already); return { dealt: true }; }
+    let target: QueueEntry | undefined, about: string | undefined;
     if (m.reply_to_message) {
-      const of = (await d.db.query("SELECT request_id FROM mq_bot_messages WHERE telegram_chat_id=$1 AND telegram_message_id=$2", [m.chat.id, m.reply_to_message.message_id])).rows[0]?.request_id as string | undefined;
-      target = waiting.find((e) => e.request_id === of || e.telegram_message_id === m.reply_to_message!.message_id);
-      if (!target) return false; // a reply to something else: an ordinary new request
+      // What was replied to: one of the bot's own messages about a request, or the merchant's own message that made or added to one.
+      const to = m.reply_to_message.message_id;
+      about = ((await d.db.query("SELECT request_id FROM mq_bot_messages WHERE telegram_chat_id=$1 AND telegram_message_id=$2", [m.chat.id, to])).rows[0]?.request_id as string | undefined)
+        ?? mine.find((e) => e.telegram_message_id === to || e.followups.some((f) => f.telegram_message_id === to))?.request_id;
+      target = mine.find((e) => e.request_id === about && takesMore(e));
+      if (!target) return { dealt: false, about }; // answered or closed, or not this person's: a new request, with the earlier one as context
     } else {
       // Not a Reply: it answers the question just asked, if there is exactly one such. Otherwise it is a new request (ANSWER_WINDOW_MS).
-      const fresh = waiting.filter((e) => d.now().getTime() - new Date(e.updated_at).getTime() <= ANSWER_WINDOW_MS);
-      if (fresh.length !== 1) return false;
+      const fresh = mine.filter((e) => e.status === "needs_info" && d.now().getTime() - new Date(e.updated_at).getTime() <= ANSWER_WINDOW_MS);
+      if (fresh.length !== 1) return { dealt: false };
       target = fresh[0];
     }
     const r = await d.api("POST", `/queue/requests/${target!.request_id}/followup`, { telegram_user_id: user, telegram_message_id: m.message_id, ...said });
-    if (r.status === 403) return false;
+    if (r.status === 403) return { dealt: false, about };
     if (r.status !== 200) throw new Error(`queue answered ${r.status} to a follow-up on ${target!.request_id}`);
+    // The request moved on in the meantime (it was answered a moment ago) and took nothing: the message must not be lost, so it is a new request.
+    if (r.json?.changed === false && !(r.json.followups as QueueEntry["followups"]).some((f) => f.telegram_message_id === m.message_id)) return { dealt: false, about };
     await followupAck(target!);
-    return true;
+    return { dealt: true };
   }
 
   /** Not on the allowlist: the neutral refusal, every time, with nothing about what is behind the bot (7.4). The queue has logged the attempt. */
@@ -320,8 +329,9 @@ export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePe
       return void (await say(chat, HELP)); // /help, and any command the bot does not have
     }
 
-    if (await answered(m, user, { text })) return;
-    return made(await d.api("POST", "/queue/requests", { source: "telegram", telegram_user_id: user, telegram_chat_id: chat, telegram_message_id: m.message_id, telegram_update_id: u.update_id, message_text: text }), m, chat);
+    const was = await answered(m, user, { text });
+    if (was.dealt) return;
+    return made(await d.api("POST", "/queue/requests", { source: "telegram", telegram_user_id: user, telegram_chat_id: chat, telegram_message_id: m.message_id, telegram_update_id: u.update_id, message_text: text, ...(was.about ? { reply_to_request_id: was.about } : {}) }), m, chat);
   }
   /** What the queue said to a new request, told to the person. */
   async function made(r: { status: number; json: any }, m: TgMessage, chat: number): Promise<void> {
@@ -344,8 +354,9 @@ export function createQueueBot(d: { api: QueueCall; send: TgCall; db: Db; ratePe
     if (bytes.length > VOICE_MAX_BYTES) return void (await say(chat, VOICE_TOO_LONG, m.message_id));
     const mime = /^audio\/[a-z0-9.+-]{1,40}$/.test(v.mime_type ?? "") ? v.mime_type! : "audio/ogg";
     const voice = { mime, duration_seconds: Math.max(1, v.duration), data_base64: bytes.toString("base64") };
-    if (await answered(m, user, { voice })) return;
-    return made(await d.api("POST", "/queue/requests", { source: "telegram", telegram_user_id: user, telegram_chat_id: chat, telegram_message_id: m.message_id, telegram_update_id: updateId, voice }), m, chat);
+    const was = await answered(m, user, { voice });
+    if (was.dealt) return;
+    return made(await d.api("POST", "/queue/requests", { source: "telegram", telegram_user_id: user, telegram_chat_id: chat, telegram_message_id: m.message_id, telegram_update_id: updateId, voice, ...(was.about ? { reply_to_request_id: was.about } : {}) }), m, chat);
   }
 
   /** /status: the person's own requests of the last 24 hours, read from the queue. */

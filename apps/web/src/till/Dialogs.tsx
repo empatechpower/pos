@@ -6,6 +6,7 @@ import { VOUCHER_MESSAGES, formatMoney } from "@pos/core";
 import { ProtoDialog } from "../proto/ProtoDialog";
 import { askConfirm, askText } from "../proto/confirm";
 import { staffFetch } from "../auth";
+import { go } from "../nav";
 import { heldSince, type HeldOrder } from "./types";
 
 /** A dialog in the prototype's own markup, placed over whichever till screen is showing. */
@@ -231,12 +232,12 @@ export type ReceiptMail = { ready: boolean; member?: string };
  * Email a paid order's receipt: offers the member's own address when the order has one, otherwise asks for an address, and returns
  * what to tell the cashier, or null when they backed out.
  */
-export async function emailReceipt(orderId: string, mail: ReceiptMail, modifiers: boolean): Promise<string | null> {
+export async function emailReceipt(orderId: string, mail: ReceiptMail, modifiers: boolean, /** The F-Template's own wording for the box. */ grid = false): Promise<string | null> {
   // A member with an address on their account: offer that first. Otherwise, or for another address, the cashier types one.
   const own = mail.member ? await askConfirm({ title: "Email the receipt", message: `Send it to the member's own address (${mail.member})?`, ok: "Send", cancel: "Another address" }) : false;
   let to = "";
   if (!own) {
-    const typed = await askText({ title: "Email the receipt", message: "Type the customer's email address. It is used for this receipt only and is not kept.", label: "Email address", ok: "Send" });
+    const typed = await askText(grid ? { title: "Send Order Receipt to Email", message: "It is used for this receipt only and is not kept.", label: "Email", ok: "SEND", cancel: "CANCEL" } : { title: "Email the receipt", message: "Type the customer's email address. It is used for this receipt only and is not kept.", label: "Email address", ok: "Send" });
     if (typed === null) return null;
     to = typed.trim();
   }
@@ -257,7 +258,7 @@ export async function emailReceipt(orderId: string, mail: ReceiptMail, modifiers
   return why[j.error ?? ""] ?? (r.res.status === 403 ? "This account is not allowed to send receipts." : "Could not send the email.");
 }
 
-export function DoneDialog({ orderId, queue, changeCents, totalCents, onClose, waffle }: { /** The W-Template look: a full screen with a tick, the receipt and New Order (handover §5), not a window. */ waffle?: boolean; orderId?: string; queue?: string; changeCents: number; totalCents: number; onClose: () => void }) {
+export function DoneDialog({ orderId, queue, changeCents, totalCents, onClose, waffle, grid }: { /** The F-Template look: the CHANGE screen, with the paid order beside it. */ grid?: { onDrawer?: () => void; /** The till's own Return or Void box. */ onRefund?: () => void; /** The SERVING box, when the order has lines at the kitchen. */ onServe?: () => void; /** A closed order opened again: this word stands where CHANGE does, over the order's total. */ paid?: string }; /** The W-Template look: a full screen with a tick, the receipt and New Order (handover §5), not a window. */ waffle?: boolean; orderId?: string; queue?: string; changeCents: number; totalCents: number; onClose: () => void }) {
   const [mods, setMods] = useState(false);
   const [text, setText] = useState<string | null>(null);
   const [msg, setMsg] = useState("");
@@ -291,6 +292,26 @@ export function DoneDialog({ orderId, queue, changeCents, totalCents, onClose, w
     const code = ((await r.res.json().catch(() => ({}))) as { error?: string }).error;
     setMsg(code === "order_not_found" ? "The server doesn't have this order yet. Wait a moment, then try again." : code === "no_printer_for_this" ? "No printer is set up for receipts. Ask a manager." : r.res.status === 403 ? "This account is not allowed to print receipts again." : "Could not print.");
   };
+  if (grid) {
+    return (
+      <div className="gt-change" role="dialog" aria-modal="true" aria-label="Payment complete">
+        <div className="rc">{text ? <pre>{text}</pre> : <>{queue && <div className="row"><span>Order</span><b>{queue}</b></div>}<div className="row"><span>Paid</span><span>{formatMoney(totalCents)}</span></div><div className="row"><span>Change</span><span>{formatMoney(changeCents)}</span></div></>}</div>
+        <div className="side">
+          <span className="lbl">{grid.paid ?? "CHANGE"}</span>
+          <div className="fig">{formatMoney(grid.paid ? totalCents : changeCents)}</div>
+          <div className="rounds">
+            <button disabled={!orderId} onClick={() => void print()}>PRINT</button>
+            {grid.paid ? null : <button disabled={!grid.onDrawer} onClick={grid.onDrawer}>CASH DRAWER</button>}
+            {grid.onServe ? <button onClick={grid.onServe}>SERVE</button> : null}
+            {grid.paid === "VOIDED" ? null : <button disabled={!orderId} onClick={() => (grid.onRefund ? grid.onRefund() : go("/orders"))}>REFUND</button>}
+            <button disabled={!orderId} onClick={() => (orderId && mail?.ready ? void emailReceipt(orderId, mail, mods, true).then((m) => m && setMsg(m)) : setMsg("Email receipts are not set up for this shop."))}>EMAIL</button>
+            <button className="done" autoFocus onClick={onClose}>DONE</button>
+          </div>
+          <p className="msg" role="status">{msg}</p>
+        </div>
+      </div>
+    );
+  }
   if (waffle) {
     return (
       <div className="wt-succ" role="dialog" aria-modal="true" aria-label="Payment complete">
@@ -412,7 +433,7 @@ export const memberVoucherCoupon = (v: MemberVoucher): TillCoupon => ({ code: "R
 export const couponCents = (c: Pick<TillCoupon, "kind" | "value">, subtotalCents: number): number => Math.max(0, Math.min(subtotalCents, c.kind === "percent" ? Math.floor((subtotalCents * c.value) / 100) : c.value));
 
 /** Scan Coupon: type or scan a promo code. The server says whether it is good for this order, and why not when it is not. */
-export function CouponDialog({ current, subtotalCents, memberId, onSet, onClose, vouchers = [], onVoucher }: { /** Vouchers already on the ticket, and how one is added. */ vouchers?: TillVoucher[]; onVoucher?: (v: TillVoucher) => void; current: TillCoupon | null; subtotalCents: number; memberId: string | null; onSet: (c: TillCoupon | null) => void; onClose: () => void }) {
+export function CouponDialog({ current, subtotalCents, memberId, onSet, onClose, vouchers = [], onVoucher, grid }: { /** The F-Template look: the same check in its "Discount Code" box. */ grid?: boolean; /** Vouchers already on the ticket, and how one is added. */ vouchers?: TillVoucher[]; onVoucher?: (v: TillVoucher) => void; current: TillCoupon | null; subtotalCents: number; memberId: string | null; onSet: (c: TillCoupon | null) => void; onClose: () => void }) {
   const [code, setCode] = useState("");
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
@@ -452,6 +473,22 @@ export function CouponDialog({ current, subtotalCents, memberId, onSet, onClose,
     onSet({ code: j.code!, title: j.title ?? j.code!, kind: j.kind!, value: j.value!, minSpendCents: j.minSpendCents ?? 0 });
     onClose();
   };
+  if (grid) return (
+    <div className="gt gt-solo">
+      <div className="gt-scrim" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+        <div className="gt-box" role="dialog" aria-modal="true" aria-label="Discount Code">
+          <h3>Discount Code<button aria-label="Close" onClick={onClose}>✕</button></h3>
+          <div className="gt-boxbody">
+            {vouchers.length > 0 && <p className="gt-codeon">Vouchers on this order: {vouchers.map((v) => `${v.code} (${formatMoney(v.amountCents)})`).join(", ")}</p>}
+            {current && <p className="gt-codeon">On this order: <b>{current.title}</b> · {formatMoney(couponCents(current, subtotalCents))} off<button onClick={() => { onSet(null); onClose(); }}>Remove</button></p>}
+            <input className="gt-codefield" value={code} autoFocus autoCapitalize="characters" autoComplete="off" placeholder="Discount Code" aria-label="Discount Code" onChange={(e) => setCode(e.target.value.toUpperCase())} onKeyDown={(e) => { if (e.key === "Enter") void apply(); }} />
+            {msg && <p className="gt-said" role="alert"><b>Apply Discount Error</b><br />{msg}</p>}
+          </div>
+          <div className="gt-boxfoot"><button className="cancel" onClick={onClose}>CANCEL</button><button className="yes" disabled={busy || !code.trim()} onClick={() => void apply()}>APPLY</button></div>
+        </div>
+      </div>
+    </div>
+  );
   return (
     <Proto title="Scan Coupon" onClose={onClose}>
       {vouchers.length > 0 && <p className="muted">Vouchers on this order: {vouchers.map((v) => `${v.code} (${formatMoney(v.amountCents)})`).join(", ")}</p>}
